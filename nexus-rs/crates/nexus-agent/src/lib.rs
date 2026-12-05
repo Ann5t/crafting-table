@@ -1982,6 +1982,7 @@ mod reattach_tests {
 
     /// 进程早就没了、日志和退出码都在：重启后要把结果补上，而不是一删了之。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn reattach_reports_finished_jobs() {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clean_dir();
@@ -2023,6 +2024,7 @@ mod reattach_tests {
 
     /// 同一个任务不会被接第二次（每次重连都会调用 reattach）。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn reattach_is_idempotent() {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clean_dir();
