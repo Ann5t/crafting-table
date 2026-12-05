@@ -9,6 +9,8 @@ on:
 jobs:
   apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -36,4 +38,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: out/*.apk
+
 
