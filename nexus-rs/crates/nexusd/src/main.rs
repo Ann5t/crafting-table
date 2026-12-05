@@ -848,6 +848,126 @@ async fn file_chunk(State(app): State<Arc<App>>, Json(r): Json<ChunkReq>) -> Jso
     }
 }
 
+#[derive(Deserialize)]
+struct DirectReq {
+    /// 源节点（表达式或 node:<id>）
+    from: String,
+    /// 目标节点
+    to: String,
+    /// 源机器上的路径
+    path_from: String,
+    /// 目标机器上的路径
+    path_to: String,
+    /// 目标地址覆盖（本机节点的 peer 是 127.0.0.1，跨机时得显式给一个）
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// 等某条传输收到指定类型的回报（ready / done / result 会先后到）。
+async fn wait_meta(app: &App, id: &str, want: &str) -> Option<serde_json::Map<String, Value>> {
+    for _ in 0..600 {
+        {
+            let s = app.hub.lock().expect("hub");
+            if let Some(t) = s.files.get(id)
+                && t.meta.get("kind").and_then(|v| v.as_str()) == Some(want)
+            {
+                return Some(t.meta.clone());
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    None
+}
+
+/// 点对点直传：A 开端口，B 连过去，hub 只在中间传话。
+async fn file_direct(
+    State(app): State<Arc<App>>,
+    Json(r): Json<DirectReq>,
+) -> Json<Value> {
+    // 1) 源文件多大、哈希是什么（校验要靠它）
+    let stat_id = match nexus_hub::send_tracked(
+        &app.hub,
+        &r.from,
+        "file.stat",
+        json!({ "path": r.path_from }),
+    ) {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    let stat = match wait_meta(&app, &stat_id, "file.result").await {
+        Some(m) => m,
+        None => return Json(json!({ "ok": false, "error": "源节点没回 stat（超时）" })),
+    };
+    if stat.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = stat.get("error").and_then(|v| v.as_str()).unwrap_or("stat 失败");
+        return Json(json!({ "ok": false, "error": format!("读源文件失败：{err}") }));
+    }
+    let sha = stat.get("sha256").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let bytes = stat.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    // 2) 目标节点准备接收
+    let target_peer = match r.host.clone().filter(|h| !h.trim().is_empty()) {
+        Some(h) => h,
+        None => match nexus_hub::peer_of(&app.hub, &r.to) {
+            Some((_id, peer)) if !peer.is_empty() => peer,
+            _ => return Json(json!({ "ok": false, "error": "目标节点没有可用的来源地址" })),
+        },
+    };
+    let prep_id = match nexus_hub::send_tracked(
+        &app.hub,
+        &r.to,
+        "file.recv.prepare",
+        json!({ "path": r.path_to, "sha256": sha, "bytes": bytes }),
+    ) {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    let ready = match wait_meta(&app, &prep_id, "file.recv.ready").await {
+        Some(m) => m,
+        None => return Json(json!({ "ok": false, "error": "目标节点没回 ready（超时）" })),
+    };
+    if ready.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = ready.get("error").and_then(|v| v.as_str()).unwrap_or("prepare 失败");
+        return Json(json!({ "ok": false, "error": format!("目标节点准备失败：{err}") }));
+    }
+    let port = ready.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+
+    // 3) 让源节点直连过去发数据
+    let send_id = match nexus_hub::send_tracked(
+        &app.hub,
+        &r.from,
+        "file.send.direct",
+        json!({ "host": target_peer, "port": port, "path": r.path_from }),
+    ) {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    let sent = match wait_meta(&app, &send_id, "file.send.done").await {
+        Some(m) => m,
+        None => return Json(json!({ "ok": false, "error": "源节点没回 send.done（超时）" })),
+    };
+    if sent.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let err = sent.get("error").and_then(|v| v.as_str()).unwrap_or("发送失败");
+        return Json(json!({ "ok": false, "error": format!("发送失败：{err}") }));
+    }
+
+    // 4) 收方校验结果
+    let done = match wait_meta(&app, &prep_id, "file.recv.done").await {
+        Some(m) => m,
+        None => return Json(json!({ "ok": false, "error": "等接收结果超时" })),
+    };
+    app.audit("file.direct", &r.path_to, done.get("ok").and_then(|v| v.as_bool()) == Some(true), "");
+    Json(json!({
+        "ok": done.get("ok").and_then(|v| v.as_bool()) == Some(true),
+        "bytes": done.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+        "sha256": done.get("sha256").and_then(|v| v.as_str()).unwrap_or(""),
+        "from": r.from,
+        "to": r.to,
+        "peer": target_peer,
+        "error": done.get("error").and_then(|v| v.as_str()).unwrap_or(""),
+    }))
+}
+
 async fn file_push(State(app): State<Arc<App>>, Json(r): Json<PushReq>) -> Json<Value> {
     let data = match B64.decode(r.data_b64.as_bytes()) {
         Ok(d) => d,
@@ -2042,6 +2162,7 @@ async fn main() {
         .route("/api/cancel", post(cancel))
         .route("/api/confirm", post(confirm_job))
         .route("/api/files/push", post(file_push))
+        .route("/api/files/direct", post(file_direct))
         .route(
             "/api/files/chunk",
             post(file_chunk).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),

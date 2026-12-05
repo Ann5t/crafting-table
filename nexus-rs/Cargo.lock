@@ -613,6 +613,7 @@ dependencies = [
  "base64",
  "nexus-protocol",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

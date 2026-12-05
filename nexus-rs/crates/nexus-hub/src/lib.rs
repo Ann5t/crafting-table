@@ -48,6 +48,8 @@ pub struct Node {
     pub quarantined: bool,
     /// 用来让这条连接主动断开（踢下线）
     pub shutdown: Arc<tokio::sync::Notify>,
+    /// 这条连接的对端 IP：直传时告诉另一台往哪连
+    pub peer: String,
 }
 
 /// 心跳丢多久算离线。
@@ -64,6 +66,8 @@ pub struct Transfer {
     pub bytes: usize,
     pub data_b64: String,
     pub error: Option<String>,
+    /// 节点回报的原始字段（直传时要用 port / sha256 等）
+    pub meta: Map<String, Value>,
 }
 
 pub struct Job {
@@ -259,6 +263,11 @@ pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Sh
 }
 
 async fn handle_conn(sock: TcpStream, state: Shared) {
+    // 直传要用：记下这台节点是从哪个 IP 连来的
+    let peer_ip = sock
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
     let (r, w) = sock.into_split();
     let mut reader = BufReader::new(r).lines();
 
@@ -360,6 +369,7 @@ async fn handle_conn(sock: TcpStream, state: Shared) {
                 conn_id,
                 quarantined: false,
                 shutdown: shutdown.clone(),
+                peer: peer_ip.clone(),
             },
         );
         if let Some(st) = &s.store {
@@ -440,8 +450,8 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                 j.lines.push(text.to_string());
             }
         }
-        "file.result" => {
-            // 分片传输要转述 received/done，单独留一份
+        "file.result" | "file.recv.ready" | "file.recv.done" | "file.send.done" => {
+            // 分片/直传要转述节点回报的字段，单独留一份
             if env.payload.get("received").is_some() {
                 let mut keep = serde_json::Map::new();
                 for k in ["received", "done", "duplicate"] {
@@ -459,6 +469,8 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                 }
             }
             if let Some(t) = s.files.get_mut(&env.corr_id) {
+                t.meta = env.payload.as_object().cloned().unwrap_or_default();
+                t.meta.insert("kind".to_string(), Value::String(env.kind.clone()));
                 let ok = env.payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ok {
                     t.status = "ok".to_string();
@@ -844,6 +856,53 @@ pub fn reject(state: &Shared, id: &str) -> bool {
     ok
 }
 
+/// 直传编排用：给某台节点发一条消息，并登记一条传输记录。
+///
+/// 返回传输号；节点的回报会落到 `state.files[id]`（含原始 `meta`）。
+pub fn send_tracked(
+    state: &Shared,
+    expr: &str,
+    msg: &str,
+    payload: Value,
+) -> Result<String, String> {
+    let mut s = state.lock().expect("state");
+    ensure_running(&s)?;
+    let (node_id, tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
+    s.xfer_seq += 1;
+    let id = format!("F-{:03}", s.xfer_seq);
+    let name = payload
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    s.files.insert(
+        id.clone(),
+        Transfer {
+            id: id.clone(),
+            kind: msg.to_string(),
+            status: "pending".to_string(),
+            name,
+            bytes: 0,
+            data_b64: String::new(),
+            error: None,
+            meta: Map::new(),
+        },
+    );
+    let env = Envelope::new(msg, &id, payload);
+    let _ = tx.send(line(&env));
+    println!("[hub] {msg} {id} → {node_id}");
+    Ok(id)
+}
+
+/// 某台节点从 hub 看到的来源 IP（直传时告诉对端往哪连）。
+pub fn peer_of(state: &Shared, expr: &str) -> Option<(String, String)> {
+    let s = state.lock().expect("state");
+    s.nodes
+        .values()
+        .find(|n| n.online && !n.quarantined && matches(expr, &n.caps).unwrap_or(false))
+        .map(|n| (n.id.clone(), n.peer.clone()))
+}
+
 /// 把文件推到节点上。返回传输号，结果异步回填到 `state.files`。
 pub fn push_file(state: &Shared, expr: &str, path: &str, data: &[u8]) -> Result<String, String> {
     let mut s = state.lock().expect("state");
@@ -861,6 +920,7 @@ pub fn push_file(state: &Shared, expr: &str, path: &str, data: &[u8]) -> Result<
             bytes: data.len(),
             data_b64: String::new(),
             error: None,
+            meta: Map::new(),
         },
     );
     // 大文件切块发：每块 256 KiB，节点按 seq 追加，
@@ -917,6 +977,7 @@ pub fn send_chunk(state: &Shared, c: &Chunk<'_>) -> Result<String, String> {
             bytes: c.whole_bytes,
             data_b64: String::new(),
             error: None,
+            meta: Map::new(),
         },
     );
     let env = Envelope::new(
@@ -952,6 +1013,7 @@ pub fn pull_file(state: &Shared, expr: &str, path: &str, max_bytes: usize) -> Re
             bytes: 0,
             data_b64: String::new(),
             error: None,
+            meta: Map::new(),
         },
     );
     let env = Envelope::new("file.pull", &id, json!({ "path": path, "max_bytes": max_bytes }));
@@ -1057,6 +1119,7 @@ pub fn dispatch_ex(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
 
 
 
