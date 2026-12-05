@@ -1,4 +1,4 @@
-:root{
+﻿:root{
   --bg:#0A0B0D;
   --panel:#0E1013;
   --panel2:#14171B;
@@ -29,7 +29,7 @@ body{
 ::-webkit-scrollbar-thumb:hover{background:#2A3037}
 ::-webkit-scrollbar-track{background:transparent}
 
-.app{display:grid;grid-template-columns:248px 1fr 296px;height:100vh;overflow:hidden}
+.app{display:grid;grid-template-columns:248px 1fr 296px;grid-template-rows:100%;height:100vh;overflow:hidden}
 
 /* ---------------- 左栏 ---------------- */
 .rail{
@@ -82,7 +82,7 @@ body{
 }
 
 /* ---------------- 主区 ---------------- */
-.main{display:flex;flex-direction:column;min-width:0;background:var(--bg)}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden;background:var(--bg)}
 .top{
   height:45px;flex:0 0 auto;display:flex;align-items:center;gap:12px;
   padding:0 22px;border-bottom:1px solid var(--line);
@@ -365,3 +365,13 @@ kbd{font-family:var(--mono);font-size:9.5px;color:var(--faint);border:1px solid 
 }
 .attach:hover{color:var(--text);border-color:#3B424B}
 .msg-img{max-width:320px;max-height:220px;border:1px solid var(--line);border-radius:4px;margin-top:6px;display:block}
+
+
+/* 窄屏：单栏，输入框必须留在屏幕底部 */
+@media (max-width: 820px){
+  .app{grid-template-rows:100%}
+  .main{min-height:0;overflow:hidden}
+  .thread{padding:16px 14px 8px}
+  .composer{padding:8px 12px 12px}
+  .top{padding:0 14px}
+}

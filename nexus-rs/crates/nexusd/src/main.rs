@@ -343,6 +343,29 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
         return (format!("最近 {} 条操作：\n{body}", items.len()), None);
     }
 
+    // 以 $ 开头：当成 shell 命令直接跑（手机没法打中文时的入口）
+    if let Some(rest) = t.strip_prefix("$ ") {
+        let cmd = rest.trim();
+        if cmd.is_empty() {
+            return ("$ 后面写命令。".to_string(), None);
+        }
+        let expr = resolve(t);
+        return match nexus_hub::dispatch_checked(&app.hub, &expr, cmd) {
+            Ok(ticket) => {
+                app.audit("dispatch", cmd, !ticket.pending, format!("{} via $", ticket.id));
+                if ticket.pending {
+                    (
+                        format!("这条命令是破坏性的（L2），点确认才执行（{}）。", ticket.id),
+                        None,
+                    )
+                } else {
+                    (format!("跑了（{}）。", ticket.id), Some(json!({ "id": ticket.id })))
+                }
+            }
+            Err(e) => (format!("派不出去：{e}"), None),
+        };
+    }
+
     if let Some(rest) = t.strip_prefix("搜") {
         let q = rest.trim();
         if q.is_empty() {
@@ -1587,6 +1610,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 
