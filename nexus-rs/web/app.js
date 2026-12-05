@@ -62,7 +62,7 @@ function switchTab(name) {
   document.querySelectorAll('.pane').forEach(p => p.classList.toggle('hidden', p.id !== 'pane-' + name));
   if (name === 'device') renderDevices(nodes);
   if (name === 'memory') memList();
-  if (name === 'brief') briefLoad();
+  if (name === 'brief') { briefLoad(); trendLoad(); }
   if (name === 'notice') { noticesLoad(); noticesRead(); auditLoad(); }
 }
 $('#tabs').addEventListener('click', (e) => {
@@ -321,6 +321,13 @@ $('#mem-save').onclick = memSave;
 $('#mem-del').onclick = memDelete;
 
 /* ---------------- 简报 ---------------- */
+async function trendLoad() {
+  try {
+    const t = await jget('/api/trend?hours=12');
+    $('#trend').textContent = t.text || '';
+  } catch (e) { console.error(e); }
+}
+
 async function briefLoad() {
   try {
     const b = await jget('/api/brief');
@@ -332,7 +339,7 @@ async function briefLoad() {
     $('#brief-body').textContent = String(e);
   }
 }
-$('#brief-refresh').onclick = briefLoad;
+$('#brief-refresh').onclick = () => { briefLoad(); trendLoad(); };
 
 async function toggleStop() {
   const path = stopped ? '/api/resume' : '/api/stop';
@@ -520,6 +527,7 @@ $('#search').addEventListener('keydown', (ev) => {
     if (q) { send('搜 ' + q); ev.target.value = ''; }
   }
 });
+
 
 
 

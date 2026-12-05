@@ -21,6 +21,7 @@ use nexus_adapter::Adapter;
 use nexus_metrics::{JobStat, Snapshot};
 use nexus_search::{Doc, search};
 use nexus_audit::{Entry, Log as AuditLog};
+use nexus_trend::{JobRow, bucketize, render as render_trend};
 use nexus_cron::Cron;
 use nexus_notify::{Deduper, Notice};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -295,6 +296,27 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
             .collect::<Vec<_>>()
             .join("\n");
         return (format!("{} 个适配器：\n{list}", app.adapters.len()), None);
+    }
+
+    if t.contains("趋势") {
+        let rows: Vec<nexus_trend::JobRow> = {
+            let st = app.hub.lock().expect("hub");
+            st.jobs
+                .values()
+                .map(|j| nexus_trend::JobRow {
+                    started: j.started,
+                    status: j.status.clone(),
+                    duration: j.duration.unwrap_or(0.0),
+                })
+                .collect()
+        };
+        let buckets = nexus_trend::bucketize(&rows, now(), 12);
+        let text = nexus_trend::render(&buckets, 18, |h| {
+            chrono::DateTime::from_timestamp(h as i64, 0)
+                .map(|dt| dt.with_timezone(&chrono::Local).format("%H:00").to_string())
+                .unwrap_or_else(|| "--:--".to_string())
+        });
+        return (format!("最近 12 小时：\n{text}"), None);
     }
 
     if t.trim() == "审计" {
@@ -850,6 +872,46 @@ struct AuditQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct TrendQuery {
+    #[serde(default)]
+    hours: Option<usize>,
+}
+
+async fn api_trend(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<TrendQuery>,
+) -> Json<Value> {
+    let hours = q.hours.unwrap_or(12).clamp(1, 168);
+    let rows: Vec<JobRow> = {
+        let s = app.hub.lock().expect("hub");
+        s.jobs
+            .values()
+            .map(|j| JobRow {
+                started: j.started,
+                status: j.status.clone(),
+                duration: j.duration.unwrap_or(0.0),
+            })
+            .collect()
+    };
+    let buckets = bucketize(&rows, now(), hours);
+    let text = render_trend(&buckets, 18, |h| {
+        chrono::DateTime::from_timestamp(h as i64, 0)
+            .map(|dt| dt.with_timezone(&chrono::Local).format("%H:00").to_string())
+            .unwrap_or_else(|| "--:--".to_string())
+    });
+    let items: Vec<Value> = buckets
+        .iter()
+        .map(|b| {
+            json!({
+                "hour_start": b.hour_start, "total": b.total, "ok": b.ok,
+                "failed": b.failed, "duration_sum": b.duration_sum,
+            })
+        })
+        .collect();
+    Json(json!({ "items": items, "text": text, "hours": hours }))
+}
+
 async fn api_audit(
     State(app): State<Arc<App>>,
     axum::extract::Query(q): axum::extract::Query<AuditQuery>,
@@ -1374,6 +1436,7 @@ async fn main() {
         .route("/api/metrics", get(api_metrics))
         .route("/api/search", get(api_search))
         .route("/api/audit", get(api_audit))
+        .route("/api/trend", get(api_trend))
         .route("/api/stop", post(api_stop))
         .route("/api/resume", post(api_resume))
         .route("/api/adapters", get(api_adapters))
@@ -1401,6 +1464,8 @@ async fn main() {
     println!("\n  nexusd v0.4  →  http://{addr}/?token={token}\n  hub :{hub_port}  db {db}\n");
     axum::serve(listener, router).await.expect("server");
 }
+
+
 
 
 

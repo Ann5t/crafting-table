@@ -350,3 +350,10 @@ kbd{font-family:var(--mono);font-size:9.5px;color:var(--faint);border:1px solid 
 .audit-list .a-tgt{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .audit-list .a-ok{color:#3FB950}
 .audit-list .a-bad{color:#F85149}
+
+/* 趋势 */
+.trend{
+  margin:8px 0 0;padding:8px 10px;background:#0C0E11;border:1px solid var(--line);border-radius:5px;
+  font-family:var(--mono);font-size:10.5px;line-height:1.7;color:#8B949E;white-space:pre;overflow:auto;
+}
+.trend:empty{display:none}

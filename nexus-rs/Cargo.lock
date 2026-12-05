@@ -654,6 +654,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-trend"
+version = "0.1.0"
+
+[[package]]
 name = "nexusd"
 version = "0.1.0"
 dependencies = [
@@ -674,6 +678,7 @@ dependencies = [
  "nexus-protocol",
  "nexus-search",
  "nexus-store",
+ "nexus-trend",
  "serde",
  "serde_json",
  "tokio",

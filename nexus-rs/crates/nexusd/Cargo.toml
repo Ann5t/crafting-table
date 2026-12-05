@@ -24,9 +24,11 @@ nexus-adapter = { path = "../nexus-adapter" }
 nexus-metrics = { path = "../nexus-metrics" }
 nexus-search = { path = "../nexus-search" }
 nexus-audit = { path = "../nexus-audit" }
+nexus-trend = { path = "../nexus-trend" }
 ureq = { version = "2", features = ["json"] }
 nexus-policy = { path = "../nexus-policy" }
 base64 = "0.22"
+
 
 
 

@@ -1,0 +1,6 @@
+[package]
+name = "nexus-trend"
+description = "把任务历史按小时聚成桶，再画成字符柱状图。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
