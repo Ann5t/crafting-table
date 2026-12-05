@@ -1,0 +1,52 @@
+# -*- coding: utf-8 -*-
+"""改版本号：一处调用，全仓库同步。
+
+用法：python app/release.py 1.1.6
+"""
+
+import re
+import sys
+
+FILES = {
+    "nexus-rs/Cargo.toml": (r'version = "\d+\.\d+\.\d+"', 'version = "{v}"'),
+    "app/installer.iss": (r'#define MyAppVersion "\d+\.\d+\.\d+"', '#define MyAppVersion "{v}"'),
+    ".github/workflows/build.yml": (r"VER=\d+\.\d+\.\d+", "VER={v}"),
+    "android/app/build.gradle.kts": (r'versionName = "\d+\.\d+\.\d+"', 'versionName = "{v}"'),
+    "desktop/Cargo.toml": (r'version = "\d+\.\d+\.\d+"', 'version = "{v}"'),
+    "desktop/tauri.conf.json": (r'"version": "\d+\.\d+\.\d+"', '"version": "{v}"'),
+}
+
+ANDROID_CODE = "android/app/build.gradle.kts"
+README = "README.md"
+
+
+def bump(v):
+    for path, (pat, rep) in FILES.items():
+        s = open(path, encoding="utf-8").read()
+        new, n = re.subn(pat, rep.format(v=v), s, count=1)
+        if n:
+            open(path, "w", encoding="utf-8", newline="").write(new)
+            print("ok", path)
+        else:
+            print("skip", path)
+
+    # versionCode 递增
+    s = open(ANDROID_CODE, encoding="utf-8").read()
+    m = re.search(r"versionCode = (\d+)", s)
+    if m:
+        code = int(m.group(1)) + 1
+        s = s.replace(m.group(0), f"versionCode = {code}")
+        open(ANDROID_CODE, "w", encoding="utf-8", newline="").write(s)
+        print("ok versionCode =", code)
+
+    # README 里的文件名
+    s = open(README, encoding="utf-8").read()
+    s = re.sub(r"\d+\.\d+\.\d+", v, s)
+    open(README, "w", encoding="utf-8", newline="").write(s)
+    print("ok README")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or not re.fullmatch(r"\d+\.\d+\.\d+", sys.argv[1]):
+        raise SystemExit("用法：python app/release.py <主.次.补丁>")
+    bump(sys.argv[1])

@@ -18,7 +18,11 @@ AUDIT_DIR.mkdir(exist_ok=True)
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8080"
 TOKEN_FILE = sys.argv[2] if len(sys.argv) > 2 else "nexus.token"
-TOKEN = open(TOKEN_FILE, encoding="utf-8").read().strip()
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from nexuscli import Client  # noqa: E402
+
+_client = Client(token=None, token_file=TOKEN_FILE)
+TOKEN = _client.token
 results = []
 
 

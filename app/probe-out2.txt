@@ -1,5 +1,0 @@
-interactive=True
-procs=439
-session=1
-user=dongy
-visible_windows=34
