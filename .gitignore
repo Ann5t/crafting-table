@@ -40,3 +40,5 @@ app/nexus-prefs.xml
 audit-file.bin*
 app/*apk*.png
 desktop/target/
+memory/audit-*
+muted.txt

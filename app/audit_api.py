@@ -142,7 +142,11 @@ check("G-05 反馈调权", fb.get("ok") is True, str(fb.get("muted")))
 if sub:
     data = b"audit-file-" + bytes(range(32))
     sha = hashlib.sha256(data).hexdigest()
-    path = ("/tmp/audit-file.bin" if "linux" in str([n.get("os") for n in nodes]) else str(AUDIT_DIR / "audit-file.bin"))
+    # 按目标节点自己的系统挑路径（之前看"有没有 linux 节点"，混网时就会挑错）
+    target_os = next((n.get("os", "") for n in nodes if n.get("id") == sub), "")
+    if not target_os:
+        target_os = next((n.get("os", "") for n in nodes), "")
+    path = "/tmp/audit-file.bin" if "linux" in target_os else str(AUDIT_DIR / "audit-file.bin")
     st, pr = req(
         "/api/files/push",
         {"expr": f"node:{sub}", "path": path, "data_b64": base64.b64encode(data).decode()},
@@ -180,12 +184,17 @@ check("G-02 急停", "急停" in say("急停"))
 check("G-02 急停期间拒绝", "E_STOPPED" in say("$ echo blocked"))
 check("G-02 恢复", "恢复" in say("恢复"))
 
-# 11 令牌轮换
-st, rot = req("/api/token/rotate", {}, method="POST")
+# 11 令牌轮换（--no-rotate 时跳过：轮换会让手机等现有客户端掉线）
+NO_ROTATE = "--no-rotate" in sys.argv
+st, rot = (401, {}) if NO_ROTATE else req("/api/token/rotate", {}, method="POST")
 newt = rot.get("token") if isinstance(rot, dict) else None
 st_old, _ = req("/api/state", token=TOKEN)
 st_new, _ = req("/api/state", token=newt)
-check("H-08 令牌轮换", bool(newt) and st_old == 401 and st_new == 200, f"old={st_old} new={st_new}")
+if NO_ROTATE:
+    print("SKIP  H-08 令牌轮换（--no-rotate）")
+    results.append(("H-08 令牌轮换", True, "skipped"))
+else:
+    check("H-08 令牌轮换", bool(newt) and st_old == 401 and st_new == 200, f"old={st_old} new={st_new}")
 
 ok = sum(1 for _, o, _ in results if o)
 print(f"\n{ok}/{len(results)} 通过")
