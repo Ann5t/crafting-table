@@ -42,7 +42,7 @@ def bump(v):
     # CI 产物名
     wpath = ".github/workflows/android.yml"
     w = open(wpath, encoding="utf-8").read()
-    new, n = re.subn(r"out/nexus-\\d+\\.\\d+\\.\\d+\\.apk", "out/nexus-%s.apk" % v, w)
+    new, n = re.subn(r"out/nexus-\d+\.\d+\.\d+\.apk", "out/nexus-%s.apk" % v, w)
     if n:
         open(wpath, "w", encoding="utf-8", newline="").write(new)
         print("ok android.yml")
