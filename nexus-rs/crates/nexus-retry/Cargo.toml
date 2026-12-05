@@ -1,0 +1,6 @@
+[package]
+name = "nexus-retry"
+description = "重试与幂等：什么时候该再试一次，什么时候这是同一条请求。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

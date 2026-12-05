@@ -72,6 +72,10 @@ pub struct Job {
     pub timeout: f64,
     pub duration: Option<f64>,
     pub started: f64,
+    /// 幂等键：同一个键还在跑时，不再派第二次
+    pub idem: String,
+    pub attempt: u32,
+    pub max_retries: u32,
 }
 
 pub fn now() -> f64 {
@@ -180,6 +184,9 @@ pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Sh
                     artifacts: rec.artifacts,
                     outputs: Map::new(),
                     timeout: rec.timeout,
+                    idem: String::new(),
+                    attempt: 0,
+                    max_retries: 0,
                     duration: rec.duration,
                     started: rec.started,
                 },
@@ -362,6 +369,7 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
         n.online = true;
     }
     let cid = env.corr_id.clone();
+    let mut retry_info: Option<(String, String, String, u32, u32, String, f64)> = None;
     match env.kind.as_str() {
         "node.heartbeat" => {
             if let Some(n) = s.nodes.get_mut(node_id) {
@@ -422,10 +430,56 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                         .filter_map(|x| x.as_str().map(|s| s.to_string()))
                         .collect();
                 }
+                if !ok && nexus_retry::should_retry(j.attempt, j.max_retries, true, false) {
+                    retry_info = Some((
+                        j.expr.clone(),
+                        j.cmd.clone(),
+                        j.node.clone(),
+                        j.attempt,
+                        j.max_retries,
+                        j.idem.clone(),
+                        j.timeout,
+                    ));
+                }
             }
         }
         _ => {}
     }
+
+    // 失败自动重试：同一条命令、同一台机器，attempt + 1
+    if let Some((expr, cmd, node, attempt, max, idem, timeout)) = retry_info {
+        s.seq += 1;
+        let new_id = format!("J-{:03}", s.seq);
+        let env = Envelope::new(
+            "job.dispatch",
+            &new_id,
+            json!({ "cmd": cmd, "workdir": ".", "timeout_s": timeout }),
+        );
+        if let Some(n) = s.nodes.get(&node) {
+            let _ = n.tx.send(line(&env));
+        }
+        s.jobs.insert(
+            new_id.clone(),
+            Job {
+                id: new_id.clone(),
+                expr,
+                cmd,
+                node,
+                status: "running".to_string(),
+                lines: Vec::new(),
+                artifacts: Vec::new(),
+                outputs: Map::new(),
+                timeout,
+                duration: None,
+                started: now(),
+                idem,
+                attempt: attempt + 1,
+                max_retries: max,
+            },
+        );
+        println!("[hub] {new_id} 重试（{}/{}）", attempt + 1, max);
+    }
+
     persist(&s, &cid);
 }
 
@@ -585,6 +639,9 @@ fn insert_job(s: &mut State, expr: &str, cmd: &str, node: &str, status: &str) ->
             timeout: 600.0,
             duration: None,
             started: now(),
+            idem: String::new(),
+            attempt: 0,
+            max_retries: 0,
         },
     );
     id
@@ -724,10 +781,43 @@ pub fn dispatch_with_timeout(
     cmd: &str,
     timeout_s: f64,
 ) -> Result<String, String> {
+    dispatch_full(state, expr, cmd, timeout_s, "", 0)
+}
+
+/// 完整版：超时 + 幂等键 + 重试预算。
+///
+/// 幂等键命中"还在跑"的同名任务时直接返回它，不再派第二次。
+pub fn dispatch_full(
+    state: &Shared,
+    expr: &str,
+    cmd: &str,
+    timeout_s: f64,
+    idem: &str,
+    max_retries: u32,
+) -> Result<String, String> {
     // 刹车：高危命令在 Hub 侧就拦掉，不进入执行队列
     if nexus_policy::classify(cmd) == nexus_policy::Risk::L3 {
         return Err(format!("E_POLICY_301：高危命令被拦截：{cmd}"));
     }
+    // 幂等：同一个键还在跑，就把那条还给你
+    if let Some(key) = nexus_retry::normalize_key(idem) {
+        let existing = {
+            let s = state.lock().expect("state");
+            s.jobs
+                .values()
+                .find(|j| {
+                    j.idem == key
+                        && (nexus_retry::already_running(&j.status)
+                            || now() - j.started < nexus_retry::IDEM_WINDOW)
+                })
+                .map(|j| j.id.clone())
+        };
+        if let Some(id) = existing {
+            println!("[hub] 幂等命中 {key} → {id}");
+            return Ok(id);
+        }
+    }
+
     let mut s = state.lock().expect("state");
     ensure_running(&s)?;
     let (node_id, tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
@@ -747,6 +837,9 @@ pub fn dispatch_with_timeout(
             timeout: timeout_s,
             duration: None,
             started: now(),
+            idem: nexus_retry::normalize_key(idem).unwrap_or_default(),
+            attempt: 0,
+            max_retries,
         },
     );
     let env = Envelope::new(
@@ -759,6 +852,14 @@ pub fn dispatch_with_timeout(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
+
+
+
+
+
+
+
 
 
 

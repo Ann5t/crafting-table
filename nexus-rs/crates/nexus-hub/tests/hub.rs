@@ -115,6 +115,54 @@ async fn stop_blocks_new_jobs_and_cancels_running() {
 }
 
 #[tokio::test]
+async fn idempotency_key_prevents_double_dispatch() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let a = nexus_hub::dispatch_full(&hub, "tag:wsl", "echo once", 600.0, "order-42", 0).unwrap();
+    let b = nexus_hub::dispatch_full(&hub, "tag:wsl", "echo once", 600.0, "  ORDER-42 ", 0).unwrap();
+    assert_eq!(a, b, "同一个幂等键应当返回同一条任务");
+
+    let env = node.next().await.expect("第一次应当下发");
+    assert_eq!(env.corr_id, a);
+    assert!(node.next().await.is_none(), "不该重复下发");
+}
+
+#[tokio::test]
+async fn failed_job_is_retried_until_budget_runs_out() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let id = nexus_hub::dispatch_full(&hub, "tag:wsl", "flaky", 600.0, "", 1).unwrap();
+    let _ = node.next().await.expect("首发");
+
+    // 第一次失败 → 应该自动重试一次
+    node.send(Envelope::new(
+        "step.result",
+        &id,
+        json!({ "exit_code": 1, "duration_s": 0.1 }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let retry = node.next().await.expect("失败后应当重试");
+    assert_eq!(retry.kind, "job.dispatch");
+    assert_ne!(retry.corr_id, id, "重试是新任务");
+
+    // 第二次也失败 → 预算用完，不再重试
+    node.send(Envelope::new(
+        "step.result",
+        &retry.corr_id,
+        json!({ "exit_code": 1, "duration_s": 0.1 }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(node.next().await.is_none(), "重试预算用完了");
+
+    let s = hub.lock().unwrap();
+    assert_eq!(s.jobs[&retry.corr_id].attempt, 1);
+}
+
+#[tokio::test]
 async fn short_timeout_marks_job_failed() {
     let (hub, port) = boot().await;
     let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
@@ -423,6 +471,7 @@ async fn closed_connection_goes_offline_immediately() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!is_online(&hub, "T1"), "连接断了就应判离线");
 }
+
 
 
 

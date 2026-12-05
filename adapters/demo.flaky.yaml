@@ -1,0 +1,10 @@
+id: demo.flaky
+display: 演示：失败会重试一次
+os: []
+run:
+  cmd: exit 1
+  args: []
+  timeout_sec: 20
+retry:
+  on: [exit]
+  max: 1

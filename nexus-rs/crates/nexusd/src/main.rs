@@ -1,4 +1,4 @@
-//! nexusd：一个二进制，既是入口也是执行者。
+﻿//! nexusd：一个二进制，既是入口也是执行者。
 //!
 //! 组合方式：内部起一个 hub（注册表 + 调度），再起一个指向自己的 agent（本机执行）。
 //! 远程节点（WSL / 树莓派 / 手机）连到 hub 端口就成了同一张网里的设备。
@@ -214,7 +214,7 @@ fn resolve(t: &str) -> String {
     }
 }
 
-fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
+fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>) {
     let t = text.trim();
 
     if t.contains("简报") {
@@ -271,7 +271,14 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
         params.insert("workdir".to_string(), ".".to_string());
         let cmd = build_adapter_cmd(a, &params);
         let expr = if a.os.is_empty() { "*".to_string() } else { format!("os={}", a.os[0]) };
-        match nexus_hub::dispatch_with_timeout(&app.hub, &expr, &cmd, a.run.timeout_sec as f64) {
+        match nexus_hub::dispatch_full(
+        &app.hub,
+        &expr,
+        &cmd,
+        a.run.timeout_sec as f64,
+        "",
+        a.retry.max,
+    ) {
             Ok(id) => {
                 app.job_adapters.lock().expect("ja").insert(id.clone(), a.id.clone());
                 return (
@@ -350,17 +357,10 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
             return ("$ 后面写命令。".to_string(), None);
         }
         let expr = resolve(t);
-        return match nexus_hub::dispatch_checked(&app.hub, &expr, cmd) {
-            Ok(ticket) => {
-                app.audit("dispatch", cmd, !ticket.pending, format!("{} via $", ticket.id));
-                if ticket.pending {
-                    (
-                        format!("这条命令是破坏性的（L2），点确认才执行（{}）。", ticket.id),
-                        None,
-                    )
-                } else {
-                    (format!("跑了（{}）。", ticket.id), Some(json!({ "id": ticket.id })))
-                }
+        return match nexus_hub::dispatch_full(&app.hub, &expr, cmd, 600.0, idem, 0) {
+            Ok(id) => {
+                app.audit("dispatch", cmd, true, format!("{id} via $"));
+                (format!("跑了（{id}）。"), Some(json!({ "id": id })))
             }
             Err(e) => (format!("派不出去：{e}"), None),
         };
@@ -571,6 +571,9 @@ struct InMsg {
     text: String,
     #[serde(default)]
     attachment: Option<String>,
+    /// 幂等键：同一条请求重发不会派两次
+    #[serde(default)]
+    key: Option<String>,
 }
 
 async fn index() -> ([(header::HeaderName, &'static str); 2], &'static str) {
@@ -854,8 +857,9 @@ async fn message(State(app): State<Arc<App>>, Json(m): Json<InMsg>) -> Json<Valu
     app.thread.lock().expect("thread").push(user_item.clone());
 
     // 带图的消息不走"命令解析"：图到了，就当聊天处理
+    let idem = m.key.unwrap_or_default();
     let (reply, job) = if attach.is_empty() {
-        reply_text(&app, &text)
+        reply_text(&app, &text, &idem)
     } else {
         let name = attach.rsplit('/').next().unwrap_or(&attach).to_string();
         (
@@ -1169,7 +1173,14 @@ async fn api_run_adapter(State(app): State<Arc<App>>, Json(r): Json<RunReq>) -> 
             format!("os={}", a.os[0])
         }
     });
-    match nexus_hub::dispatch_with_timeout(&app.hub, &expr, &cmd, a.run.timeout_sec as f64) {
+    match nexus_hub::dispatch_full(
+        &app.hub,
+        &expr,
+        &cmd,
+        a.run.timeout_sec as f64,
+        "",
+        a.retry.max,
+    ) {
         Ok(id) => {
             app.job_adapters.lock().expect("ja").insert(id.clone(), a.id.clone());
             Json(json!({ "ok": true, "id": id, "cmd": cmd }))
@@ -1624,6 +1635,10 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
+
+
 
 
 

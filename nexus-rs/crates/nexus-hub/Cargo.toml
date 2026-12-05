@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "nexus-hub"
 description = "Nexus 值班节点：注册表、调度、任务状态。"
 version.workspace = true
@@ -11,8 +11,10 @@ serde_json = "1"
 nexus-protocol = { path = "../nexus-protocol" }
 nexus-store = { path = "../nexus-store" }
 nexus-policy = { path = "../nexus-policy" }
+nexus-retry = { path = "../nexus-retry" }
 base64 = "0.22"
 getrandom = "0.3"
+
 
 
 
