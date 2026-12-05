@@ -1,6 +1,6 @@
 ﻿; Nexus Windows 安装包（Inno Setup）
 #define MyAppName "Nexus"
-#define MyAppVersion "1.1.2"
+#define MyAppVersion "1.1.3"
 #define MyAppPublisher "Nexus"
 #define MyAppExeName "nexusd.exe"
 
