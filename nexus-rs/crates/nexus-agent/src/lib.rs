@@ -58,6 +58,7 @@ fn write_chunk(
     // 否则会把两个文件的分片拼在一起（最终校验虽然能拦住，但永远传不完）。
     let mut have: usize = 0;
     let mut same_file = true;
+    let mut busy = false;
     if let Ok(txt) = std::fs::read_to_string(&idx) {
         let mut lines = txt.lines();
         let recorded = lines.next().unwrap_or("").trim().to_string();
@@ -65,12 +66,26 @@ fn write_chunk(
             .next()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0);
+        let updated: f64 = lines
+            .next()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0.0);
         if !recorded.is_empty() && !expect_sha.is_empty() && recorded != expect_sha {
-            same_file = false;
-            have = 0;
+            // 换了文件：如果另一条传输刚还在写，就别抢；超过 2 分钟算它已经死了
+            if have > 0 && now_secs() - updated < 120.0 {
+                busy = true;
+            } else {
+                same_file = false;
+                have = 0;
+            }
         } else if recorded.is_empty() {
             have = 0;
         }
+    }
+    if busy {
+        return Err(std::io::Error::other(
+            "这个路径正在被另一条传输写入（内容不同），等它结束或换个路径",
+        ));
     }
     if !same_file {
         let _ = std::fs::remove_file(&part);
@@ -97,7 +112,10 @@ fn write_chunk(
     f.write_all(data)?;
     f.flush()?;
     have = seq + 1;
-    std::fs::write(&idx, format!("{expect_sha}\n{have}\n"))?;
+    std::fs::write(
+        &idx,
+        format!("{expect_sha}\n{have}\n{:.3}\n", now_secs()),
+    )?;
 
     if have == total {
         let all = std::fs::read(&part)?;
@@ -1475,6 +1493,45 @@ mod chunk_tests {
     }
 
     #[test]
+    fn concurrent_paths_do_not_interfere() {
+        let a = tmp("p-a.bin");
+        let b = tmp("p-b.bin");
+        clean(&a);
+        clean(&b);
+
+        let da = b"aaaa-part1-part2";
+        let db = b"bbbb-part1-part2";
+        let sa = nexus_protocol::sha256_hex(da);
+        let sb = nexus_protocol::sha256_hex(db);
+
+        // 交错写入两条传输
+        assert_eq!(write_chunk(&a, 0, 2, &sa, b"aaaa-part1-").unwrap().0, 1);
+        assert_eq!(write_chunk(&b, 0, 2, &sb, b"bbbb-part1-").unwrap().0, 1);
+        assert_eq!(write_chunk(&a, 1, 2, &sa, b"part2").unwrap().0, 2);
+        assert_eq!(write_chunk(&b, 1, 2, &sb, b"part2").unwrap().0, 2);
+
+        assert_eq!(std::fs::read(&a).unwrap(), da);
+        assert_eq!(std::fs::read(&b).unwrap(), db);
+        clean(&a);
+        clean(&b);
+    }
+
+    #[test]
+    fn same_path_from_two_transfers_is_refused() {
+        let p = tmp("p-busy.bin");
+        clean(&p);
+        let first = b"first-file-content";
+        let second = b"second-file-content";
+        write_chunk(&p, 0, 2, &nexus_protocol::sha256_hex(first), b"first-").unwrap();
+
+        // 另一条传输想写同一个路径：必须明确报错，而不是把第一条踩坏
+        let err = write_chunk(&p, 0, 2, &nexus_protocol::sha256_hex(second), b"second").unwrap_err();
+        assert!(err.to_string().contains("正在被另一条传输写入"), "{err}");
+        assert!(!std::path::Path::new(&p).exists(), "第一条还没写完，不该产出成品");
+        clean(&p);
+    }
+
+    #[test]
     fn resume_state_is_bound_to_the_file_hash() {
         let path = tmp("d.bin");
         clean(&path);
@@ -1482,9 +1539,18 @@ mod chunk_tests {
         let sha1 = nexus_protocol::sha256_hex(first);
         write_chunk(&path, 0, 2, &sha1, b"AA").unwrap();
 
-        // 换了一个文件（哈希不同）却想接在旧 .part 后面 → 必须丢掉旧的重新来
+        // 同一个路径、换了文件：刚写过（2 分钟内）算"正在被占用"，要明确拒绝
         let second = b"BBBB";
         let sha2 = nexus_protocol::sha256_hex(second);
+        let busy = write_chunk(&path, 0, 2, &sha2, b"BB").unwrap_err();
+        assert!(busy.to_string().contains("正在被另一条传输写入"), "{busy}");
+
+        // 把上次的时间戳改成 10 分钟前，模拟"上一次早死了" → 允许从头来
+        std::fs::write(
+            format!("{path}.part.idx"),
+            format!("{sha1}\n1\n{}\n", 1796000000.0_f64 - 600.0),
+        )
+        .unwrap();
         let (have, dup) = write_chunk(&path, 0, 2, &sha2, b"BB").unwrap();
         assert_eq!((have, dup), (1, false), "换文件后应当从 0 重新开始");
         let (have2, _) = write_chunk(&path, 1, 2, &sha2, b"BB").unwrap();
