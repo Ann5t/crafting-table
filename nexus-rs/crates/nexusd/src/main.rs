@@ -65,7 +65,7 @@ struct App {
     muted: Mutex<Vec<String>>,
     sched_seq: Mutex<u32>,
     thread: Mutex<Vec<Value>>,
-    token: String,
+    token: Mutex<String>,
     hub_port: u16,
     started: f64,
 }
@@ -89,8 +89,35 @@ fn load_token() -> String {
     let mut buf = [0u8; 32];
     let _ = getrandom::fill(&mut buf);
     let token: String = buf.iter().map(|b| format!("{b:02x}")).collect();
-    let _ = std::fs::write(&path, &token);
+    write_token_file(&path, &token);
     token
+}
+
+/// 写 token：顺手把权限收到 0600（Windows 上做不到就跳过，文档里说清楚）。
+fn write_token_file(path: &str, token: &str) {
+    let _ = std::fs::write(path, token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+fn token_path() -> String {
+    std::env::var("NEXUS_TOKEN_FILE").unwrap_or_else(|_| "nexus.token".to_string())
+}
+
+/// 常数时间比较：不让响应时间泄露"前几位对不对"。
+fn token_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 /// 除了静态页，所有 /api 都要求 `Authorization: Bearer <token>` 或 `?token=`。
@@ -107,12 +134,18 @@ async fn require_token(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| t == app.token)
+        .map(|t| token_eq(t, &app.token.lock().expect("token")))
         .unwrap_or(false);
     let query_ok = req
         .uri()
         .query()
-        .map(|q| q.split('&').any(|kv| kv.strip_prefix("token=") == Some(app.token.as_str())))
+        .map(|q| {
+            let token = app.token.lock().expect("token").clone();
+            q.split('&').any(|kv| match kv.strip_prefix("token=") {
+                Some(v) => token_eq(v, &token),
+                None => false,
+            })
+        })
         .unwrap_or(false);
     if header_ok || query_ok {
         Ok(next.run(req).await)
@@ -411,6 +444,24 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
             }
             Err(e) => (format!("派不出去：{e}"), None),
         };
+    }
+
+    if t.contains("换令牌") || t.contains("轮换令牌") {
+        let mut buf = [0u8; 32];
+        let _ = getrandom::fill(&mut buf);
+        let fresh: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+        {
+            let mut tk = app.token.lock().expect("token");
+            *tk = fresh.clone();
+        }
+        if std::env::var("NEXUS_TOKEN").is_err() {
+            write_token_file(&token_path(), &fresh);
+        }
+        app.audit("token.rotate", "hub", true, "");
+        return (
+            format!("新令牌：{fresh}\\n旧令牌立刻失效，记得用新的重新打开界面。"),
+            None,
+        );
     }
 
     if let Some(rest) = t.strip_prefix("搜") {
@@ -912,6 +963,21 @@ async fn api_enroll(State(app): State<Arc<App>>) -> Json<Value> {
 
 async fn api_brief(State(app): State<Arc<App>>) -> Json<Value> {
     Json(brief_value(&app))
+}
+
+async fn api_token_rotate(State(app): State<Arc<App>>) -> Json<Value> {
+    let mut buf = [0u8; 32];
+    let _ = getrandom::fill(&mut buf);
+    let fresh: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    {
+        let mut t = app.token.lock().expect("token");
+        *t = fresh.clone();
+    }
+    if std::env::var("NEXUS_TOKEN").is_err() {
+        write_token_file(&token_path(), &fresh);
+    }
+    app.audit("token.rotate", "hub", true, "");
+    Json(json!({ "ok": true, "token": fresh }))
 }
 
 fn muted_path() -> std::path::PathBuf {
@@ -1891,7 +1957,7 @@ async fn main() {
         muted: Mutex::new(load_muted()),
         sched_seq: Mutex::new(0),
         thread: Mutex::new(restored),
-        token: token.clone(),
+        token: Mutex::new(token.clone()),
         hub_port,
         started: now(),
     });
@@ -1936,6 +2002,7 @@ async fn main() {
         .route("/api/notices", get(api_notices))
         .route("/api/notices/read", post(api_notices_read))
         .route("/api/notices/feedback", post(api_feedback))
+        .route("/api/token/rotate", post(api_token_rotate))
         .route("/api/memory", get(memory_list))
         .route(
             "/api/memory/{name}",
@@ -2036,4 +2103,17 @@ async fn main() {
 
 
 
+
+
+#[cfg(test)]
+mod token_tests {
+    #[test]
+    fn constant_time_compare_behaves_like_equality() {
+        assert!(super::token_eq("abc", "abc"));
+        assert!(!super::token_eq("abc", "abd"));
+        assert!(!super::token_eq("abc", "abcd"));
+        assert!(!super::token_eq("", "a"));
+        assert!(super::token_eq("", ""));
+    }
+}
 
