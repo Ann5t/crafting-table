@@ -1,7 +1,10 @@
-name: desktop
+﻿name: desktop
 
 # 桌面壳：Tauri 打包成 Windows 安装包（NSIS）。
 # 打 tag 时自动挂到 Release；平时可以手动 dispatch 出个包来试。
+
+permissions:
+  contents: write
 
 on:
   push:
@@ -45,3 +48,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: out/*.exe
+
