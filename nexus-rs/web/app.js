@@ -468,7 +468,15 @@ async function noticesLoad() {
       const li = document.createElement('li');
       li.className = 'notice' + (n.read ? '' : ' unread');
       li.innerHTML = `<span class="n-title">${esc(n.title)}<span class="n-time">${hhmmss(n.ts)}</span></span>
-                      <span class="n-body">${esc(n.body)}</span>`;
+                      <span class="n-body">${esc(n.body)}</span>
+                      <span class="n-act"><button class="fb" data-v="useful">有用</button><button class="fb" data-v="mute">别推了</button></span>`;
+      li.querySelectorAll('.fb').forEach((b) => {
+        b.onclick = async (ev) => {
+          ev.stopPropagation();
+          await jsend('/api/notices/feedback', { title: n.title, verdict: b.dataset.v });
+          noticesLoad();
+        };
+      });
       ul.appendChild(li);
     });
     if (!r.items || !r.items.length) ul.innerHTML = '<li style="color:#3E454E">没有提醒</li>';

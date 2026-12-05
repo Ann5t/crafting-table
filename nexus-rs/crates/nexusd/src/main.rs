@@ -61,6 +61,8 @@ struct App {
     pending_memory: Mutex<Option<String>>,
     budget: Mutex<Budget>,
     backlog: Mutex<Backlog>,
+    /// 用户说过「别推了」的标题（持久化到 muted.txt）
+    muted: Mutex<Vec<String>>,
     sched_seq: Mutex<u32>,
     thread: Mutex<Vec<Value>>,
     token: String,
@@ -912,6 +914,54 @@ async fn api_brief(State(app): State<Arc<App>>) -> Json<Value> {
     Json(brief_value(&app))
 }
 
+fn muted_path() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("NEXUS_MUTED").unwrap_or_else(|_| "muted.txt".to_string()))
+}
+
+fn load_muted() -> Vec<String> {
+    std::fs::read_to_string(muted_path())
+        .map(|s| {
+            s.lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_muted(list: &[String]) {
+    let body = list.join("\n");
+    let _ = std::fs::write(muted_path(), body);
+}
+
+#[derive(Deserialize)]
+struct FeedbackReq {
+    title: String,
+    verdict: String,
+}
+
+async fn api_feedback(
+    State(app): State<Arc<App>>,
+    Json(r): Json<FeedbackReq>,
+) -> Json<Value> {
+    match r.verdict.as_str() {
+        "mute" => {
+            let mut m = app.muted.lock().expect("muted");
+            if !m.iter().any(|x| x == &r.title) {
+                m.push(r.title.clone());
+            }
+            save_muted(&m);
+            app.audit("notice.mute", &r.title, true, "");
+            Json(json!({ "ok": true, "muted": m.len() }))
+        }
+        "useful" => {
+            app.audit("notice.useful", &r.title, true, "");
+            Json(json!({ "ok": true }))
+        }
+        _ => Json(json!({ "ok": false, "error": "verdict 只能是 useful 或 mute" })),
+    }
+}
+
 async fn api_notices(State(app): State<Arc<App>>) -> Json<Value> {
     let used = app
         .budget
@@ -1572,6 +1622,12 @@ async fn api_adapters(State(app): State<Arc<App>>) -> Json<Value> {
 impl App {
     /// 记录一条提醒；去重、免打扰、webhook 都在这里收口。
     fn push_notice(&self, n: Notice, key: &str) {
+        // 用户说过别推的，直接不发
+        if let Ok(m) = self.muted.lock()
+            && nexus_notify::is_muted(&n.title, &m)
+        {
+            return;
+        }
         let send = {
             let mut d = self.dedupe.lock().expect("dedupe");
             d.should_send(key, n.ts)
@@ -1832,6 +1888,7 @@ async fn main() {
                 .unwrap_or(20),
         )),
         backlog: Mutex::new(Backlog::new(50)),
+        muted: Mutex::new(load_muted()),
         sched_seq: Mutex::new(0),
         thread: Mutex::new(restored),
         token: token.clone(),
@@ -1878,6 +1935,7 @@ async fn main() {
         .route("/api/brief", get(api_brief))
         .route("/api/notices", get(api_notices))
         .route("/api/notices/read", post(api_notices_read))
+        .route("/api/notices/feedback", post(api_feedback))
         .route("/api/memory", get(memory_list))
         .route(
             "/api/memory/{name}",
@@ -1897,6 +1955,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 

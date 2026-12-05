@@ -136,6 +136,17 @@ impl Backlog {
     }
 }
 
+/// 用户说过"别推了"的标题：命中就不发。
+///
+/// 用前缀匹配，这样"任务失败"能把"任务失败：J-1 在 RPI"一起挡住。
+pub fn is_muted(title: &str, muted: &[String]) -> bool {
+    let t = title.to_lowercase();
+    muted.iter().any(|m| {
+        let m = m.to_lowercase();
+        !m.is_empty() && (t == m || t.starts_with(&m))
+    })
+}
+
 /// 免打扰：22:00–07:00 之间，非失败类通知先压着。
 pub fn in_quiet_hours(hour: u32) -> bool {
     !(7..22).contains(&hour)
@@ -210,12 +221,23 @@ mod tests {
     }
 
     #[test]
+    fn muted_titles_are_suppressed_by_prefix() {
+        let muted = vec!["任务失败".to_string(), "节点离线".to_string()];
+        assert!(is_muted("任务失败", &muted));
+        assert!(is_muted("任务失败：J-1 在 RPI", &muted));
+        assert!(is_muted("节点离线", &muted));
+        assert!(!is_muted("值班简报", &muted));
+        assert!(!is_muted("任何东西", &[]));
+    }
+
+    #[test]
     fn quiet_hours_only_let_failures_through() {
         assert!(allowed_in_quiet("任务失败"));
         assert!(allowed_in_quiet("节点离线"));
         assert!(!allowed_in_quiet("值班简报"));
     }
 }
+
 
 
 

@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "nexus-audit"
 description = "审计日志：谁在什么时候对什么做了什么。内存环 + 逐行 JSON。"
 version.workspace = true
@@ -8,3 +8,5 @@ license.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+

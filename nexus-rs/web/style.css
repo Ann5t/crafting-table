@@ -433,3 +433,11 @@ kbd{font-family:var(--mono);font-size:9.5px;color:var(--faint);border:1px solid 
 /* 下线按钮：比隔离更狠，红一点 */
 .dev-k{border:1px solid rgba(248,81,73,.28);background:transparent;color:#C98B8B;font-family:var(--mono);font-size:9px;padding:1px 6px;border-radius:3px;cursor:pointer}
 .dev-k:hover{color:#F0988F;border-color:rgba(248,81,73,.5)}
+
+/* 提醒上的反馈按钮 */
+.n-act{display:flex;gap:6px;margin-top:4px}
+.fb{
+  border:1px solid var(--line);background:transparent;color:#3E454E;
+  font-family:var(--mono);font-size:9px;padding:1px 6px;border-radius:3px;cursor:pointer;
+}
+.fb:hover{color:var(--dim);border-color:#3B424B}
