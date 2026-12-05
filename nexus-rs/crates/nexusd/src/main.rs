@@ -44,6 +44,38 @@ struct Schedule {
     next: chrono::NaiveDateTime,
 }
 
+/// 一个对等 hub。
+#[derive(Debug, Clone)]
+struct Peer {
+    url: String,
+    token: String,
+}
+
+/// NEXUS_PEERS="http://a:8081|token1,http://b:8082|token2"
+fn peers_from_env() -> Vec<Peer> {
+    let Ok(raw) = std::env::var("NEXUS_PEERS") else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|item| {
+            let item = item.trim();
+            if item.is_empty() {
+                return None;
+            }
+            let (url, token) = match item.split_once('|') {
+                Some((u, t)) => (u.trim().to_string(), t.trim().to_string()),
+                None => (item.to_string(), String::new()),
+            };
+            Some(Peer { url, token })
+        })
+        .collect()
+}
+
+/// 记忆合并规则：对端更新时间更晚才覆盖（本地新写的不会被旧数据盖掉）。
+fn take_remote(local_updated: f64, remote_updated: f64) -> bool {
+    remote_updated > local_updated + 0.001
+}
+
 struct App {
     hub: Shared,
     store: Option<Arc<Store>>,
@@ -66,6 +98,10 @@ struct App {
     sched_seq: Mutex<u32>,
     thread: Mutex<Vec<Value>>,
     token: Mutex<String>,
+    /// 对等 hub（NEXUS_PEERS="url|token,url|token"）
+    peers: Mutex<Vec<Peer>>,
+    /// 从对端看到的最新状态：设备镜像 + 上次同步结果
+    mirror: Mutex<Value>,
     hub_port: u16,
     started: f64,
 }
@@ -1153,6 +1189,152 @@ async fn api_brief(State(app): State<Arc<App>>) -> Json<Value> {
     Json(brief_value(&app))
 }
 
+
+/// 从对等 hub 拉一次快照并合并。
+async fn sync_once(app: &Arc<App>) {
+    let peers = app.peers.lock().map(|p| p.clone()).unwrap_or_default();
+    if peers.is_empty() {
+        return;
+    }
+    let mut results = Vec::new();
+    let mut devices: Vec<Value> = Vec::new();
+    for p in peers {
+        let snap = match fetch_peer_snapshot(&p).await {
+            Ok(v) => v,
+            Err(e) => {
+                results.push(json!({ "url": p.url, "ok": false, "error": e }));
+                continue;
+            }
+        };
+        let mut taken = 0;
+        if let Some(items) = snap.get("memory").and_then(|v| v.as_array()) {
+            for it in items {
+                let name = it.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let body = it.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                let title = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let scope = it.get("scope").and_then(|v| v.as_str()).unwrap_or("global");
+                let remote_updated = it.get("updated").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                if name.is_empty() {
+                    continue;
+                }
+                let local_updated = app
+                    .mem
+                    .get(name)
+                    .map(|d| d.meta.updated)
+                    .unwrap_or(0.0);
+                if take_remote(local_updated, remote_updated) {
+                    let _ = app.mem.put(name, title, scope, body);
+                    taken += 1;
+                }
+            }
+        }
+        if let Some(ds) = snap.get("devices").and_then(|v| v.as_array()) {
+            for d in ds {
+                devices.push(d.clone());
+            }
+        }
+        results.push(json!({
+            "url": p.url,
+            "ok": true,
+            "memory_taken": taken,
+            "devices": snap.get("devices").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+        }));
+    }
+    if let Ok(mut m) = app.mirror.lock() {
+        *m = json!({ "devices": devices, "last": results });
+    }
+}
+
+/// 拉对端快照（对端要开着 /api/sync/snapshot）。
+async fn fetch_peer_snapshot(peer: &Peer) -> Result<Value, String> {
+    let url = format!("{}/api/sync/snapshot", peer.url.trim_end_matches('/'));
+    let (status, body) = http_get_json(&url, &peer.token).await?;
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
+    }
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+/// 极简 GET：只用来互相拉快照，不值得引入新依赖。
+async fn http_get_json(url: &str, token: &str) -> Result<(u16, String), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "只支持 http://".to_string())?;
+    let (hostport, path) = match rest.split_once('/') {
+        Some((h, p)) => (h.to_string(), format!("/{p}")),
+        None => (rest.to_string(), "/".to_string()),
+    };
+    let mut stream = tokio::net::TcpStream::connect(&hostport)
+        .await
+        .map_err(|e| e.to_string())?;
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {hostport}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = match text.split_once("\r\n\r\n") {
+        Some((_, b)) => b.to_string(),
+        None => String::new(),
+    };
+    Ok((status, body))
+}
+
+/// 每 NEXUS_SYNC_SECS 秒（默认 30）跟对等 hub 对一次账。
+fn spawn_sync(app: Arc<App>) {
+    if app.peers.lock().map(|p| p.is_empty()).unwrap_or(true) {
+        return;
+    }
+    let secs: u64 = std::env::var("NEXUS_SYNC_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(30);
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(std::time::Duration::from_secs(secs.max(5)));
+        loop {
+            iv.tick().await;
+            sync_once(&app).await;
+        }
+    });
+}
+
+async fn api_sync_snapshot(State(app): State<Arc<App>>) -> Json<Value> {
+    let memory: Vec<Value> = app
+        .mem
+        .list()
+        .into_iter()
+        .filter_map(|m| app.mem.get(&m.name).ok())
+        .map(|d| {
+            json!({
+                "name": d.meta.name,
+                "title": d.meta.title,
+                "scope": d.meta.scope,
+                "updated": d.meta.updated,
+                "bytes": d.meta.bytes,
+                "body": d.body,
+            })
+        })
+        .collect();
+    let devices = nodes_json(&app);
+    Json(json!({ "memory": memory, "devices": devices }))
+}
+
+async fn api_sync_now(State(app): State<Arc<App>>) -> Json<Value> {
+    sync_once(&app).await;
+    let m = app.mirror.lock().map(|x| x.clone()).unwrap_or_else(|_| json!({}));
+    Json(json!({ "ok": true, "mirror": m }))
+}
+
 async fn api_token_rotate(State(app): State<Arc<App>>) -> Json<Value> {
     let mut buf = [0u8; 32];
     let _ = getrandom::fill(&mut buf);
@@ -1244,6 +1426,12 @@ async fn state(State(app): State<Arc<App>>) -> Json<Value> {
     let stopped = app.hub.lock().map(|s| s.stopped).unwrap_or(false);
     Json(json!({
         "nodes": nodes_json(&app),
+        "peers": app
+            .peers
+            .lock()
+            .map(|p| p.iter().map(|x| json!({ "url": x.url })).collect::<Vec<_>>())
+            .unwrap_or_default(),
+        "mirror": app.mirror.lock().map(|m| m.clone()).unwrap_or_else(|_| json!({})),
         "jobs": jobs_json(&app),
         "thread": thread,
         "unread": unread,
@@ -2146,12 +2334,15 @@ async fn main() {
         sched_seq: Mutex::new(0),
         thread: Mutex::new(restored),
         token: Mutex::new(token.clone()),
+        peers: Mutex::new(peers_from_env()),
+        mirror: Mutex::new(json!({ "devices": [], "last": [] })),
         hub_port,
         started: now(),
     });
     spawn_alerts(app.clone());
     spawn_schedules(app.clone());
     spawn_adapter_outputs(app.clone());
+    spawn_sync(app.clone());
 
     let router = Router::new()
         .route("/", get(index))
@@ -2196,6 +2387,8 @@ async fn main() {
         .route("/api/notices/read", post(api_notices_read))
         .route("/api/notices/feedback", post(api_feedback))
         .route("/api/token/rotate", post(api_token_rotate))
+        .route("/api/sync/snapshot", get(api_sync_snapshot))
+        .route("/api/sync/now", post(api_sync_now))
         .route("/api/memory", get(memory_list))
         .route(
             "/api/memory/{name}",
@@ -2312,3 +2505,15 @@ mod token_tests {
 
 
 
+
+#[cfg(test)]
+mod sync_tests {
+    #[test]
+    fn newer_remote_wins_only_strictly_newer() {
+        use super::take_remote;
+        assert!(take_remote(100.0, 200.0));
+        assert!(!take_remote(200.0, 100.0));
+        assert!(!take_remote(100.0, 100.0));
+        assert!(!take_remote(100.0, 100.0005));
+    }
+}
