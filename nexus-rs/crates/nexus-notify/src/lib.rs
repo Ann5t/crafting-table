@@ -1,4 +1,4 @@
-//! 通知的策略层：什么时候该发、发什么、怎么去重。
+﻿//! 通知的策略层：什么时候该发、发什么、怎么去重。
 //!
 //! 真正发 HTTP 的事不在这里——这里只产出"该不该发"和"发什么"，
 //! 这样规则可以单独测，不会因为网络抖动而测试失败。
@@ -65,6 +65,44 @@ impl Deduper {
     }
 }
 
+/// 打扰预算：一天最多推多少条。超了就攒着，明天再说。
+#[derive(Debug, Default)]
+pub struct Budget {
+    day: u64,
+    used: u32,
+    max: u32,
+}
+
+impl Budget {
+    pub fn new(max: u32) -> Self {
+        Self { day: 0, used: 0, max }
+    }
+
+    fn roll(&mut self, now: f64) {
+        let today = (now / 86_400.0) as u64;
+        if today != self.day {
+            self.day = today;
+            self.used = 0;
+        }
+    }
+
+    /// 今天还有没有额度。不改变计数。
+    pub fn can_send(&mut self, now: f64) -> bool {
+        self.roll(now);
+        self.used < self.max
+    }
+
+    /// 记一次发送（关键通知即使超额也会记，用来观察真实推送量）。
+    pub fn record(&mut self, now: f64) {
+        self.roll(now);
+        self.used += 1;
+    }
+
+    pub fn used_today(&self) -> u32 {
+        self.used
+    }
+}
+
 /// 免打扰：22:00–07:00 之间，非失败类通知先压着。
 pub fn in_quiet_hours(hour: u32) -> bool {
     !(7..22).contains(&hour)
@@ -107,9 +145,31 @@ mod tests {
     }
 
     #[test]
+    fn daily_budget_stops_after_max() {
+        let mut b = Budget::new(3);
+        for i in 0..3 {
+            assert!(b.can_send(i as f64));
+            b.record(i as f64);
+        }
+        assert!(!b.can_send(3.0), "第 4 条应当被预算挡住");
+        assert_eq!(b.used_today(), 3);
+    }
+
+    #[test]
+    fn budget_resets_next_day() {
+        let mut b = Budget::new(1);
+        assert!(b.can_send(86_400.0 * 100.0 + 5.0));
+        b.record(86_400.0 * 100.0 + 5.0);
+        assert!(!b.can_send(86_400.0 * 100.0 + 6.0));
+        assert!(b.can_send(86_400.0 * 101.0 + 1.0), "换一天应当重置");
+    }
+
+    #[test]
     fn quiet_hours_only_let_failures_through() {
         assert!(allowed_in_quiet("任务失败"));
         assert!(allowed_in_quiet("节点离线"));
         assert!(!allowed_in_quiet("值班简报"));
     }
 }
+
+

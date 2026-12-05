@@ -1,4 +1,4 @@
-﻿//! nexusd：一个二进制，既是入口也是执行者。
+//! nexusd：一个二进制，既是入口也是执行者。
 //!
 //! 组合方式：内部起一个 hub（注册表 + 调度），再起一个指向自己的 agent（本机执行）。
 //! 远程节点（WSL / 树莓派 / 手机）连到 hub 端口就成了同一张网里的设备。
@@ -23,7 +23,7 @@ use nexus_script::{default_shell, render as render_script};
 use nexus_audit::{Entry, Log as AuditLog};
 use nexus_trend::{JobRow, bucketize, render as render_trend};
 use nexus_cron::Cron;
-use nexus_notify::{Deduper, Notice};
+use nexus_notify::{Budget, Deduper, Notice};
 use base64::engine::general_purpose::STANDARD as B64;
 use nexus_hub::Shared;
 use nexus_memory::{Memory, Meta};
@@ -56,6 +56,7 @@ struct App {
     job_adapters: Mutex<std::collections::HashMap<String, String>>,
     webhook: Mutex<Option<String>>,
     dedupe: Mutex<Deduper>,
+    budget: Mutex<Budget>,
     sched_seq: Mutex<u32>,
     thread: Mutex<Vec<Value>>,
     token: String,
@@ -811,8 +812,13 @@ async fn api_brief(State(app): State<Arc<App>>) -> Json<Value> {
 }
 
 async fn api_notices(State(app): State<Arc<App>>) -> Json<Value> {
+    let used = app
+        .budget
+        .lock()
+        .map(|b| b.used_today())
+        .unwrap_or(0);
     let n = app.notices.lock().expect("notices").clone();
-    Json(json!({ "items": n }))
+    Json(json!({ "items": n, "budget_used": used }))
 }
 
 async fn api_notices_read(State(app): State<Arc<App>>) -> Json<Value> {
@@ -991,6 +997,8 @@ impl App {
 struct AuditQuery {
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1138,7 +1146,28 @@ async fn serve_upload(Path(name): Path<String>) -> Response {
 async fn api_audit(
     State(app): State<Arc<App>>,
     axum::extract::Query(q): axum::extract::Query<AuditQuery>,
-) -> Json<Value> {
+) -> Response {
+    if q.format.as_deref() == Some("jsonl") {
+        let body = app
+            .audit
+            .lock()
+            .map(|l| {
+                l.recent(1000)
+                    .iter()
+                    .map(|e| e.line())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        return (
+            [
+                (axum::http::header::CONTENT_TYPE, "application/x-ndjson"),
+                (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=audit.jsonl"),
+            ],
+            body,
+        )
+            .into_response();
+    }
     let limit = q.limit.unwrap_or(100).min(1000);
     let items: Vec<Value> = app
         .audit
@@ -1153,7 +1182,7 @@ async fn api_audit(
                 .collect()
         })
         .unwrap_or_default();
-    Json(json!({ "items": items }))
+    Json(json!({ "items": items })).into_response()
 }
 
 // ---------------------------------------------------------------- 适配器
@@ -1447,6 +1476,15 @@ impl App {
         if nexus_notify::in_quiet_hours(hour) && !nexus_notify::allowed_in_quiet(&n.title) {
             return;
         }
+        // 失败/离线这类突破每日预算；其余按预算来，超了就只留在界面里
+        let critical = nexus_notify::allowed_in_quiet(&n.title);
+        let can = self.budget.lock().map(|mut b| b.can_send(n.ts)).unwrap_or(true);
+        if !critical && !can {
+            return;
+        }
+        if let Ok(mut b) = self.budget.lock() {
+            b.record(n.ts);
+        }
 
         let url = self.webhook.lock().expect("webhook").clone();
         if let Some(url) = url {
@@ -1656,6 +1694,12 @@ async fn main() {
         job_adapters: Mutex::new(std::collections::HashMap::new()),
         webhook: Mutex::new(std::env::var("NEXUS_WEBHOOK").ok().filter(|s| !s.is_empty())),
         dedupe: Mutex::new(Deduper::default()),
+        budget: Mutex::new(Budget::new(
+            std::env::var("NEXUS_DAILY_NOTICES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20),
+        )),
         sched_seq: Mutex::new(0),
         thread: Mutex::new(restored),
         token: token.clone(),
@@ -1720,6 +1764,8 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
 
 
 
