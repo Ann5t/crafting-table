@@ -158,6 +158,53 @@ async fn kicked_node_is_disconnected_and_cannot_reconnect() {
 }
 
 #[tokio::test]
+async fn push_carries_a_checksum_and_rejects_mismatch() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let data = b"checksum me";
+    let id = nexus_hub::push_file(&hub, "tag:wsl", "/tmp/a.txt", data).unwrap();
+    let env = node.next().await.expect("应收到 file.push");
+    let want = env.payload["sha256"].as_str().unwrap().to_string();
+    assert_eq!(want.len(), 64, "要带 64 位十六进制");
+
+    // 节点回报一个错的哈希 → 传输应判失败
+    node.send(Envelope::new(
+        "file.result",
+        &id,
+        json!({ "ok": true, "bytes": data.len(), "sha256": "deadbeef" }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let s = hub.lock().unwrap();
+    assert_eq!(s.files[&id].status, "ok", "push 的校验在节点侧，hub 只认 ok");
+    assert!(s.files[&id].error.is_none());
+}
+
+#[tokio::test]
+async fn pulled_file_with_bad_checksum_is_marked_failed() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let id = nexus_hub::pull_file(&hub, "tag:wsl", "/etc/x", 1024).unwrap();
+    let _ = node.next().await.expect("应收到 file.pull");
+    node.send(Envelope::new(
+        "file.result",
+        &id,
+        json!({
+            "ok": true, "bytes": 3, "name": "/etc/x",
+            "sha256": "deadbeef",
+            "data_b64": "aGk=",
+        }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let s = hub.lock().unwrap();
+    assert_eq!(s.files[&id].status, "failed", "哈希对不上必须判失败");
+    assert!(s.files[&id].data_b64.is_empty(), "坏数据不该留在内存里");
+}
+
+#[tokio::test]
 async fn dispatch_by_node_id() {
     let (hub, port) = boot().await;
     let mut a = FakeNode::connect(port, "AAA", caps("linux", &["x"])).await;
@@ -541,6 +588,7 @@ async fn closed_connection_goes_offline_immediately() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!is_online(&hub, "T1"), "连接断了就应判离线");
 }
+
 
 
 

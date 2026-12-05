@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use nexus_protocol::{Caps, Envelope, matches};
+use nexus_protocol::{Caps, Envelope, matches, sha256_hex};
 use nexus_store::{JobRecord, Store};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -458,6 +458,17 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                         .and_then(|v| v.as_str())
                         .map(|x| x.to_string());
                 }
+                // 对端回来的哈希要和我们对得上，不然就当失败（"传坏了自己不知道"最坑）
+                if t.status == "ok"
+                    && let Some(back) = env.payload.get("sha256").and_then(|v| v.as_str())
+                    && !back.is_empty()
+                    && back != sha256_hex(&B64.decode(&t.data_b64).unwrap_or_default())
+                    && t.kind == "pull"
+                {
+                    t.status = "failed".to_string();
+                    t.error = Some(format!("校验不通过：期望 {back}"));
+                    t.data_b64.clear();
+                }
             }
         }
         "step.result" | "step.reject" => {
@@ -836,7 +847,12 @@ pub fn push_file(state: &Shared, expr: &str, path: &str, data: &[u8]) -> Result<
     let env = Envelope::new(
         "file.push",
         &id,
-        json!({ "path": path, "bytes": data.len(), "data_b64": B64.encode(data) }),
+        json!({
+            "path": path,
+            "bytes": data.len(),
+            "sha256": sha256_hex(data),
+            "data_b64": B64.encode(data),
+        }),
     );
     let _ = tx.send(line(&env));
     println!("[hub] 推文件 {id} → {node_id}  {path}（{}B）", data.len());
@@ -965,6 +981,7 @@ pub fn dispatch_ex(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
 
 
 

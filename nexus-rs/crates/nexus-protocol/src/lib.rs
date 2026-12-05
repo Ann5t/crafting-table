@@ -9,6 +9,19 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u8 = 1;
 
+// ---------------------------------------------------------------- 哈希
+
+/// 文件校验用：十六进制小写 SHA-256。
+///
+/// 放在协议层是因为**发送方和接收方必须用同一套算法**，
+/// 两边各写一遍迟早会不一致。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 // ---------------------------------------------------------------- 信封
 
 /// 所有 WebSocket 消息的统一信封。
@@ -321,6 +334,19 @@ mod tests {
     }
 
     #[test]
+    fn sha256_matches_known_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(sha256_hex(b"abc").len(), 64);
+    }
+
+    #[test]
     fn ts_is_millisecond_precise() {
         // 时间戳只保留毫秒：f64 的 17 位小数过 JSON 后不保证位级一致，
         // 而毫秒已经远超我们需要的精度。
@@ -339,6 +365,7 @@ mod tests {
         assert!(s.contains("\"corr_id\":\"J-001\""));
     }
 }
+
 
 
 

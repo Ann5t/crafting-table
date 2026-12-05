@@ -715,10 +715,17 @@ async fn file_pull(State(app): State<Arc<App>>, Json(r): Json<PullReq>) -> Json<
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };
     match wait_transfer(&app, &id).await {
-        Some(t) => Json(json!({
-            "ok": t.status == "ok", "id": t.id, "status": t.status,
-            "name": t.name, "bytes": t.bytes, "data_b64": t.data_b64, "error": t.error,
-        })),
+        Some(t) => {
+            let sha = B64
+                .decode(&t.data_b64)
+                .map(|d| nexus_protocol::sha256_hex(&d))
+                .unwrap_or_default();
+            Json(json!({
+                "ok": t.status == "ok", "id": t.id, "status": t.status,
+                "name": t.name, "bytes": t.bytes, "sha256": sha,
+                "data_b64": t.data_b64, "error": t.error,
+            }))
+        }
         None => Json(json!({ "ok": false, "id": id, "error": "传输超时" })),
     }
 }
@@ -1828,6 +1835,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 

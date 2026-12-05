@@ -589,20 +589,35 @@ impl Agent {
                 }
                 "file.push" => {
                     let path = env.payload.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let want = env
+                        .payload
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
                     let data = B64
                         .decode(env.payload.get("data_b64").and_then(|v| v.as_str()).unwrap_or(""))
                         .unwrap_or_default();
-                    let reply = match write_file(path, &data) {
-                        Ok(n) => Envelope::new(
+                    let got = nexus_protocol::sha256_hex(&data);
+                    let reply = if !want.is_empty() && want != got {
+                        Envelope::new(
                             "file.result",
                             &env.corr_id,
-                            json!({ "ok": true, "bytes": n, "name": path }),
-                        ),
-                        Err(e) => Envelope::new(
-                            "file.result",
-                            &env.corr_id,
-                            json!({ "ok": false, "error": e.to_string() }),
-                        ),
+                            json!({ "ok": false, "error": format!("校验不通过：{got} != {want}") }),
+                        )
+                    } else {
+                        match write_file(path, &data) {
+                            Ok(n) => Envelope::new(
+                                "file.result",
+                                &env.corr_id,
+                                json!({ "ok": true, "bytes": n, "name": path, "sha256": got }),
+                            ),
+                            Err(e) => Envelope::new(
+                                "file.result",
+                                &env.corr_id,
+                                json!({ "ok": false, "error": e.to_string() }),
+                            ),
+                        }
                     };
                     let _ = tx.send(line(&reply));
                 }
@@ -621,6 +636,7 @@ impl Agent {
                                 "ok": true,
                                 "bytes": data.len(),
                                 "name": path,
+                                "sha256": nexus_protocol::sha256_hex(&data),
                                 "data_b64": B64.encode(&data),
                             }),
                         ),
@@ -846,6 +862,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+
 
 
 
