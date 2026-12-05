@@ -106,6 +106,92 @@ struct App {
     started: f64,
 }
 
+/// 加密标记：文件以它开头就是"加密过的"
+const ENC_PREFIX: &str = "dpapi:";
+
+/// Windows：用 DPAPI 加密，密钥绑定当前用户，拷走文件也解不开。
+#[cfg(windows)]
+fn dpapi(protect: bool, data: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CryptProtectData, CryptUnprotectData,
+    };
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        if protect {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                &mut output,
+            )
+        }
+    };
+    if ok == 0 {
+        return Err("DPAPI 调用失败".to_string());
+    }
+    let out = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    unsafe { LocalFree(output.pbData as *mut core::ffi::c_void) };
+    Ok(out)
+}
+
+/// 把 token 变成"落盘形式"。
+fn encode_token(token: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(blob) = dpapi(true, token.as_bytes()) {
+            use base64::Engine;
+            return format!("{ENC_PREFIX}{}", B64.encode(blob));
+        }
+    }
+    let _ = ENC_PREFIX;
+    token.to_string()
+}
+
+/// 从落盘形式还原；不是加密格式就原样当明文。
+fn decode_token(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(b64) = raw.strip_prefix(ENC_PREFIX) {
+        #[cfg(windows)]
+        {
+            use base64::Engine;
+            if let Ok(blob) = B64.decode(b64)
+                && let Ok(plain) = dpapi(false, &blob)
+                && let Ok(s) = String::from_utf8(plain)
+            {
+                return s;
+            }
+            // 换了用户/换了机器解不开：当作没有，让上层重新生成
+            return String::new();
+        }
+        #[cfg(not(windows))]
+        {
+            return String::new();
+        }
+    }
+    raw.to_string()
+}
+
 /// 访问令牌：NEXUS_TOKEN > 文件 > 随机生成。
 /// 生成的会写进 `nexus.token`，重启不变。
 fn load_token() -> String {
@@ -116,8 +202,8 @@ fn load_token() -> String {
         }
     }
     let path = std::env::var("NEXUS_TOKEN_FILE").unwrap_or_else(|_| "nexus.token".to_string());
-    if let Ok(t) = std::fs::read_to_string(&path) {
-        let t = t.trim().to_string();
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let t = decode_token(&raw);
         if !t.is_empty() {
             return t;
         }
@@ -131,7 +217,7 @@ fn load_token() -> String {
 
 /// 写 token：顺手把权限收到 0600（Windows 上做不到就跳过，文档里说清楚）。
 fn write_token_file(path: &str, token: &str) {
-    let _ = std::fs::write(path, token);
+    let _ = std::fs::write(path, encode_token(token));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2515,5 +2601,36 @@ mod sync_tests {
         assert!(!take_remote(200.0, 100.0));
         assert!(!take_remote(100.0, 100.0));
         assert!(!take_remote(100.0, 100.0005));
+    }
+}
+
+#[cfg(test)]
+mod token_crypto_tests {
+    use super::{decode_token, encode_token, token_eq};
+
+    #[test]
+    fn encode_then_decode_roundtrips() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let stored = encode_token(token);
+        assert_eq!(decode_token(&stored), token, "存进去再读出来要一致");
+        assert_eq!(decode_token("plain-token"), "plain-token", "老格式仍能读");
+    }
+
+    #[test]
+    fn windows_encrypts_the_file() {
+        let stored = encode_token("secret-token-value");
+        if cfg!(windows) {
+            assert!(stored.starts_with("dpapi:"), "Windows 上应当加密: {stored}");
+            assert!(!stored.contains("secret-token-value"), "明文不该出现在文件里");
+        } else {
+            assert_eq!(stored, "secret-token-value", "非 Windows 暂不加密");
+        }
+    }
+
+    #[test]
+    fn garbage_ciphertext_does_not_panic() {
+        assert_eq!(decode_token("dpapi:not-base64"), "");
+        assert_eq!(decode_token("dpapi:AAAA"), "");
+        assert!(token_eq("", ""));
     }
 }
