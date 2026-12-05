@@ -12,7 +12,6 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{StatusCode, header},
     middleware,
-    response::Html,
     routing::{get, post},
 };
 use base64::Engine;
@@ -551,16 +550,34 @@ struct InMsg {
     attachment: Option<String>,
 }
 
-async fn index() -> Html<&'static str> {
-    Html(INDEX)
+async fn index() -> ([(header::HeaderName, &'static str); 2], &'static str) {
+    (
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        INDEX,
+    )
 }
 
-async fn style() -> ([(header::HeaderName, &'static str); 1], &'static str) {
-    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS)
+async fn style() -> ([(header::HeaderName, &'static str); 2], &'static str) {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        CSS,
+    )
 }
 
-async fn script() -> ([(header::HeaderName, &'static str); 1], &'static str) {
-    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], JS)
+async fn script() -> ([(header::HeaderName, &'static str); 2], &'static str) {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        JS,
+    )
 }
 
 async fn wait_transfer(app: &App, id: &str) -> Option<nexus_hub::Transfer> {
@@ -1570,6 +1587,8 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
 
 
 

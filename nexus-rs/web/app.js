@@ -117,11 +117,23 @@ function upsertJob(job) {
       <pre class="job-out"><span class="cmd">${esc(job.cmd)}</span>
 </pre>`;
     d.onclick = () => inspect(jobs.get(job.id).data, true);
-    const btn = d.querySelector('.cancel');
-    btn.onclick = async (ev) => {
+    const btnCancel = d.querySelector('.cancel');
+    const btnYes = d.querySelector('.confirm');
+    const btnNo = d.querySelector('.deny');
+    btnCancel.onclick = async (ev) => {
       ev.stopPropagation();
-      btn.disabled = true;
+      btnCancel.disabled = true;
       await jsend('/api/cancel', { id: job.id });
+      tick();
+    };
+    btnYes.onclick = async (ev) => {
+      ev.stopPropagation();
+      await jsend('/api/confirm', { id: job.id, approve: true });
+      tick();
+    };
+    btnNo.onclick = async (ev) => {
+      ev.stopPropagation();
+      await jsend('/api/confirm', { id: job.id, approve: false });
       tick();
     };
     const e = $('#empty');
@@ -251,7 +263,7 @@ async function tick() {
 
     const latest = s.jobs[s.jobs.length - 1];
     if (latest && lastInspect !== latest.id && latest.status === 'ok') inspect(latest);
-  } catch (e) { /* 服务没起来 / 没令牌 */ }
+  } catch (e) { console.error('[tick]', e); }
 }
 
 /* ---------------- 记忆 ---------------- */
@@ -550,6 +562,8 @@ $('#search').addEventListener('keydown', (ev) => {
     if (q) { send('搜 ' + q); ev.target.value = ''; }
   }
 });
+
+
 
 
 
