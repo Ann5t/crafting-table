@@ -28,7 +28,7 @@ jobs:
       - name: Rename
         run: |
           mkdir -p out
-          cp android/app/build/outputs/apk/release/app-release.apk out/nexus-1.1.5.apk
+          cp android/app/build/outputs/apk/release/app-release.apk out/nexus-1.1.6.apk
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
@@ -38,6 +38,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: out/*.apk
+
 
 
 

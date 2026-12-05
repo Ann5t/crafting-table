@@ -1,6 +1,6 @@
 [package]
 name = "nexus-desktop"
-version = "1.1.5"
+version = "1.1.6"
 edition = "2024"
 description = "Nexus 桌面壳：把 hub 的界面包成一个能双击打开的窗口"
 
