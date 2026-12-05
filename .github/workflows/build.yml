@@ -72,7 +72,7 @@ jobs:
       - name: Packages
         run: |
           set -e
-          VER=0.5.1
+          VER=1.0.0
           mkdir -p dist
           pack() {
             NAME=$1; BINNAME=$2; UNIT=$3
@@ -119,5 +119,6 @@ jobs:
           files: |
             artifacts/**/*.exe
             artifacts/**/*.deb
+
 
 

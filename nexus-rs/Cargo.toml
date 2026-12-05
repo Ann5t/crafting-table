@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/nexus-protocol", "crates/nexus-hub", "crates/nexus-agent", "crates/nexus-agentd", "crates/nexus-store", "crates/nexus-memory", "crates/nexus-duty", "crates/nexus-policy", "crates/nexus-cron", "crates/nexus-notify", "crates/nexus-adapter", "crates/nexus-metrics", "crates/nexus-search", "crates/nexus-audit", "crates/nexus-trend", "crates/nexus-attach", "crates/nexus-retry", "crates/nexus-script", "crates/nexusd"]
 
 [workspace.package]
-version = "0.5.1"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 
@@ -19,6 +19,7 @@ license = "MIT"
 # 只对 ring 关掉调试信息，其余照旧。
 [profile.dev.package.ring]
 debug = false
+
 
 
 

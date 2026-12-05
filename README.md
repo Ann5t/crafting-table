@@ -42,6 +42,9 @@ Windows 那台跑 ANSYS，树莓派那台读 GPIO，云上那台做长期任务�
 | 检索 | ✅ | `搜 应力` → 记忆 + 任务 + 适配器一起搜 |
 | 趋势 | ✅ | 最近 12 小时任务量的字符柱状图 |
 | 通知 | ✅ | Webhook，去重 + 免打扰 |
+| 定时简报 | ✅ | `定时简报 0 8 * * *`，到点推到提醒与 Webhook |
+| 幂等与重试 | ✅ | 同 key 10 分钟内只跑一次；失败按适配器预算重试 |
+| 导出脚本 | ✅ | 任务详情里「下载脚本」，出 .ps1/.sh |
 | 指标 | ✅ | `/api/metrics`，Prometheus 文本 |
 | 观看窗口标题 | ❌ | 受限令牌下读不到，见"已知限制" |
 | 视觉理解 | ❌ | 图片能存能看，但"看懂"还没接 |
@@ -53,7 +56,7 @@ Windows 那台跑 ANSYS，树莓派那台读 GPIO，云上那台做长期任务�
 **Windows**
 
 ```
-nexus-setup-0.5.0.exe   →  双击，下一步到底
+nexus-setup-1.0.0.exe   →  双击，下一步到底
 ```
 
 装完开始菜单有个 "Nexus Hub"，点开会打印一个带 token 的网址。
@@ -61,8 +64,8 @@ nexus-setup-0.5.0.exe   →  双击，下一步到底
 **Linux（amd64 / arm64）**
 
 ```bash
-sudo dpkg -i nexus-hub_0.5.0_amd64.deb     # 当入口
-sudo dpkg -i nexus-agent_0.5.0_arm64.deb   # 当节点
+sudo dpkg -i nexus-hub_1.0.0_amd64.deb     # 当入口
+sudo dpkg -i nexus-agent_1.0.0_arm64.deb   # 当节点
 ```
 
 hub 装完自动启动：`systemctl status nexusd`，token 在 `journalctl -u nexusd` 里。
@@ -71,7 +74,7 @@ hub 装完自动启动：`systemctl status nexusd`，token 在 `journalctl -u ne
 **安卓**
 
 ```
-app-debug.apk  →  允许"未知来源"后安装 → 填 hub 地址和 token
+nexus-1.0.0.apk  →  允许"未知来源"后安装 → 填 hub 地址和 token
 ```
 
 手机端是个 WebView 壳，不跑 agent——**它负责看和指挥**。
@@ -110,12 +113,14 @@ APP 里填 `http://127.0.0.1:8080` 和启动日志里的 token。走 Wi-Fi 就�
 | `趋势` / `简报` / `审计` | 看历史 / 24h 摘要 / 操作记录 |
 | `点击 100 200` / `输入 xxx` | GUI 动作（L2，需确认） |
 | `急停` / `恢复` | 全局刹车 |
+| `定时简报 0 8 * * *` | 每天推一次简报 |
+| `$ <命令>` | 直接跑（手机打不了中文时用） |
 
 ## 开发
 
 ```bash
 cd nexus-rs
-cargo test          # 97 个测试
+cargo test          # 112 个测试
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -151,7 +156,7 @@ nexus-rs/crates/
 nexus-rs/web/      前端（编进二进制）
 android/           安卓壳
 adapters/          YAML 适配器示例
-docs/              设计语言 / 协议 / 部署
+docs/              设计语言 / 协议 / 验收清单 / 交付说明
 ```
 
 ## 已知限制（写清楚，不藏）
@@ -165,4 +170,6 @@ docs/              设计语言 / 协议 / 部署
 ## 许可
 
 私有项目，未授权。
+
+
 
