@@ -471,9 +471,10 @@ impl Agent {
                         .unwrap_or("")
                         .to_string();
                     let cid = env.corr_id.clone();
+                    let envs = parse_env(&env);
                     let tx2 = tx.clone();
                     let run2 = running.clone();
-                    tokio::spawn(async move { exec(tx2, run2, cid, cmd).await });
+                    tokio::spawn(async move { exec(tx2, run2, cid, cmd, envs).await });
                 }
                 "job.cancel" => {
                     let pid = running.lock().expect("running").remove(&env.corr_id);
@@ -533,7 +534,26 @@ impl Agent {
     }
 }
 
-async fn exec(tx: mpsc::UnboundedSender<String>, running: Running, cid: String, cmd: String) {
+/// 从 dispatch 载荷里取环境变量。
+fn parse_env(env: &Envelope) -> Vec<(String, String)> {
+    env.payload
+        .get("env")
+        .and_then(|v| v.as_object())
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn exec(
+    tx: mpsc::UnboundedSender<String>,
+    running: Running,
+    cid: String,
+    cmd: String,
+    envs: Vec<(String, String)>,
+) {
     if cmd.trim().eq_ignore_ascii_case("screenshot") || cmd.trim() == "截图" {
         capture(tx, cid).await;
         return;
@@ -560,6 +580,10 @@ async fn exec(tx: mpsc::UnboundedSender<String>, running: Running, cid: String, 
         c.arg("-c").arg(&cmd);
         c
     };
+    // 派发时带的环境变量
+    for (k, v) in &envs {
+        command.env(k, v);
+    }
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
 
@@ -645,6 +669,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+
 
 
 

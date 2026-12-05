@@ -1,4 +1,4 @@
-//! Nexus 协议 v1。
+﻿//! Nexus 协议 v1。
 //!
 //! 这个 crate 刻意**不依赖任何 IO**：信封、能力表达式、错误码都是纯函数，
 //! 因为协议错一个字符，全网就不兼容。
@@ -40,10 +40,15 @@ impl Envelope {
                 .unwrap_or(0)),
             seq: 0,
             ack: 0,
-            ts: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0),
+            ts: {
+                // 只精确到毫秒：f64 的完整精度过一遍 JSON 不保证还原，
+                // 毫秒对心跳、调度、审计都绰绰有余。
+                let s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                (s * 1000.0).round() / 1000.0
+            },
             corr_id: corr_id.into(),
             payload,
         }
@@ -316,6 +321,15 @@ mod tests {
     }
 
     #[test]
+    fn ts_is_millisecond_precise() {
+        // 时间戳只保留毫秒：f64 的 17 位小数过 JSON 后不保证位级一致，
+        // 而毫秒已经远超我们需要的精度。
+        let e = Envelope::new("t", "", serde_json::json!({}));
+        let ms = (e.ts * 1000.0).round();
+        assert!((e.ts * 1000.0 - ms).abs() < 1e-6, "ts 不是毫秒的整数倍：{}", e.ts);
+    }
+
+    #[test]
     fn envelope_roundtrip() {
         let e = Envelope::new("job.dispatch", "J-001", serde_json::json!({ "cmd": "make -j4" }));
         let s = serde_json::to_string(&e).unwrap();
@@ -325,6 +339,8 @@ mod tests {
         assert!(s.contains("\"corr_id\":\"J-001\""));
     }
 }
+
+
 
 
 

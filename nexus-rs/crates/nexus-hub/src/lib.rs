@@ -76,7 +76,12 @@ pub struct Job {
     pub idem: String,
     pub attempt: u32,
     pub max_retries: u32,
+    /// 派发时带的环境变量，重试时沿用
+    pub env: Map<String, Value>,
 }
+
+/// 重试需要带上的现场：命令、去哪台、第几次、预算、幂等键、超时、环境变量
+type RetryInfo = (String, String, String, u32, u32, String, f64, Map<String, Value>);
 
 pub fn now() -> f64 {
     SystemTime::now()
@@ -187,6 +192,7 @@ pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Sh
                     idem: String::new(),
                     attempt: 0,
                     max_retries: 0,
+                    env: Map::new(),
                     duration: rec.duration,
                     started: rec.started,
                 },
@@ -369,7 +375,7 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
         n.online = true;
     }
     let cid = env.corr_id.clone();
-    let mut retry_info: Option<(String, String, String, u32, u32, String, f64)> = None;
+    let mut retry_info: Option<RetryInfo> = None;
     match env.kind.as_str() {
         "node.heartbeat" => {
             if let Some(n) = s.nodes.get_mut(node_id) {
@@ -439,6 +445,7 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                         j.max_retries,
                         j.idem.clone(),
                         j.timeout,
+                        j.env.clone(),
                     ));
                 }
             }
@@ -447,13 +454,13 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
     }
 
     // 失败自动重试：同一条命令、同一台机器，attempt + 1
-    if let Some((expr, cmd, node, attempt, max, idem, timeout)) = retry_info {
+    if let Some((expr, cmd, node, attempt, max, idem, timeout, env_map)) = retry_info {
         s.seq += 1;
         let new_id = format!("J-{:03}", s.seq);
         let env = Envelope::new(
             "job.dispatch",
             &new_id,
-            json!({ "cmd": cmd, "workdir": ".", "timeout_s": timeout }),
+            json!({ "cmd": cmd, "workdir": ".", "timeout_s": timeout, "env": Value::Object(env_map.clone()) }),
         );
         if let Some(n) = s.nodes.get(&node) {
             let _ = n.tx.send(line(&env));
@@ -475,6 +482,7 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                 idem,
                 attempt: attempt + 1,
                 max_retries: max,
+                env: env_map,
             },
         );
         println!("[hub] {new_id} 重试（{}/{}）", attempt + 1, max);
@@ -642,6 +650,7 @@ fn insert_job(s: &mut State, expr: &str, cmd: &str, node: &str, status: &str) ->
             idem: String::new(),
             attempt: 0,
             max_retries: 0,
+            env: Map::new(),
         },
     );
     id
@@ -795,6 +804,19 @@ pub fn dispatch_full(
     idem: &str,
     max_retries: u32,
 ) -> Result<String, String> {
+    dispatch_ex(state, expr, cmd, timeout_s, idem, max_retries, &Map::new())
+}
+
+/// 最完整的一版：还能带环境变量。
+pub fn dispatch_ex(
+    state: &Shared,
+    expr: &str,
+    cmd: &str,
+    timeout_s: f64,
+    idem: &str,
+    max_retries: u32,
+    env: &Map<String, Value>,
+) -> Result<String, String> {
     // 刹车：高危命令在 Hub 侧就拦掉，不进入执行队列
     if nexus_policy::classify(cmd) == nexus_policy::Risk::L3 {
         return Err(format!("E_POLICY_301：高危命令被拦截：{cmd}"));
@@ -840,18 +862,24 @@ pub fn dispatch_full(
             idem: nexus_retry::normalize_key(idem).unwrap_or_default(),
             attempt: 0,
             max_retries,
+            env: env.clone(),
         },
     );
     let env = Envelope::new(
         "job.dispatch",
         &id,
-        json!({ "cmd": cmd, "workdir": ".", "timeout_s": timeout_s }),
+        json!({ "cmd": cmd, "workdir": ".", "timeout_s": timeout_s, "env": Value::Object(env.clone()) }),
     );
     let _ = tx.send(line(&env));
     persist(&s, &id);
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
+
+
+
+
 
 
 

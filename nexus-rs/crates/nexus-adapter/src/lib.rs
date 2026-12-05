@@ -1,4 +1,4 @@
-//! 适配器：把"一款工程软件怎么跑"写成 YAML。
+﻿//! 适配器：把"一款工程软件怎么跑"写成 YAML。
 //!
 //! 目标是让 ANSYS / EDA / CAD 这类只有图形界面的软件，变成可复用的任务类型：
 //! 输入是什么、命令怎么拼、跑多久算超时、产物在哪、结果怎么解析。
@@ -59,6 +59,9 @@ pub struct RunSpec {
     pub cmd: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// 跑之前设置的环境变量（比如 ANSYS 的 license 服务器地址）
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(default = "default_timeout")]
     pub timeout_sec: u64,
 }
@@ -113,6 +116,15 @@ impl Adapter {
             }
         }
         Ok(())
+    }
+
+    /// 渲染环境变量（同样支持 `{{var}}`）。
+    pub fn render_env(&self, vars: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        self.run
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), substitute(v, vars)))
+            .collect()
     }
 
     /// 把 `{{name}}` 换成实际值。没给值的占位符原样保留，方便报错时看见。
@@ -227,6 +239,24 @@ retry:
     }
 
     #[test]
+    fn env_is_rendered_like_args() {
+        let y = r#"
+id: a.b
+run:
+  cmd: run.exe
+  env:
+    ANSYS_LICENSE: "{{lic}}@10.0.0.5"
+    PLAIN: fixed
+"#;
+        let a = Adapter::parse(y).unwrap();
+        let mut vars = BTreeMap::new();
+        vars.insert("lic".to_string(), "1055".to_string());
+        let env = a.render_env(&vars);
+        assert_eq!(env.get("ANSYS_LICENSE").unwrap(), "1055@10.0.0.5");
+        assert_eq!(env.get("PLAIN").unwrap(), "fixed");
+    }
+
+    #[test]
     fn extract_pulls_numbers_from_output() {
         let a = Adapter::parse(SAMPLE).unwrap();
         let text = "SOLUTION DONE\nMAXIMUM STRESS = 214.6 MPa\nAT NODE 1187";
@@ -271,6 +301,7 @@ retry:
         assert!(e.contains("YAML 解析失败"), "{e}");
     }
 }
+
 
 
 

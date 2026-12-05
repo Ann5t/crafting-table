@@ -115,6 +115,21 @@ async fn stop_blocks_new_jobs_and_cancels_running() {
 }
 
 #[tokio::test]
+async fn env_is_forwarded_to_the_node() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let mut env = serde_json::Map::new();
+    env.insert("DEMO".to_string(), json!("hello-env"));
+    let id = nexus_hub::dispatch_ex(&hub, "tag:wsl", "echo $DEMO", 600.0, "", 0, &env).unwrap();
+
+    let e = node.next().await.expect("应收到 dispatch");
+    assert_eq!(e.corr_id, id);
+    assert_eq!(e.payload["env"]["DEMO"], "hello-env");
+    assert_eq!(hub.lock().unwrap().jobs[&id].env["DEMO"], "hello-env");
+}
+
+#[tokio::test]
 async fn idempotency_key_prevents_double_dispatch() {
     let (hub, port) = boot().await;
     let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
@@ -471,6 +486,7 @@ async fn closed_connection_goes_offline_immediately() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!is_online(&hub, "T1"), "连接断了就应判离线");
 }
+
 
 
 

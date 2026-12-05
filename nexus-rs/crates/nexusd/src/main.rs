@@ -1,4 +1,4 @@
-//! nexusd：一个二进制，既是入口也是执行者。
+﻿//! nexusd：一个二进制，既是入口也是执行者。
 //!
 //! 组合方式：内部起一个 hub（注册表 + 调度），再起一个指向自己的 agent（本机执行）。
 //! 远程节点（WSL / 树莓派 / 手机）连到 hub 端口就成了同一张网里的设备。
@@ -273,13 +273,19 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
         params.insert("workdir".to_string(), ".".to_string());
         let cmd = build_adapter_cmd(a, &params);
         let expr = if a.os.is_empty() { "*".to_string() } else { format!("os={}", a.os[0]) };
-        match nexus_hub::dispatch_full(
+        let env_map: serde_json::Map<String, Value> = a
+        .render_env(&params)
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    match nexus_hub::dispatch_ex(
         &app.hub,
         &expr,
         &cmd,
         a.run.timeout_sec as f64,
         "",
         a.retry.max,
+        &env_map,
     ) {
             Ok(id) => {
                 app.job_adapters.lock().expect("ja").insert(id.clone(), a.id.clone());
@@ -1270,13 +1276,19 @@ async fn api_run_adapter(State(app): State<Arc<App>>, Json(r): Json<RunReq>) -> 
             format!("os={}", a.os[0])
         }
     });
-    match nexus_hub::dispatch_full(
+    let env_map: serde_json::Map<String, Value> = a
+        .render_env(&params)
+        .into_iter()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    match nexus_hub::dispatch_ex(
         &app.hub,
         &expr,
         &cmd,
         a.run.timeout_sec as f64,
         "",
         a.retry.max,
+        &env_map,
     ) {
         Ok(id) => {
             app.job_adapters.lock().expect("ja").insert(id.clone(), a.id.clone());
@@ -1764,6 +1776,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 
