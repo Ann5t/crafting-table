@@ -30,3 +30,6 @@ Thumbs.db
 *.apk
 app/nexusd-linux-x64
 dist/
+
+# 用户上传的附件
+uploads/
