@@ -23,7 +23,7 @@
       <ul class="nodes" id="nodes"></ul>
     </div>
 
-    <div class="rail-foot"><span class="dot ok"></span>hub · 127.0.0.1</div>
+    <div class="rail-foot"><span class="dot ok"></span>hub<span class="spacer"></span><button class="stop-btn" id="stop">急停</button></div>
   </aside>
 
   <main class="main">
@@ -32,6 +32,7 @@
       <div class="pills" id="pills"></div>
     </header>
 
+    <div class="banner" id="banner" hidden>已急停 · 新任务全部拒绝 · 点这里恢复</div>
     <div class="thread" id="thread"></div>
 
     <div class="composer">
@@ -114,6 +115,8 @@
         <button class="btn" id="notice-read">全部已读</button>
       </div>
       <ul class="notice-list" id="notice-list"></ul>
+      <div class="sub-h" style="margin-top:14px">操作记录</div>
+      <ul class="audit-list" id="audit-list"></ul>
     </div>
   </aside>
 
@@ -121,6 +124,8 @@
 <script src="/app.js"></script>
 </body>
 </html>
+
+
 
 
 

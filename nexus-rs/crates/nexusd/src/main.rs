@@ -20,6 +20,7 @@ use chrono::Timelike;
 use nexus_adapter::Adapter;
 use nexus_metrics::{JobStat, Snapshot};
 use nexus_search::{Doc, search};
+use nexus_audit::{Entry, Log as AuditLog};
 use nexus_cron::Cron;
 use nexus_notify::{Deduper, Notice};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -48,6 +49,8 @@ struct App {
     mem: Arc<Memory>,
     notices: Mutex<Vec<Value>>,
     schedules: Mutex<Vec<Schedule>>,
+    audit: Mutex<AuditLog>,
+    audit_path: Option<std::path::PathBuf>,
     adapters: Vec<Adapter>,
     job_adapters: Mutex<std::collections::HashMap<String, String>>,
     webhook: Mutex<Option<String>>,
@@ -294,12 +297,37 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
         return (format!("{} 个适配器：\n{list}", app.adapters.len()), None);
     }
 
+    if t.trim() == "审计" {
+        let items = app
+            .audit
+            .lock()
+            .map(|l| l.recent(10))
+            .unwrap_or_default();
+        if items.is_empty() {
+            return ("还没有操作记录。".to_string(), None);
+        }
+        let body = items
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} {} {} {}",
+                    if e.ok { "✓" } else { "✗" },
+                    e.action,
+                    e.target,
+                    e.detail
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (format!("最近 {} 条操作：\n{body}", items.len()), None);
+    }
+
     if let Some(rest) = t.strip_prefix("搜") {
         let q = rest.trim();
         if q.is_empty() {
             return ("要搜什么？例如：搜 应力".to_string(), None);
         }
-        let docs = collect_docs(&app);
+        let docs = collect_docs(app);
         let hits = search(&docs, q, 8);
         if hits.is_empty() {
             return (format!("没搜到「{q}」。"), None);
@@ -444,6 +472,7 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
                     let s = app.hub.lock().expect("hub");
                     s.jobs.get(&ticket.id).map(|j| j.node.clone()).unwrap_or_default()
                 };
+                app.audit("dispatch", &cmd, !ticket.pending, format!("{} → {}", ticket.id, node));
                 let reply = if ticket.pending {
                     format!("这条命令是破坏性的（L2），在「任务」里点确认才会执行（{}）。", ticket.id)
                 } else {
@@ -620,7 +649,9 @@ async fn device_rename(
     Path(id): Path<String>,
     Json(r): Json<RenameReq>,
 ) -> Json<Value> {
-    Json(json!({ "ok": nexus_hub::rename(&app.hub, &id, &r.name) }))
+    let ok = nexus_hub::rename(&app.hub, &id, &r.name);
+    app.audit("device.rename", &id, ok, format!("name={}", r.name));
+    Json(json!({ "ok": ok }))
 }
 
 async fn device_tags(
@@ -628,7 +659,9 @@ async fn device_tags(
     Path(id): Path<String>,
     Json(r): Json<TagsReq>,
 ) -> Json<Value> {
-    Json(json!({ "ok": nexus_hub::set_tags(&app.hub, &id, r.tags) }))
+    let ok = nexus_hub::set_tags(&app.hub, &id, r.tags.clone());
+    app.audit("device.tags", &id, ok, format!("tags={:?}", r.tags));
+    Json(json!({ "ok": ok }))
 }
 
 async fn device_quarantine(
@@ -636,7 +669,9 @@ async fn device_quarantine(
     Path(id): Path<String>,
     Json(r): Json<QuarReq>,
 ) -> Json<Value> {
-    Json(json!({ "ok": nexus_hub::quarantine(&app.hub, &id, r.on) }))
+    let ok = nexus_hub::quarantine(&app.hub, &id, r.on);
+    app.audit("device.quarantine", &id, ok, format!("on={}", r.on));
+    Json(json!({ "ok": ok }))
 }
 
 async fn api_enroll(State(app): State<Arc<App>>) -> Json<Value> {
@@ -693,11 +728,16 @@ struct ConfirmReq {
 async fn confirm_job(State(app): State<Arc<App>>, Json(r): Json<ConfirmReq>) -> Json<Value> {
     if r.approve {
         match nexus_hub::confirm(&app.hub, &r.id) {
-            Ok(()) => Json(json!({ "ok": true, "id": r.id })),
+            Ok(()) => {
+                app.audit("confirm", &r.id, true, "");
+                Json(json!({ "ok": true, "id": r.id }))
+            }
             Err(e) => Json(json!({ "ok": false, "error": e })),
         }
     } else {
-        Json(json!({ "ok": nexus_hub::reject(&app.hub, &r.id), "id": r.id }))
+        let ok = nexus_hub::reject(&app.hub, &r.id);
+        app.audit("reject", &r.id, ok, "");
+        Json(json!({ "ok": ok, "id": r.id }))
     }
 }
 
@@ -782,6 +822,53 @@ fn spawn_alerts(app: Arc<App>) {
             }
         }
     });
+}
+
+impl App {
+    /// 记一条审计：内存环 + 追加到文件（如果配了）。
+    fn audit(&self, action: &str, target: &str, ok: bool, detail: impl Into<String>) {
+        let e = Entry::new(now(), action, target, ok).with_detail(detail);
+        if let Ok(mut log) = self.audit.lock() {
+            log.push(e.clone());
+        }
+        if let Some(path) = &self.audit_path {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{}", e.line());
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn api_audit(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<AuditQuery>,
+) -> Json<Value> {
+    let limit = q.limit.unwrap_or(100).min(1000);
+    let items: Vec<Value> = app
+        .audit
+        .lock()
+        .map(|l| {
+            l.recent(limit)
+                .iter()
+                .map(|e| json!({
+                    "ts": e.ts, "actor": e.actor, "action": e.action,
+                    "target": e.target, "ok": e.ok, "detail": e.detail,
+                }))
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(json!({ "items": items }))
 }
 
 // ---------------------------------------------------------------- 适配器
@@ -984,11 +1071,13 @@ async fn api_search(
 
 async fn api_stop(State(app): State<Arc<App>>) -> Json<Value> {
     let n = nexus_hub::stop(&app.hub);
+    app.audit("stop", "hub", true, format!("cancelled={n}"));
     Json(json!({ "ok": true, "cancelled": n, "stopped": true }))
 }
 
 async fn api_resume(State(app): State<Arc<App>>) -> Json<Value> {
     let was = nexus_hub::resume(&app.hub);
+    app.audit("resume", "hub", true, format!("was_stopped={was}"));
     Json(json!({ "ok": true, "was_stopped": was, "stopped": false }))
 }
 
@@ -1178,6 +1267,7 @@ async fn api_schedule_add(State(app): State<Arc<App>>, Json(r): Json<SchedReq>) 
         next,
     });
     println!("[cron] 新增 #{id} {cron} → {expr} {cmd}", cron = r.cron, expr = r.expr, cmd = r.cmd);
+    app.audit("schedule.add", &format!("#{id}"), true, format!("{} {}", r.cron, r.cmd));
     Json(json!({ "ok": true, "id": id, "next": next.format("%Y-%m-%d %H:%M").to_string() }))
 }
 
@@ -1185,7 +1275,10 @@ async fn api_schedule_del(State(app): State<Arc<App>>, Path(id): Path<u32>) -> J
     let mut list = app.schedules.lock().expect("sched");
     let before = list.len();
     list.retain(|s| s.id != id);
-    Json(json!({ "ok": list.len() != before }))
+    let ok = list.len() != before;
+    drop(list);
+    app.audit("schedule.del", &format!("#{id}"), ok, "");
+    Json(json!({ "ok": ok }))
 }
 
 // ---------------------------------------------------------------- 入口
@@ -1249,6 +1342,8 @@ async fn main() {
         mem,
         notices: Mutex::new(Vec::new()),
         schedules: Mutex::new(Vec::new()),
+        audit: Mutex::new(AuditLog::new(1000)),
+        audit_path: std::env::var("NEXUS_AUDIT").ok().map(std::path::PathBuf::from),
         adapters: load_adapters(&std::env::var("NEXUS_ADAPTERS").unwrap_or_else(|_| "adapters".to_string())),
         job_adapters: Mutex::new(std::collections::HashMap::new()),
         webhook: Mutex::new(std::env::var("NEXUS_WEBHOOK").ok().filter(|s| !s.is_empty())),
@@ -1278,6 +1373,7 @@ async fn main() {
         .route("/api/devices/{id}/quarantine", post(device_quarantine))
         .route("/api/metrics", get(api_metrics))
         .route("/api/search", get(api_search))
+        .route("/api/audit", get(api_audit))
         .route("/api/stop", post(api_stop))
         .route("/api/resume", post(api_resume))
         .route("/api/adapters", get(api_adapters))
@@ -1305,6 +1401,12 @@ async fn main() {
     println!("\n  nexusd v0.4  →  http://{addr}/?token={token}\n  hub :{hub_port}  db {db}\n");
     axum::serve(listener, router).await.expect("server");
 }
+
+
+
+
+
+
 
 
 

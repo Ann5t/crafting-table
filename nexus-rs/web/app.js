@@ -44,6 +44,7 @@ let shownThread = 0;
 let lastInspect = null;
 let currentTab = 'job';
 let memCurrent = null;
+let stopped = false;
 
 function esc(s) {
   return String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
@@ -62,7 +63,7 @@ function switchTab(name) {
   if (name === 'device') renderDevices(nodes);
   if (name === 'memory') memList();
   if (name === 'brief') briefLoad();
-  if (name === 'notice') { noticesLoad(); noticesRead(); }
+  if (name === 'notice') { noticesLoad(); noticesRead(); auditLoad(); }
 }
 $('#tabs').addEventListener('click', (e) => {
   const b = e.target.closest('.tab');
@@ -235,6 +236,13 @@ async function tick() {
     s.jobs.forEach(j => { if (jobs.has(j.id)) upsertJob(j); });
     if (!s.thread.length) emptyState();
 
+    stopped = !!s.stopped;
+    const banner = $('#banner');
+    banner.hidden = !stopped;
+    const stopBtn = $('#stop');
+    stopBtn.textContent = stopped ? '恢复' : '急停';
+    stopBtn.classList.toggle('resume', stopped);
+
     const unread = s.unread || 0;
     const badge = $('#unread');
     badge.textContent = unread;
@@ -326,6 +334,14 @@ async function briefLoad() {
 }
 $('#brief-refresh').onclick = briefLoad;
 
+async function toggleStop() {
+  const path = stopped ? '/api/resume' : '/api/stop';
+  await jsend(path, {});
+  await tick();
+}
+$('#stop').onclick = toggleStop;
+$('#banner').onclick = toggleStop;
+
 /* ---------------- 提醒 ---------------- */
 async function noticesLoad() {
   try {
@@ -340,6 +356,22 @@ async function noticesLoad() {
       ul.appendChild(li);
     });
     if (!r.items || !r.items.length) ul.innerHTML = '<li style="color:#3E454E">没有提醒</li>';
+  } catch (e) { console.error(e); }
+}
+
+async function auditLoad() {
+  try {
+    const r = await jget('/api/audit?limit=20');
+    const ul = $('#audit-list');
+    ul.innerHTML = '';
+    (r.items || []).slice().reverse().forEach(a => {
+      const li = document.createElement('li');
+      li.innerHTML = `<span class="a-act">${esc(a.action)}</span>
+                      <span class="a-tgt">${esc(a.target)}</span>
+                      <span class="${a.ok ? 'a-ok' : 'a-bad'}">${a.ok ? '✓' : '✗'}</span>`;
+      ul.appendChild(li);
+    });
+    if (!r.items || !r.items.length) ul.innerHTML = '<li>还没有操作记录</li>';
   } catch (e) { console.error(e); }
 }
 
@@ -488,6 +520,8 @@ $('#search').addEventListener('keydown', (ev) => {
     if (q) { send('搜 ' + q); ev.target.value = ''; }
   }
 });
+
+
 
 
 

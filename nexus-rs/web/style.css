@@ -324,3 +324,29 @@ kbd{font-family:var(--mono);font-size:9.5px;color:var(--faint);border:1px solid 
 }
 .search-box::placeholder{color:#3E454E}
 .search-box:focus{border-color:#3B424B}
+
+/* 急停 */
+.rail-foot{display:flex;align-items:center;gap:6px}
+.rail-foot .spacer{flex:1}
+.stop-btn{
+  border:1px solid rgba(248,81,73,.35);background:transparent;color:#F0988F;
+  font-family:var(--mono);font-size:9.5px;padding:2px 8px;border-radius:3px;cursor:pointer;
+}
+.stop-btn:hover{background:rgba(248,81,73,.12)}
+.stop-btn.resume{color:#9AE6B4;border-color:rgba(63,185,80,.4)}
+.banner{
+  margin:0 0 10px;padding:8px 12px;border:1px solid rgba(248,81,73,.35);
+  background:rgba(248,81,73,.08);color:#F0988F;border-radius:5px;
+  font-family:var(--mono);font-size:11px;cursor:pointer;
+}
+
+/* 审计列表 */
+.audit-list{list-style:none;margin:0;padding:0}
+.audit-list li{
+  display:flex;gap:8px;padding:3px 0;border-bottom:1px solid rgba(28,32,37,.6);
+  font-family:var(--mono);font-size:9.5px;color:var(--faint);
+}
+.audit-list .a-act{color:#AEB6BF;min-width:96px}
+.audit-list .a-tgt{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.audit-list .a-ok{color:#3FB950}
+.audit-list .a-bad{color:#F85149}
