@@ -72,7 +72,7 @@ jobs:
       - name: Packages
         run: |
           set -e
-          VER=1.1.0
+          VER=1.1.1
           mkdir -p dist
           pack() {
             NAME=$1; BINNAME=$2; UNIT=$3

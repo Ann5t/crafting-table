@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/nexus-protocol", "crates/nexus-hub", "crates/nexus-agent", "crates/nexus-agentd", "crates/nexus-store", "crates/nexus-memory", "crates/nexus-duty", "crates/nexus-policy", "crates/nexus-cron", "crates/nexus-notify", "crates/nexus-adapter", "crates/nexus-metrics", "crates/nexus-search", "crates/nexus-audit", "crates/nexus-trend", "crates/nexus-attach", "crates/nexus-retry", "crates/nexus-script", "crates/nexusd"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "MIT"
 
