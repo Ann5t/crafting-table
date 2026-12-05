@@ -129,6 +129,14 @@ async fn stop_blocks_new_jobs_and_cancels_running() {
     assert_eq!(env.corr_id, id2);
 }
 
+#[test]
+fn restart_status_is_reconciled() {
+    assert_eq!(nexus_hub::reconcile_restored("running"), "failed");
+    assert_eq!(nexus_hub::reconcile_restored("pending"), "cancelled");
+    assert_eq!(nexus_hub::reconcile_restored("ok"), "ok");
+    assert_eq!(nexus_hub::reconcile_restored("failed"), "failed");
+}
+
 #[tokio::test]
 async fn kicked_node_is_disconnected_and_cannot_reconnect() {
     let (hub, port) = boot().await;
@@ -521,6 +529,7 @@ async fn closed_connection_goes_offline_immediately() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!is_online(&hub, "T1"), "连接断了就应判离线");
 }
+
 
 
 

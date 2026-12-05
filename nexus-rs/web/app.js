@@ -50,7 +50,7 @@ async function jsend(path, body) {
 /* ---------------- 状态 ---------------- */
 const jobs = new Map();
 let nodes = [];
-let shownThread = 0;
+let shownThread = 0; // 最后一条已渲染消息的 seq
 let lastInspect = null;
 let currentTab = 'job';
 let memCurrent = null;
@@ -104,7 +104,19 @@ function emptyState() {
   thread.appendChild(d);
 }
 
-function addMsg(role, text, ts, attachment) {
+/* 逐字显示：只在"刚到的"消息上做，历史回放不重播 */
+function typewriter(el, text) {
+  let i = 0;
+  const step = () => {
+    i += 2;
+    el.textContent = text.slice(0, i);
+    scrollDown();
+    if (i < text.length) setTimeout(step, 16);
+  };
+  step();
+}
+
+function addMsg(role, text, ts, attachment, animate) {
   const e = $('#empty');
   if (e) e.remove();
   const d = document.createElement('div');
@@ -113,6 +125,11 @@ function addMsg(role, text, ts, attachment) {
   d.innerHTML = `<div class="msg-role">${role === 'user' ? '你' : 'nexus'} · ${hhmmss(ts)}</div>
                  <div class="msg-body">${esc(text)}${img}</div>`;
   thread.appendChild(d);
+  const body = d.querySelector('.msg-body');
+  if (animate && role === 'bot' && !attachment && text) {
+    body.textContent = '';
+    typewriter(body, text);
+  }
   scrollDown();
 }
 
@@ -272,14 +289,19 @@ async function tick() {
       renderDevices(nodes);
     }
     const byId = new Map(s.jobs.map(j => [j.id, j]));
+    // 按下标增量渲染会在服务端裁剪线程后错位（满了丢头部），所以按 seq 走。
     let grew = false;
-    for (let i = shownThread; i < s.thread.length; i++) {
+    for (const it of s.thread) {
+      const seq = it.seq || 0;
+      if (seq && seq <= shownThread) continue;
       grew = true;
-      const it = s.thread[i];
-      if (it.kind === 'msg') addMsg(it.role, it.text, it.ts, it.attachment);
+      if (it.kind === 'msg') {
+        const fresh = (Date.now() / 1000 - (it.ts || 0)) < 3;
+        addMsg(it.role, it.text, it.ts, it.attachment, fresh);
+      }
       else if (it.kind === 'job' && byId.has(it.id)) upsertJob(byId.get(it.id));
+      if (seq) shownThread = seq;
     }
-    shownThread = s.thread.length;
     s.jobs.forEach(j => { if (jobs.has(j.id)) upsertJob(j); });
     if (grew) scrollDown();
     if (!s.thread.length) emptyState();

@@ -56,6 +56,7 @@ struct App {
     job_adapters: Mutex<std::collections::HashMap<String, String>>,
     webhook: Mutex<Option<String>>,
     dedupe: Mutex<Deduper>,
+    thread_seq: Mutex<u64>,
     budget: Mutex<Budget>,
     sched_seq: Mutex<u32>,
     thread: Mutex<Vec<Value>>,
@@ -919,7 +920,7 @@ async fn message(State(app): State<Arc<App>>, Json(m): Json<InMsg>) -> Json<Valu
     } else {
         json!({ "kind": "msg", "role": "user", "text": text, "attachment": attach, "ts": now() })
     };
-    app.thread.lock().expect("thread").push(user_item.clone());
+    app.push_thread(user_item.clone());
 
     // 带图的消息不走"命令解析"：图到了，就当聊天处理
     let idem = m.key.unwrap_or_default();
@@ -935,16 +936,9 @@ async fn message(State(app): State<Arc<App>>, Json(m): Json<InMsg>) -> Json<Valu
     let bot_item = json!({ "kind": "msg", "role": "bot", "text": reply, "ts": now() });
     let job_item = job.as_ref().map(|j| json!({ "kind": "job", "id": j["id"] }));
 
-    {
-        let mut thread = app.thread.lock().expect("thread");
-        thread.push(bot_item.clone());
-        if let Some(ji) = &job_item {
-            thread.push(ji.clone());
-        }
-        if thread.len() > 120 {
-            let cut = thread.len() - 120;
-            thread.drain(0..cut);
-        }
+    app.push_thread(bot_item.clone());
+    if let Some(ji) = &job_item {
+        app.push_thread(ji.clone());
     }
 
     if let Some(st) = &app.store {
@@ -1002,6 +996,24 @@ fn spawn_alerts(app: Arc<App>) {
 }
 
 impl App {
+    /// 往会话里追加一条：自动编号并裁剪。
+    ///
+    /// 编号是给前端用的：界面按 seq 增量渲染，裁剪不会让下标错位。
+    fn push_thread(&self, mut item: Value) {
+        let seq = {
+            let mut n = self.thread_seq.lock().expect("seq");
+            *n += 1;
+            *n
+        };
+        item["seq"] = json!(seq);
+        let mut thread = self.thread.lock().expect("thread");
+        thread.push(item);
+        if thread.len() > 120 {
+            let cut = thread.len() - 120;
+            thread.drain(0..cut);
+        }
+    }
+
     /// 记一条审计：内存环 + 追加到文件（如果配了）。
     fn audit(&self, action: &str, target: &str, ok: bool, detail: impl Into<String>) {
         let e = Entry::new(now(), action, target, ok).with_detail(detail);
@@ -1701,14 +1713,21 @@ async fn main() {
         local.run().await;
     });
 
+    // 恢复历史时补上 seq：前端按 seq 增量渲染，缺了会重复渲染
     let restored: Vec<Value> = match &store {
         Some(st) => st
             .load_thread(120)
             .into_iter()
             .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+            .enumerate()
+            .map(|(i, mut v)| {
+                v["seq"] = json!(i as u64 + 1);
+                v
+            })
             .collect(),
         None => Vec::new(),
     };
+    let restored_seq = restored.len() as u64;
 
     let mem_dir = std::env::var("NEXUS_MEMORY").unwrap_or_else(|_| "memory".to_string());
     let mem = Arc::new(Memory::open(&mem_dir).expect("记忆目录建不出来"));
@@ -1726,6 +1745,7 @@ async fn main() {
         job_adapters: Mutex::new(std::collections::HashMap::new()),
         webhook: Mutex::new(std::env::var("NEXUS_WEBHOOK").ok().filter(|s| !s.is_empty())),
         dedupe: Mutex::new(Deduper::default()),
+        thread_seq: Mutex::new(restored_seq),
         budget: Mutex::new(Budget::new(
             std::env::var("NEXUS_DAILY_NOTICES")
                 .ok()
@@ -1797,6 +1817,8 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
 
 
 

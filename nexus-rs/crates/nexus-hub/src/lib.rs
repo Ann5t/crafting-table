@@ -87,6 +87,15 @@ pub struct Job {
 /// 重试需要带上的现场：命令、去哪台、第几次、预算、幂等键、超时、环境变量
 type RetryInfo = (String, String, String, u32, u32, String, f64, Map<String, Value>);
 
+/// 重启后修正任务状态：重启前没跑完的，重启后一定没在跑。
+pub fn reconcile_restored(status: &str) -> &str {
+    match status {
+        "running" => "failed",
+        "pending" => "cancelled",
+        other => other,
+    }
+}
+
 pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -181,6 +190,15 @@ pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Sh
                     .parse::<u64>()
                     .unwrap_or(0),
             );
+            // 重启后没人还在跑：running → failed，pending → cancelled
+            let status = reconcile_restored(&rec.status).to_string();
+            let mut lines = rec.lines.clone();
+            if status != rec.status {
+                lines.push(format!(
+                    "（hub 重启时状态为 {}，已标记为 {}）",
+                    rec.status, status
+                ));
+            }
             s.jobs.insert(
                 rec.id.clone(),
                 Job {
@@ -188,8 +206,8 @@ pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Sh
                     expr: rec.expr,
                     cmd: rec.cmd,
                     node: rec.node,
-                    status: rec.status,
-                    lines: rec.lines,
+                    status,
+                    lines,
                     artifacts: rec.artifacts,
                     outputs: Map::new(),
                     timeout: rec.timeout,
@@ -939,6 +957,7 @@ pub fn dispatch_ex(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
 
 
 
