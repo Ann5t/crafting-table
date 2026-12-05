@@ -1008,6 +1008,18 @@ fn uploads_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("NEXUS_UPLOADS").unwrap_or_else(|_| "uploads".to_string()))
 }
 
+#[derive(Deserialize)]
+struct ClientLog {
+    msg: String,
+    #[serde(default)]
+    where_: Option<String>,
+}
+
+async fn api_clientlog(Json(r): Json<ClientLog>) -> Json<Value> {
+    eprintln!("[client] {} ({})", r.msg, r.where_.unwrap_or_default());
+    Json(json!({ "ok": true }))
+}
+
 async fn api_upload(
     State(app): State<Arc<App>>,
     axum::extract::Query(q): axum::extract::Query<UploadQuery>,
@@ -1611,6 +1623,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 

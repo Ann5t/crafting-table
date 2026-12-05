@@ -17,6 +17,18 @@
       <button class="sess active"><span class="dot ok"></span>现在<span class="when">live</span></button>
     </div>
 
+    <div class="sec">
+      <div class="sec-h">面板</div>
+      <div class="pane-btns">
+        <button class="pane-btn" data-tab="job">任务</button>
+        <button class="pane-btn" data-tab="device">设备</button>
+        <button class="pane-btn" data-tab="memory">记忆</button>
+        <button class="pane-btn" data-tab="file">文件</button>
+        <button class="pane-btn" data-tab="brief">简报</button>
+        <button class="pane-btn" data-tab="notice">提醒</button>
+      </div>
+    </div>
+
     <div class="sec grow">
       <div class="sec-h">设备<span class="count" id="n-count">0</span></div>
       <input class="search-box" id="search" placeholder="搜记忆 / 任务 / 适配器，回车" spellcheck="false">
@@ -51,7 +63,8 @@
     </div>
   </main>
 
-  <aside class="inspector">
+  <aside class="inspector" id="inspector">
+    <button class="pane-close" id="pane-close" onclick="closePane()">×</button>
     <div class="tabs" id="tabs">
       <button class="tab active" data-tab="job">任务</button>
       <button class="tab" data-tab="device">设备</button>
@@ -132,6 +145,7 @@
 <script src="/app.js"></script>
 </body>
 </html>
+
 
 
 

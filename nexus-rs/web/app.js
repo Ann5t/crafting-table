@@ -1,4 +1,14 @@
-﻿const $ = (s) => document.querySelector(s);
+/* 前端报错回传：手机上看不到 console，就把错误送回 hub 日志 */
+window.addEventListener('error', (ev) => {
+  try {
+    fetch('/api/clientlog', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, AUTH),
+      body: JSON.stringify({ msg: String(ev.message || ev.error), where_: `${ev.filename}:${ev.lineno}` }),
+    });
+  } catch (e) { /* 上报失败就算了 */ }
+});
+const $ = (s) => document.querySelector(s);
 const thread = $('#thread');
 const nodesEl = $('#nodes');
 const inspEl = $('#insp');
@@ -373,6 +383,18 @@ async function toggleStop() {
 $('#stop').onclick = toggleStop;
 
 /* 窄屏抽屉：设备列表和标签页靠它出来 */
+function openPane(name) {
+  switchTab(name);
+  const insp = $('#inspector');
+  if (insp) insp.classList.add('open');
+  closeDrawer();
+}
+
+function closePane() {
+  const insp = $('#inspector');
+  if (insp) insp.classList.remove('open');
+}
+
 function closeDrawer() {
   const rail = document.querySelector('.rail');
   if (rail) rail.classList.remove('open');
@@ -388,6 +410,11 @@ $('#drawer').onclick = () => {
 };
 $('#scrim').onclick = closeDrawer;
 $('#banner').onclick = toggleStop;
+
+/* 抽屉里的面板入口：点一下把右栏拉成全屏（窄屏才这么做） */
+document.querySelectorAll('.pane-btn').forEach((b) => {
+  b.onclick = () => openPane(b.dataset.tab);
+});
 
 /* ---------------- 提醒 ---------------- */
 async function noticesLoad() {
@@ -589,6 +616,8 @@ $('#search').addEventListener('keydown', (ev) => {
     if (q) { send('搜 ' + q); ev.target.value = ''; }
   }
 });
+
+
 
 
 
