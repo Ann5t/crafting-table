@@ -172,3 +172,5 @@ docs/              设计语言 / 协议 / 验收清单 / 交付说明
 私有项目，未授权。
 
 - HTTP 接口一览：[docs/API.md](docs/API.md)
+
+- 交付结论与证据：[docs/结论.md](docs/结论.md)
