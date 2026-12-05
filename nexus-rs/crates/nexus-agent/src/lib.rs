@@ -555,68 +555,86 @@ async fn list_software(tx: mpsc::UnboundedSender<String>, cid: String) {
     }
 }
 
+/// 直接用 Win32 枚举窗口。
+///
+/// 以前是让 PowerShell 跑 Add-Type 再去调 EnumWindows——但 Add-Type 要现场编译 C#，
+/// 在受限令牌下会直接失败，于是"看不到窗口"其实是**脚本没跑起来**，不是没有窗口。
+#[cfg(windows)]
+fn windows_native(max: usize) -> Vec<String> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(lparam as *mut Vec<String>) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return TRUE;
+        }
+        let mut title = [0u16; 512];
+        let n = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+        if n <= 0 {
+            return TRUE;
+        }
+        let mut class = [0u16; 256];
+        unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        out.push(format!(
+            "{pid}  {}  {}",
+            String::from_utf16_lossy(&class).trim_end_matches('\u{0}'),
+            String::from_utf16_lossy(&title).trim_end_matches('\u{0}')
+        ));
+        TRUE
+    }
+
+    let mut rows: Vec<String> = Vec::new();
+    unsafe {
+        EnumWindows(Some(visit), &mut rows as *mut Vec<String> as LPARAM);
+    }
+    rows.sort();
+    rows.truncate(max);
+    rows
+}
+
 /// 列出有可见窗口的进程（Windows）/ wmctrl 列表（Linux）。
 async fn list_windows(tx: mpsc::UnboundedSender<String>, cid: String) {
     let t0 = Instant::now();
-    let mut command = if cfg!(windows) {
-        // 用 -File 而不是 -Command：命令行里带引号/管道的字符串
-        // 在 CreateProcess 那层很容易被吃掉，落成脚本文件最稳。
-        let dir = artifact_dir();
-        let script = dir.join("list-windows.ps1");
-        // 用裸 Win32 EnumWindows：.NET 的 Process.MainWindowTitle 在受限令牌下全是空，
-        // 而同一桌面内直接读窗口标题仍然可行。
-        let body = r#"
-param([int]$Max = 120)
-Add-Type -Namespace Nex -Name U -MemberDefinition @"
-public delegate bool EnumProc(System.IntPtr hWnd, System.IntPtr lParam);
-[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, System.IntPtr lParam);
-[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(System.IntPtr hWnd, System.Text.StringBuilder text, int max);
-[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(System.IntPtr hWnd, System.Text.StringBuilder text, int max);
-[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hWnd);
-[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint pid);
-"@
-$rows = New-Object System.Collections.ArrayList
-$cb = [Nex.U+EnumProc]{
-    param([System.IntPtr]$h, [System.IntPtr]$l)
-    if (-not [Nex.U]::IsWindowVisible($h)) { return $true }
-    $sb = New-Object System.Text.StringBuilder 512
-    $null = [Nex.U]::GetWindowTextW($h, $sb, 512)
-    $title = $sb.ToString()
-    if ([string]::IsNullOrWhiteSpace($title)) { return $true }
-    $cls = New-Object System.Text.StringBuilder 256
-    $null = [Nex.U]::GetClassNameW($h, $cls, 256)
-    $procId = 0
-    $null = [Nex.U]::GetWindowThreadProcessId($h, [ref]$procId)
-    [void]$rows.Add(("{0}  {1}  {2}" -f $procId, $cls.ToString(), $title))
-    return $true
-}
-$null = [Nex.U]::EnumWindows($cb, [System.IntPtr]::Zero)
-$sorted = $rows | Sort-Object
-$sorted | Select-Object -First $Max
-Write-Output ("total {0} visible windows" -f $sorted.Count)
 
-if ($sorted.Count -eq 0) {
-    # No windows visible: report only the facts we can trust.
-    $sid = (Get-Process -Id $PID).SessionId
-    $interactive = [System.Environment]::UserInteractive
-    $user = [System.Environment]::UserName
-    Write-Output ("session={0} interactive={1} user={2}" -f $sid, $interactive, $user)
-    Write-Output "no windows visible: this process cannot touch the user desktop"
-    Write-Output "(service account or restricted token). Run the agent in the logged-in user session."
-}
-"#;
-        let _ = std::fs::write(&script, body);
-        let mut c = tokio::process::Command::new("powershell");
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script);
-        c
-    } else {
-        let mut c = tokio::process::Command::new("wmctrl");
-        c.arg("-l");
-        c
-    };
-    command.stdout(std::process::Stdio::piped());
-    command.stderr(std::process::Stdio::piped());
+    // Windows：自己调 API，不起 PowerShell
+    #[cfg(windows)]
+    {
+        let rows = windows_native(120);
+        if rows.is_empty() {
+            let _ = tx.send(line(&Envelope::new(
+                "step.stdout",
+                &cid,
+                json!({ "line": "没有可见窗口（或当前进程看不到用户桌面）" }),
+            )));
+        } else {
+            for r in &rows {
+                let _ = tx.send(line(&Envelope::new("step.stdout", &cid, json!({ "line": r }))));
+            }
+            let _ = tx.send(line(&Envelope::new(
+                "step.stdout",
+                &cid,
+                json!({ "line": format!("共 {} 个可见窗口", rows.len()) }),
+            )));
+        }
+        let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+        let _ = tx.send(line(&Envelope::new(
+            "step.result",
+            &cid,
+            json!({ "exit_code": 0, "duration_s": dur, "artifacts": [] }),
+        )));
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut command = tokio::process::Command::new("wmctrl");
+        command.arg("-l");
+        command.stdout(std::process::Stdio::piped());
+        command.stderr(std::process::Stdio::piped());
 
     let mut child = match command.spawn() {
         Ok(c) => c,
@@ -671,6 +689,7 @@ if ($sorted.Count -eq 0) {
         &cid,
         json!({ "exit_code": code, "duration_s": dur, "artifacts": [] }),
     )));
+    }
 }
 
 async fn capture(tx: mpsc::UnboundedSender<String>, cid: String) {
