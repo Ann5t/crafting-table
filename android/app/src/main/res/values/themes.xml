@@ -1,6 +1,7 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Nexus" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <!-- 不用 AppCompat：这个壳只有 WebView + 一个对话框，少一层依赖少一堆坑 -->
+    <style name="Theme.Nexus" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#0A0B0D</item>
         <item name="android:statusBarColor">#0A0B0D</item>
         <item name="android:navigationBarColor">#0A0B0D</item>

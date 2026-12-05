@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     id("com.android.application")
 }
 
@@ -27,6 +27,3 @@ android {
     }
 }
 
-dependencies {
-    implementation("androidx.appcompat:appcompat:1.7.0")
-}

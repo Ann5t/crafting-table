@@ -1,6 +1,8 @@
 package dev.nexus.app;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Bundle;
@@ -10,21 +12,18 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import androidx.appcompat.app.AlertDialog;
-import androidx.appcompat.app.AppCompatActivity;
-
 /**
  * Nexus 手机端：本质是一个"指着某个 hub 的浏览器"。
  *
- * 不内嵌任何 agent 逻辑——手机只负责看和指挥。
- * 首次启动让你填 hub 地址和 token，之后长按页面可以改。
+ * 不内嵌 agent 逻辑——手机只负责看和指挥。
+ * 首次启动填 hub 地址和 token，之后长按页面可以改。
+ * 刻意不依赖 AppCompat：一个 WebView 壳不值得背一层 support 库。
  */
-public class MainActivity extends AppCompatActivity {
+public class MainActivity extends Activity {
 
     private WebView web;
     private SharedPreferences prefs;
@@ -45,12 +44,8 @@ public class MainActivity extends AppCompatActivity {
     private LinearLayout buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         web = new WebView(this);
-        web.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -58,12 +53,10 @@ public class MainActivity extends AppCompatActivity {
         s.setUseWideViewPort(true);
         web.setWebViewClient(new WebViewClient());
         web.setBackgroundColor(0xFF0A0B0D);
-
         web.setOnLongClickListener(v -> {
             showSetup();
             return true;
         });
-
         root.addView(web, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -71,7 +64,7 @@ public class MainActivity extends AppCompatActivity {
         hint.setText("长按页面可以改 hub 地址");
         hint.setTextSize(10);
         hint.setTextColor(0xFF79818C);
-        hint.setPadding(24, 8, 24, 8);
+        hint.setPadding(48, 16, 48, 16);
         root.addView(hint);
         return root;
     }
@@ -80,7 +73,6 @@ public class MainActivity extends AppCompatActivity {
         String url = prefs.getString("url", "").trim();
         String token = prefs.getString("token", "").trim();
         if (!url.startsWith("http")) url = "http://" + url;
-        if (!url.contains("://")) url = "http://" + url;
         String full = token.isEmpty() ? url : url + (url.contains("?") ? "&" : "?") + "token=" + token;
         web.loadUrl(full);
     }
@@ -101,7 +93,6 @@ public class MainActivity extends AppCompatActivity {
         final EditText tokenInput = new EditText(this);
         tokenInput.setHint("token（启动日志里那串）");
         tokenInput.setText(prefs.getString("token", ""));
-        tokenInput.setInputType(InputType.TYPE_CLASS_TEXT);
         box.addView(tokenInput);
 
         new AlertDialog.Builder(this)
