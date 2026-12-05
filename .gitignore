@@ -42,3 +42,5 @@ app/*apk*.png
 desktop/target/
 memory/audit-*
 muted.txt
+app/pkg/
+app/agent.deb
