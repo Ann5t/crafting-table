@@ -16,6 +16,26 @@
 mod scrub;
 pub use scrub::{Redacted, scrub};
 
+/// 这句话值不值得记住？
+///
+/// 只看"有没有长期有效的信号词"。宁可漏，不可错——问一句"要不要记"
+/// 比自作主张写进记忆要安全得多。
+pub fn should_distill(text: &str) -> bool {
+    let t = text.trim();
+    if t.len() < 4 || t.len() > 200 {
+        return false;
+    }
+    // 命令和提问不沉淀
+    if t.starts_with(char::is_whitespace) || t.starts_with('$') || t.ends_with('?') || t.ends_with('？') {
+        return false;
+    }
+    const MARKERS: [&str; 12] = [
+        "以后", "永远", "总是", "统一用", "别再", "不要再", "都要", "我喜欢", "我不喜欢",
+        "记得", "约定", "默认用",
+    ];
+    MARKERS.iter().any(|m| t.contains(m))
+}
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -242,6 +262,17 @@ mod tests {
     }
 
     #[test]
+    fn distillation_is_conservative() {
+        assert!(should_distill("以后都用中文回答"));
+        assert!(should_distill("默认用 pnpm，不要用 npm"));
+        assert!(should_distill("我喜欢先看结论"));
+        assert!(!should_distill("今天天气怎么样？"), "提问不沉淀");
+        assert!(!should_distill("跑 echo hi"), "命令不沉淀");
+        assert!(!should_distill("嗯"), "太短");
+        assert!(!should_distill(&"很长的一段话".repeat(60)), "太长");
+    }
+
+    #[test]
     fn append_is_idempotent() {
         let dir = tmp_dir();
         let m = Memory::open(&dir).unwrap();
@@ -284,4 +315,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+
 

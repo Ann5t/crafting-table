@@ -57,6 +57,8 @@ struct App {
     webhook: Mutex<Option<String>>,
     dedupe: Mutex<Deduper>,
     thread_seq: Mutex<u64>,
+    /// 待确认的自动沉淀
+    pending_memory: Mutex<Option<String>>,
     budget: Mutex<Budget>,
     sched_seq: Mutex<u32>,
     thread: Mutex<Vec<Value>>,
@@ -233,6 +235,24 @@ fn resolve(app: &Arc<App>, t: &str) -> String {
 
 fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>) {
     let t = text.trim();
+
+    // 上一条问了「要不要记」，先看这句是不是回答
+    // 先把值取出来再判断：直接 if let 里锁，后面再锁会死锁（std Mutex 不可重入）
+    let pending_now = app.pending_memory.lock().expect("pending").clone();
+    if let Some(pending) = pending_now {
+        if t == "记" || t == "记住" || t == "要" || t.starts_with("记下") {
+            *app.pending_memory.lock().expect("pending") = None;
+            let line = format!("自动沉淀：{}", pending.trim());
+            return match app.mem.append("global", &line) {
+                Ok(_) => ("记下了。".to_string(), None),
+                Err(e) => (format!("没记成：{e}"), None),
+            };
+        }
+        if t == "不" || t == "算了" || t == "不用" {
+            *app.pending_memory.lock().expect("pending") = None;
+            return ("好，不记。".to_string(), None);
+        }
+    }
 
     if t.contains("简报") && !t.starts_with("定时简报") {
         let b = brief_value(app);
@@ -608,6 +628,23 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
             }
             Err(e) => return (format!("派不出去：{e}"), None),
         }
+    }
+
+    // 自动沉淀：看着像长期约定，先问一句再写
+    if nexus_memory::should_distill(t) {
+        // NEXUS_AUTO_CONFIRM=1 时免确认直接写（默认关闭：写记忆是"记得住"的事，先问一句更稳）
+        if std::env::var("NEXUS_AUTO_CONFIRM").map(|v| v == "1").unwrap_or(false) {
+            let line = format!("自动沉淀：{}", t.trim());
+            return match app.mem.append("global", &line) {
+                Ok(_) => ("记下了（免确认模式）。".to_string(), None),
+                Err(e) => (format!("没记成：{e}"), None),
+            };
+        }
+        *app.pending_memory.lock().expect("pending") = Some(t.to_string());
+        return (
+            format!("这句像是要长期记住的：「{t}」。要存进记忆吗？回「记」存下，回「不」就算了。"),
+            None,
+        );
     }
 
     (
@@ -1764,6 +1801,7 @@ async fn main() {
         webhook: Mutex::new(std::env::var("NEXUS_WEBHOOK").ok().filter(|s| !s.is_empty())),
         dedupe: Mutex::new(Deduper::default()),
         thread_seq: Mutex::new(restored_seq),
+        pending_memory: Mutex::new(None),
         budget: Mutex::new(Budget::new(
             std::env::var("NEXUS_DAILY_NOTICES")
                 .ok()
@@ -1835,6 +1873,10 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
+
+
 
 
 
