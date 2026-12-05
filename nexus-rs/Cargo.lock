@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-adapter"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "regex",
  "serde",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-agent"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64",
  "nexus-protocol",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-agentd"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "nexus-agent",
  "tokio",
@@ -578,11 +578,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-attach"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "nexus-audit"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -590,14 +590,14 @@ dependencies = [
 
 [[package]]
 name = "nexus-cron"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
 ]
 
 [[package]]
 name = "nexus-duty"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "nexus-memory",
  "nexus-store",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-hub"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64",
  "getrandom 0.3.4",
@@ -619,18 +619,18 @@ dependencies = [
 
 [[package]]
 name = "nexus-memory"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "regex",
 ]
 
 [[package]]
 name = "nexus-metrics"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "nexus-notify"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -638,11 +638,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-policy"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "nexus-protocol"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -650,19 +650,19 @@ dependencies = [
 
 [[package]]
 name = "nexus-retry"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "nexus-script"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "nexus-search"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "nexus-store"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "redb",
  "serde",
@@ -671,11 +671,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-trend"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "nexusd"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "axum",
  "base64",
