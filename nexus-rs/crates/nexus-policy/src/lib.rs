@@ -1,4 +1,4 @@
-﻿//! 危险命令分级。
+//! 危险命令分级。
 //!
 //! 这是刹车，不是装饰。分级只在 Hub 侧做一次，节点侧执行前还会再查一次
 //! （防止 Hub 被绕过直接下发）。
@@ -67,6 +67,15 @@ const L1: &[&str] = &[
 ];
 
 pub fn classify(cmd: &str) -> Risk {
+    // GUI 自动化：点哪儿、敲什么，后果不可预知 —— 一律要人点头
+    let head = cmd.trim_start().to_lowercase();
+    if head.starts_with("click ")
+        || head.starts_with("type ")
+        || head.starts_with("key ")
+        || head.starts_with("keys ")
+    {
+        return Risk::L2;
+    }
     let c = format!(" {} ", cmd.to_ascii_lowercase().replace(['\n', '\t'], " "));
     let c = collapse_spaces(&c);
 
@@ -175,6 +184,18 @@ mod tests {
         // 未知命令按只读处理；这是有意的取舍：不能因为不认识就拦住用户日常操作。
         assert_eq!(classify("my-custom-tool --help"), Risk::L0);
     }
+
+    #[test]
+    fn gui_actions_need_confirmation() {
+        // 点哪儿、敲什么，后果不可预知 —— 一律 L2
+        assert_eq!(classify("click 100 200"), Risk::L2);
+        assert_eq!(classify("type hello world"), Risk::L2);
+        assert_eq!(classify("key enter"), Risk::L2);
+        assert_eq!(classify("echo hi"), Risk::L0);
+        assert_eq!(classify("clicker 1 2"), Risk::L0, "不能误伤同前缀的命令");
+    }
 }
+
+
 
 

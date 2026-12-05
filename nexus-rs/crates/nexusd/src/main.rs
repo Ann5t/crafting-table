@@ -1,4 +1,4 @@
-﻿//! nexusd：一个二进制，既是入口也是执行者。
+//! nexusd：一个二进制，既是入口也是执行者。
 //!
 //! 组合方式：内部起一个 hub（注册表 + 调度），再起一个指向自己的 agent（本机执行）。
 //! 远程节点（WSL / 树莓派 / 手机）连到 hub 端口就成了同一张网里的设备。
@@ -477,6 +477,35 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
             if was { "已恢复，可以继续派任务了。" } else { "本来就没停。" }.to_string(),
             None,
         );
+    }
+
+    // GUI 动作：点击 / 输入 / 按键。都要人工确认（L2），所以走 dispatch_checked。
+    let gui_cmd = if let Some(rest) = t.strip_prefix("点击") {
+        Some(format!("click {}", rest.trim()))
+    } else if let Some(rest) = t.strip_prefix("输入") {
+        Some(format!("type {}", rest.trim()))
+    } else if let Some(rest) = t.strip_prefix("按键") {
+        let k = rest.trim();
+        Some(format!("key {{{}}}", k.to_uppercase()))
+    } else {
+        None
+    };
+    if let Some(cmd) = gui_cmd {
+        let expr = resolve(t);
+        return match nexus_hub::dispatch_checked(&app.hub, &expr, &cmd) {
+            Ok(ticket) => {
+                app.audit("dispatch", &cmd, !ticket.pending, format!("{} gui", ticket.id));
+                if ticket.pending {
+                    (
+                        format!("GUI 动作要确认（L2）：在「任务」里点确认才执行（{}）。", ticket.id),
+                        None,
+                    )
+                } else {
+                    (format!("好，{} 已下发（{}）。", cmd, ticket.id), None)
+                }
+            }
+            Err(e) => (format!("派不出去：{e}"), None),
+        };
     }
 
     let maybe_cmd = if t.contains("窗口") || t.trim().eq_ignore_ascii_case("windows") {

@@ -129,6 +129,146 @@ fn artifact_dir() -> std::path::PathBuf {
     dir
 }
 
+/// GUI 动作：click X Y / type 文本 / key 键名。
+///
+/// 不查窗口、不读标题（受限令牌下拿不到），直接发系统级输入事件。
+/// 这是有意的取舍：能点就行，先不做"找窗口"的智能。
+async fn gui_action(tx: mpsc::UnboundedSender<String>, cid: String, cmd: &str) {
+    let t0 = Instant::now();
+    let dir = artifact_dir();
+    let lower = cmd.to_lowercase();
+
+    let (script_name, body, args): (&str, &str, Vec<String>) = if let Some(rest) =
+        lower.strip_prefix("click ")
+    {
+        let nums: Vec<&str> = rest.split_whitespace().collect();
+        if nums.len() < 2 {
+            let _ = tx.send(line(&Envelope::new(
+                "step.stdout",
+                &cid,
+                json!({ "line": "用法：click X Y" }),
+            )));
+            let _ = tx.send(line(&Envelope::new(
+                "step.result",
+                &cid,
+                json!({ "exit_code": -1, "duration_s": 0.0, "artifacts": [] }),
+            )));
+            return;
+        }
+        (
+            "click.ps1",
+            r#"
+param([int]$X,[int]$Y)
+Add-Type -Namespace Nexus -Name U -MemberDefinition @"
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, int e);
+"@
+[Nexus.U]::SetCursorPos($X,$Y) | Out-Null
+[Nexus.U]::mouse_event(0x0002,0,0,0,0)
+[Nexus.U]::mouse_event(0x0004,0,0,0,0)
+Write-Output ("clicked {0},{1}" -f $X,$Y)
+"#,
+            vec![nums[0].to_string(), nums[1].to_string()],
+        )
+    } else if let Some(rest) = cmd.strip_prefix("type ").or_else(|| cmd.get(5..).filter(|_| lower.starts_with("type "))) {
+        (
+            "type.ps1",
+            r#"
+param([string]$Text)
+Add-Type -AssemblyName System.Windows.Forms
+try {
+  Set-Clipboard -Value $Text -ErrorAction Stop
+  Start-Sleep -Milliseconds 60
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+  Write-Output 'typed (clipboard paste)'
+} catch {
+  [System.Windows.Forms.SendKeys]::SendWait($Text)
+  Write-Output 'typed (sendkeys)'
+}
+"#,
+            vec![rest.to_string()],
+        )
+    } else {
+        let rest = cmd.get(4..).unwrap_or("").trim();
+        (
+            "key.ps1",
+            r#"
+param([string]$Key)
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.SendKeys]::SendWait($Key)
+Write-Output ("key {0}" -f $Key)
+"#,
+            vec![rest.to_string()],
+        )
+    };
+
+    let script = dir.join(script_name);
+    let _ = std::fs::write(&script, body);
+    let mut command = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script);
+        for a in &args {
+            c.arg(a);
+        }
+        c
+    } else {
+        // Linux：xdotool 能做同样的三件事
+        let mut c = tokio::process::Command::new("xdotool");
+        if lower.starts_with("click ") {
+            c.args(["mousemove", args[0].as_str(), args[1].as_str(), "click", "1"]);
+        } else if lower.starts_with("type ") {
+            c.args(["type", "--delay", "20", args[0].as_str()]);
+        } else {
+            c.args(["key", args[0].as_str()]);
+        }
+        c
+    };
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+
+    let output = command.output().await;
+    match output {
+        Ok(o) => {
+            let mut count = 0;
+            for l in String::from_utf8_lossy(&o.stdout).lines() {
+                if !l.trim().is_empty() {
+                    count += 1;
+                    let _ = tx.send(line(&Envelope::new("step.stdout", &cid, json!({ "line": l }))));
+                }
+            }
+            if count == 0 {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let msg = if err.trim().is_empty() {
+                    format!("没有输出（退出码 {:?}）", o.status.code())
+                } else {
+                    err.trim().to_string()
+                };
+                let _ = tx.send(line(&Envelope::new("step.stdout", &cid, json!({ "line": msg }))));
+            }
+            let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+            let code = o.status.code().unwrap_or(-1);
+            let _ = tx.send(line(&Envelope::new(
+                "step.result",
+                &cid,
+                json!({ "exit_code": code, "duration_s": dur, "artifacts": [] }),
+            )));
+        }
+        Err(e) => {
+            let _ = tx.send(line(&Envelope::new(
+                "step.stdout",
+                &cid,
+                json!({ "line": format!("GUI 动作失败：{e}") }),
+            )));
+            let _ = tx.send(line(&Envelope::new(
+                "step.result",
+                &cid,
+                json!({ "exit_code": -1, "duration_s": 0.0, "artifacts": [] }),
+            )));
+        }
+    }
+}
+
 /// 列出有可见窗口的进程（Windows）/ wmctrl 列表（Linux）。
 async fn list_windows(tx: mpsc::UnboundedSender<String>, cid: String) {
     let t0 = Instant::now();
@@ -402,6 +542,14 @@ async fn exec(tx: mpsc::UnboundedSender<String>, running: Running, cid: String, 
         list_windows(tx, cid).await;
         return;
     }
+    {
+        let c = cmd.trim();
+        let lower = c.to_lowercase();
+        if lower.starts_with("click ") || lower.starts_with("type ") || lower.starts_with("key ") {
+            gui_action(tx, cid, c).await;
+            return;
+        }
+    }
     let t0 = Instant::now();
     let mut command = if cfg!(windows) {
         let mut c = tokio::process::Command::new("cmd");
@@ -497,6 +645,8 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+
 
 
 
