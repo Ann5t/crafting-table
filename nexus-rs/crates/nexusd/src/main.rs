@@ -857,7 +857,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
     }
 
     (
-        "现在会三件事：说「设备」看节点、说「跑 <命令>」执行、说「在 wsl 上跑 <命令>」指定机器。"
+        "现在会四件事：说「设备」看节点、说「跑 <命令>」执行、说「在 <机器> 上跑 <命令>」指定机器、说「说 你好」让它念出来。"
             .to_string(),
         None,
     )
