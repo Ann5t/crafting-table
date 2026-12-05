@@ -38,22 +38,32 @@ fn resolve_url() -> Option<String> {
         }
     }
 
-    let dir = exe_dir();
-    if let Ok(text) = std::fs::read_to_string(dir.join("nexus.desktop.json")) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
-                let u = u.trim();
-                if !u.is_empty() {
-                    let token = v.get("token").and_then(|x| x.as_str()).unwrap_or("");
-                    return Some(with_token(u, token));
+    // 安装到 Program Files 时那边不一定可写，所以也认一份放在用户目录的配置
+    let mut dirs = vec![exe_dir()];
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        dirs.push(std::path::PathBuf::from(appdata).join("Nexus"));
+    }
+
+    for dir in &dirs {
+        if let Ok(text) = std::fs::read_to_string(dir.join("nexus.desktop.json")) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+                    let u = u.trim();
+                    if !u.is_empty() {
+                        let token = v.get("token").and_then(|x| x.as_str()).unwrap_or("");
+                        return Some(with_token(u, token));
+                    }
                 }
             }
         }
     }
 
-    let mut candidates = vec![dir.join("nexus.token")];
-    if let Some(parent) = dir.parent() {
-        candidates.push(parent.join("nexus.token"));
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for dir in &dirs {
+        candidates.push(dir.join("nexus.token"));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("nexus.token"));
+        }
     }
     for p in candidates {
         if let Ok(t) = std::fs::read_to_string(&p) {
@@ -74,7 +84,12 @@ fn show_error(msg: &str) {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let text: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
         let title: Vec<u16> = "Nexus".encode_utf16().chain(std::iter::once(0)).collect();
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
     }
 }
 
