@@ -60,7 +60,9 @@ def bump(v):
 
     # README 里的文件名
     s = open(README, encoding="utf-8").read()
-    s = re.sub(r"\d+\.\d+\.\d+", v, s)
+    # 只替换"版本上下文"里的三段数字：前面是 - _ v，后面是 - _ . 空白或反引号。
+    # 用宽匹配会把 127.0.0.1 这种地址改成 1.1.8.1（真踩过）
+    s = re.sub(r"(?<=[-_v])\d+\.\d+\.\d+(?=[-_.\s`])", v, s)
     open(README, "w", encoding="utf-8", newline="").write(s)
     print("ok README")
 

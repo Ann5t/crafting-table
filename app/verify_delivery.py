@@ -111,7 +111,7 @@ if VERSION:
 print("== 4. 接口文档覆盖 ==")
 try:
     import subprocess as sp
-    r = sp.run([sys.executable, os.path.join(ROOT, "app/check_api_doc.py")], capture_output=True, text=True)
+    r = sp.run([sys.executable, os.path.join(ROOT, "app/check_api_doc.py")], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode == 0:
         print("  [OK] docs/API.md 覆盖全部路由")
     else:
@@ -122,7 +122,7 @@ except Exception as e:
 print("== 5. 环境变量文档 ==")
 try:
     import subprocess as sp
-    r = sp.run([sys.executable, os.path.join(ROOT, "app/env_audit.py")], capture_output=True, text=True)
+    r = sp.run([sys.executable, os.path.join(ROOT, "app/env_audit.py")], capture_output=True, text=True, encoding="utf-8", errors="replace")
     tail = [l for l in r.stdout.splitlines() if "文档没写" in l]
     if tail and "有 0 个" in tail[0]:
         print("  [OK] 代码里的环境变量都在文档里")
@@ -131,7 +131,18 @@ try:
 except Exception as e:
     print("  - 跳过：", e)
 
-print("== 6. 在线节点 ==")
+print("== 6. 清单证据引用 ==")
+try:
+    import subprocess as sp
+    r = sp.run([sys.executable, os.path.join(ROOT, "app/check_evidence.py")], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode == 0:
+        print("  [OK] 清单里引用的测试/接口/文件都存在")
+    else:
+        bad("清单证据对不上：" + r.stdout.strip().splitlines()[-1])
+except Exception as e:
+    print("  - 跳过：", e)
+
+print("== 7. 在线节点 ==")
 try:
     token = os.environ.get("NEXUS_TOKEN", "")
     if not token:

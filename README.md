@@ -69,7 +69,7 @@ sudo dpkg -i nexus-agent_1.1.8_arm64.deb   # 当节点
 ```
 
 hub 装完自动启动：`systemctl status nexusd`，token 在 `journalctl -u nexusd` 里。
-节点需要先填 hub 地址：`echo 'HUB=1.1.8.4:9500' | sudo tee /etc/nexus/agent.conf`，然后 `sudo systemctl enable --now nexus-agent`。
+节点需要先填 hub 地址：`echo 'HUB=127.0.0.1:9500' | sudo tee /etc/nexus/agent.conf`，然后 `sudo systemctl enable --now nexus-agent`。
 
 **安卓**
 
@@ -82,16 +82,16 @@ nexus-1.1.8.apk  →  允许"未知来源"后安装 → 填 hub 地址和 token
 手机连电脑上的 hub（USB 最省事，不用管防火墙）：
 
 ```bash
-adb reverse tcp:8080 tcp:8080      # 手机 1.1.8.1:8080 → 电脑 8080
+adb reverse tcp:8080 tcp:8080      # 手机 127.0.0.1:8080 → 电脑 8080
 ```
 
-APP 里填 `http://1.1.8.1:8080` 和启动日志里的 token。走 Wi-Fi 就把地址换成电脑的局域网 IP。
+APP 里填 `http://127.0.0.1:8080` 和启动日志里的 token。走 Wi-Fi 就把地址换成电脑的局域网 IP。
 
 窄屏下界面是单栏：左上角 **≡** 拉出抽屉（会话 / 六个面板 / 设备列表），顶栏右侧是**急停**。
 
 ## 五分钟上手
 
-1. 起 hub：`nexusd 8080`，日志里那行 `http://1.1.8.1:8080/?token=...` 用浏览器打开；
+1. 起 hub：`nexusd 8080`，日志里那行 `http://127.0.0.1:8080/?token=...` 用浏览器打开；
 2. 说：`跑 echo hello`。本机 agent 会执行，输出出现在卡片里；
 3. 加设备：说 `添加设备`，拿到配对码，在另一台机器上跑
    `nexus-agentd --hub <hub地址>:<hub端口> --code <码>`；
