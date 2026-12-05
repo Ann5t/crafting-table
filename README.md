@@ -56,7 +56,7 @@ Windows 那台跑 ANSYS，树莓派那台读 GPIO，云上那台做长期任务�
 **Windows**
 
 ```
-nexus-setup-1.1.3.exe   →  双击，下一步到底
+nexus-setup-1.1.4.exe   →  双击，下一步到底
 ```
 
 装完开始菜单有个 "Nexus Hub"，点开会打印一个带 token 的网址。
@@ -64,8 +64,8 @@ nexus-setup-1.1.3.exe   →  双击，下一步到底
 **Linux（amd64 / arm64）**
 
 ```bash
-sudo dpkg -i nexus-hub_1.1.3_amd64.deb     # 当入口
-sudo dpkg -i nexus-agent_1.1.3_arm64.deb   # 当节点
+sudo dpkg -i nexus-hub_1.1.4_amd64.deb     # 当入口
+sudo dpkg -i nexus-agent_1.1.4_arm64.deb   # 当节点
 ```
 
 hub 装完自动启动：`systemctl status nexusd`，token 在 `journalctl -u nexusd` 里。
@@ -74,7 +74,7 @@ hub 装完自动启动：`systemctl status nexusd`，token 在 `journalctl -u ne
 **安卓**
 
 ```
-nexus-1.1.3.apk  →  允许"未知来源"后安装 → 填 hub 地址和 token
+nexus-1.1.4.apk  →  允许"未知来源"后安装 → 填 hub 地址和 token
 ```
 
 手机端是个 WebView 壳，不跑 agent——**它负责看和指挥**。
