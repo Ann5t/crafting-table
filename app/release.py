@@ -55,7 +55,7 @@ def bump(v):
             out.append(line)
         else:
             out.append(re.sub(r"(?<![0-9])1\\.\\d+\\.\\d+(?![0-9])", v, line))
-    open(dpath, "w", encoding="utf-8", newline="").write("\\n".join(out) + "\\n")
+    open(dpath, "w", encoding="utf-8", newline="").write("\n".join(out) + "\n")
     print("ok 交付说明")
 
     # README 里的文件名

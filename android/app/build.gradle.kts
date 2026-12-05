@@ -10,8 +10,8 @@ android {
         applicationId = "dev.nexus.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.1.7"
+        versionCode = 16
+        versionName = "1.1.8"
     }
 
     // 固定签名：CI 默认每次用 runner 上随机生成的 debug keystore，
