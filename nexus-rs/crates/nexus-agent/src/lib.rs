@@ -1962,6 +1962,17 @@ mod log_tests {
 mod reattach_tests {
     use super::*;
 
+    /// reattach 用的是进程级的去重表，测试之间必须串行，否则互相把任务"接"走
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clean_dir() {
+        if let Ok(rd) = std::fs::read_dir(jobs_dir()) {
+            for e in rd.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
     fn fresh(name: &str) -> String {
         let id = format!("rt-{name}");
         let _ = std::fs::remove_file(journal_path(&id));
@@ -1972,6 +1983,8 @@ mod reattach_tests {
     /// 进程早就没了、日志和退出码都在：重启后要把结果补上，而不是一删了之。
     #[tokio::test]
     async fn reattach_reports_finished_jobs() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clean_dir();
         let id = fresh("done");
         std::fs::write(log_path(&id), "boom\n__NEXUS_EXIT:3\n").unwrap();
         save_journal(&id, 999_999, "", 0);
@@ -2011,6 +2024,8 @@ mod reattach_tests {
     /// 同一个任务不会被接第二次（每次重连都会调用 reattach）。
     #[tokio::test]
     async fn reattach_is_idempotent() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clean_dir();
         let id = fresh("dup");
         std::fs::write(log_path(&id), "x\n__NEXUS_EXIT:0\n").unwrap();
         save_journal(&id, 999_998, "", 0);
