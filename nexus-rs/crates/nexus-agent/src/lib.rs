@@ -765,6 +765,8 @@ impl Agent {
             ),
         };
         let _ = tx.send(line(&hello));
+        // 上次进程被落下还在跑的，接上
+        reattach(tx.clone()).await;
 
         // 心跳
         let hb_tx = tx.clone();
@@ -982,6 +984,185 @@ fn parse_env(env: &Envelope) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// 每个任务的日志和记账放在 `jobs/` 下：进程被 agent 重启抛下后还能接上。
+fn jobs_dir() -> std::path::PathBuf {
+    let d = artifact_dir().join("jobs");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn journal_path(cid: &str) -> std::path::PathBuf {
+    jobs_dir().join(format!("{cid}.json"))
+}
+
+fn log_path(cid: &str) -> std::path::PathBuf {
+    jobs_dir().join(format!("{cid}.log"))
+}
+
+fn save_journal(cid: &str, pid: u32, cmd: &str, offset: u64) {
+    let body = json!({
+        "pid": pid,
+        "cmd": cmd,
+        "offset": offset,
+        "log": log_path(cid).to_string_lossy(),
+        "started": now_secs(),
+    });
+    let _ = std::fs::write(journal_path(cid), body.to_string());
+}
+
+fn load_journals() -> Vec<(String, serde_json::Value)> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(jobs_dir()) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let path = e.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|x| x.to_str()) else {
+            continue;
+        };
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            out.push((stem.to_string(), v));
+        }
+    }
+    out
+}
+
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// 进程还活着吗？（Linux 看 /proc，Windows 用 tasklist）
+fn pid_alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output();
+        match out {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()),
+            Err(_) => false,
+        }
+    } else {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+/// 从日志尾部找退出码标记（`__NEXUS_EXIT:n`）。
+fn read_exit_code(cid: &str) -> i32 {
+    let text = std::fs::read_to_string(log_path(cid)).unwrap_or_default();
+    for line in text.lines().rev() {
+        if let Some(rest) = line.trim().strip_prefix("__NEXUS_EXIT:") {
+            return rest.trim().parse().unwrap_or(-1);
+        }
+    }
+    -1
+}
+
+/// agent 重启后被抛下的任务：接着把日志读出来、等它结束、补报结果。
+async fn reattach(tx: mpsc::UnboundedSender<String>) {
+    for (cid, j) in load_journals() {
+        let pid = j.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let offset = j.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+        if pid == 0 {
+            let _ = std::fs::remove_file(journal_path(&cid));
+            continue;
+        }
+        if !pid_alive(pid) {
+            // 进程已经不在了：清掉残留记账（结果无从得知，别让它一直挂着）
+            let _ = std::fs::remove_file(journal_path(&cid));
+            continue;
+        }
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx2.send(line(&Envelope::new(
+                "step.stdout",
+                &cid,
+                json!({ "line": format!("（agent 重启过，已接上还在跑的进程 pid={pid}）") }),
+            )));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watcher = {
+                let stop2 = stop.clone();
+                let cid2 = cid.clone();
+                tokio::spawn(async move {
+                    while pid_alive(pid) {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
+                    stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = cid2;
+                })
+            };
+            let _ = pump_log(&cid, &tx2, offset, stop.clone(), pid).await;
+            let _ = watcher.await;
+            let code = read_exit_code(&cid);
+            let _ = tx2.send(line(&Envelope::new(
+                "step.result",
+                &cid,
+                json!({ "exit_code": code, "duration_s": 0.0, "artifacts": [] }),
+            )));
+            let _ = std::fs::remove_file(journal_path(&cid));
+        });
+    }
+}
+
+/// 把日志文件里**完整的行**从 `from` 开始发出去，返回新的字节位置。
+///
+/// 只消费到最后一个换行符：半行留着下次读，免得把一行拆成两半。
+fn drain_log(cid: &str, tx: &mpsc::UnboundedSender<String>, from: u64) -> u64 {
+    let Ok(data) = std::fs::read(log_path(cid)) else {
+        return from;
+    };
+    if (data.len() as u64) <= from {
+        return from;
+    }
+    let start = from as usize;
+    let chunk = &data[start..];
+    let Some(last_nl) = chunk.iter().rposition(|b| *b == b'\n') else {
+        return from;
+    };
+    let text = String::from_utf8_lossy(&chunk[..=last_nl]).to_string();
+    for raw in text.lines() {
+        let text_line = raw.trim_end_matches('\r');
+        if text_line.trim().is_empty() || text_line.trim_start().starts_with("__NEXUS_EXIT:") {
+            continue;
+        }
+        let _ = tx.send(line(&Envelope::new(
+            "step.stdout",
+            cid,
+            json!({ "line": text_line }),
+        )));
+    }
+    (start + last_nl + 1) as u64
+}
+
+/// 追日志直到 `stop` 被置位；返回最终位置。
+async fn pump_log(
+    cid: &str,
+    tx: &mpsc::UnboundedSender<String>,
+    start: u64,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pid: u32,
+) -> u64 {
+    let mut from = start;
+    loop {
+        from = drain_log(cid, tx, from);
+        // 记下读到哪了：agent 万一再被重启，重连时不会把已经发过的行再发一遍
+        if pid != 0 {
+            save_journal(cid, pid, "", from);
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return drain_log(cid, tx, from);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 async fn exec(
     tx: mpsc::UnboundedSender<String>,
     running: Running,
@@ -1018,22 +1199,51 @@ async fn exec(
         let script = dir.join(format!("cmd-{}.cmd", cid.replace(|c: char| !c.is_ascii_alphanumeric(), "")));
         let mut body = String::from("@echo off\r\n");
         body.push_str(&cmd);
-        body.push_str("\r\n");
+        // 退出码写进日志：agent 重启后接上时，子进程已经不是我们的了，
+        // 只能靠这行标记还原结果。
+        body.push_str("\r\necho __NEXUS_EXIT:%ERRORLEVEL%\r\n");
         let _ = std::fs::write(&script, body);
         let mut c = tokio::process::Command::new("cmd");
         c.arg("/C").arg(&script);
         c
     } else {
         let mut c = tokio::process::Command::new("sh");
-        c.arg("-c").arg(&cmd);
+        c.arg("-c").arg(format!("{cmd}; echo \"__NEXUS_EXIT:$?\""));
         c
     };
     // 派发时带的环境变量
     for (k, v) in &envs {
         command.env(k, v);
     }
-    command.stdout(std::process::Stdio::piped());
-    command.stderr(std::process::Stdio::piped());
+    // 输出直接写日志文件：管道一断（agent 被重启）子进程的输出就丢了，
+    // 写文件则不管 agent 在不在，内容都在。
+    let log_file = match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path(&cid))
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = tx.send(line(&Envelope::new(
+                "step.stdout",
+                &cid,
+                json!({ "line": format!("建日志失败：{e}") }),
+            )));
+            let _ = tx.send(line(&Envelope::new(
+                "step.result",
+                &cid,
+                json!({ "exit_code": -1, "duration_s": 0.0, "artifacts": [] }),
+            )));
+            return;
+        }
+    };
+    let log_err = log_file.try_clone().ok();
+    command.stdout(std::process::Stdio::from(log_file));
+    if let Some(le) = log_err {
+        command.stderr(std::process::Stdio::from(le));
+    } else {
+        command.stderr(std::process::Stdio::null());
+    }
 
     let mut child = match command.spawn() {
         Ok(c) => c,
@@ -1054,23 +1264,22 @@ async fn exec(
 
     if let Some(pid) = child.id() {
         running.lock().expect("running").insert(cid.clone(), pid);
+        save_journal(&cid, pid, &cmd, 0);
     }
 
-    if let Some(out) = child.stdout.take() {
-        let mut lines = BufReader::new(out).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            let _ = tx.send(line(&Envelope::new("step.stdout", &cid, json!({ "line": l }))));
-        }
-    }
-    if let Some(err) = child.stderr.take() {
-        let mut lines = BufReader::new(err).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            let _ = tx.send(line(&Envelope::new("step.stdout", &cid, json!({ "line": l }))));
-        }
-    }
+    // 实时显示：追着日志文件读
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pump_tx = tx.clone();
+    let pump_cid = cid.clone();
+    let pump_stop = stop.clone();
+    let pump_pid = child.id().unwrap_or(0);
+    let pump = tokio::spawn(async move { pump_log(&pump_cid, &pump_tx, 0, pump_stop, pump_pid).await });
 
     let code = child.wait().await.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = pump.await;
     running.lock().expect("running").remove(&cid);
+    let _ = std::fs::remove_file(journal_path(&cid));
     let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
     let _ = tx.send(line(&Envelope::new(
         "step.result",
@@ -1381,5 +1590,67 @@ mod direct_tests {
         };
         assert_eq!(done["payload"]["ok"], false, "哈希不对必须判失败");
         assert!(!std::path::Path::new(&dst_path).exists(), "坏文件不该落地");
+    }
+}
+
+#[cfg(test)]
+mod log_tests {
+    use super::*;
+
+    fn job(name: &str) -> String {
+        let id = format!("test-{name}");
+        let _ = std::fs::remove_file(log_path(&id));
+        let _ = std::fs::remove_file(journal_path(&id));
+        id
+    }
+
+    #[tokio::test]
+    async fn drain_sends_complete_lines_and_keeps_partial() {
+        let id = job("drain");
+        std::fs::write(log_path(&id), "one\ntwo\nthr").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+        let from = drain_log(&id, &tx, 0);
+        let a = rx.recv().await.unwrap();
+        let b = rx.recv().await.unwrap();
+        let va: serde_json::Value = serde_json::from_str(a.trim()).unwrap();
+        let vb: serde_json::Value = serde_json::from_str(b.trim()).unwrap();
+        assert_eq!(va["payload"]["line"], "one");
+        assert_eq!(vb["payload"]["line"], "two");
+        assert!(rx.try_recv().is_err(), "半行不能发出去");
+        assert_eq!(from, 8, "两个完整行共 8 字节");
+
+        // 补上剩下的半行，从 from 继续读
+        std::fs::write(log_path(&id), "one\ntwo\nthree\n").unwrap();
+        let from2 = drain_log(&id, &tx, from);
+        let c = rx.recv().await.unwrap();
+        let vc: serde_json::Value = serde_json::from_str(c.trim()).unwrap();
+        assert_eq!(vc["payload"]["line"], "three");
+        assert_eq!(from2, 14);
+    }
+
+    #[tokio::test]
+    async fn exit_marker_is_filtered_and_readable() {
+        let id = job("marker");
+        std::fs::write(log_path(&id), "hello\n__NEXUS_EXIT:7\n").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        drain_log(&id, &tx, 0);
+        let msg = rx.recv().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(msg.trim()).unwrap();
+        assert_eq!(v["payload"]["line"], "hello");
+        assert!(rx.try_recv().is_err(), "退出码标记不该展示给用户");
+        assert_eq!(read_exit_code(&id), 7, "但重连时要能读出来");
+    }
+
+    #[test]
+    fn journal_roundtrip() {
+        let id = job("journal");
+        save_journal(&id, 4242, "echo hi", 12);
+        let all = load_journals();
+        let (_, j) = all.iter().find(|(c, _)| c == &id).expect("应当能读回来");
+        assert_eq!(j["pid"], 4242);
+        assert_eq!(j["offset"], 12);
+        assert_eq!(j["cmd"], "echo hi");
+        let _ = std::fs::remove_file(journal_path(&id));
     }
 }
