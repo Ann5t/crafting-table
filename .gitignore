@@ -39,3 +39,4 @@ app/phone-shot.png
 app/nexus-prefs.xml
 audit-file.bin*
 app/*apk*.png
+desktop/target/
