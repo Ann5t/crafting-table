@@ -1,4 +1,4 @@
-﻿plugins {
+plugins {
     id("com.android.application")
 }
 
@@ -10,13 +10,26 @@ android {
         applicationId = "dev.nexus.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.1.1"
+        versionCode = 8
+        versionName = "1.1.2"
+    }
+
+    // 固定签名：CI 默认每次用 runner 上随机生成的 debug keystore，
+    // 每个 release 签名都不同 —— 用户只能卸载重装，配置全丢。
+    // 这个 jks 是仓库里自带的，密码也是公开的（个人自用项目，图的是"能覆盖升级"）。
+    signingConfigs {
+        create("nexus") {
+            storeFile = file("keystore/nexus.jks")
+            storePassword = "nexus123"
+            keyAlias = "nexus"
+            keyPassword = "nexus123"
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("nexus")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
         }
     }
@@ -26,8 +39,3 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
-
-
-
-
-
