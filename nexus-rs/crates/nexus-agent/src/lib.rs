@@ -1992,11 +1992,16 @@ mod reattach_tests {
         let mut exit_code = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
+            // 超时只是"这条还没来"，继续等——之前这里 break 了，
+            // 消息间隔稍大就会误判成失败
             let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
             else {
-                break;
+                continue;
             };
             let v: serde_json::Value = serde_json::from_str(msg.trim()).unwrap();
+            if v["corr_id"] != serde_json::json!(id) {
+                continue; // 别的测试的记账，跳过
+            }
             match v["type"].as_str().unwrap_or("") {
                 "step.stdout" => {
                     let line = v["payload"]["line"].as_str().unwrap_or("");
@@ -2034,9 +2039,12 @@ mod reattach_tests {
         while tokio::time::Instant::now() < deadline {
             let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
             else {
-                break;
+                continue;
             };
             let v: serde_json::Value = serde_json::from_str(msg.trim()).unwrap();
+            if v["corr_id"] != serde_json::json!(id) {
+                continue;
+            }
             if v["type"] == "step.result" {
                 first = Some(());
                 break;
@@ -2046,8 +2054,20 @@ mod reattach_tests {
 
         // 再调用一次：不该再发任何结果
         reattach(tx).await;
-        let again = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
-        assert!(again.is_err() || again.unwrap().is_none(), "同一个任务不该被接两次");
+        let mut dup = false;
+        let until = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < until {
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            else {
+                continue;
+            };
+            let v: serde_json::Value = serde_json::from_str(msg.trim()).unwrap();
+            if v["corr_id"] == serde_json::json!(id) && v["type"] == "step.result" {
+                dup = true;
+                break;
+            }
+        }
+        assert!(!dup, "同一个任务不该被接两次");
         let _ = std::fs::remove_file(log_path(&id));
     }
 }
