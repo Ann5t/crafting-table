@@ -754,8 +754,9 @@ async fn wait_transfer(app: &App, id: &str) -> Option<nexus_hub::Transfer> {
     for _ in 0..200 {
         {
             let s = app.hub.lock().expect("hub");
+            // 等到终态：分片上传时"刚创建"和"已收到"必须分清
             if let Some(t) = s.files.get(id)
-                && t.status != "pending"
+                && (t.status == "ok" || t.status == "failed")
             {
                 return Some(t.clone());
             }
@@ -778,6 +779,61 @@ struct PullReq {
     path: String,
     #[serde(default)]
     max_bytes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ChunkReq {
+    expr: String,
+    path: String,
+    seq: usize,
+    total: usize,
+    #[serde(default)]
+    sha256: String,
+    data_b64: String,
+    #[serde(default)]
+    whole_bytes: Option<usize>,
+}
+
+/// 上传一片：客户端分片调用，服务端不再受单个请求体大小限制。
+async fn file_chunk(State(app): State<Arc<App>>, Json(r): Json<ChunkReq>) -> Json<Value> {
+    let piece = match B64.decode(r.data_b64.as_bytes()) {
+        Ok(d) => d,
+        Err(_) => return Json(json!({ "ok": false, "error": "data_b64 不是合法 base64" })),
+    };
+    let whole = r.whole_bytes.unwrap_or(0);
+    let id = match nexus_hub::send_chunk(
+        &app.hub,
+        &r.expr,
+        &r.path,
+        r.seq,
+        r.total,
+        &r.sha256,
+        &piece,
+        whole,
+    ) {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match wait_transfer(&app, &id).await {
+        Some(t) => {
+            let s = app.hub.lock().expect("hub");
+            let extra = s
+                .last_chunk_reply
+                .get(&t.id)
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Json(json!({
+                "ok": t.status == "ok",
+                "id": t.id,
+                "status": t.status,
+                "error": t.error,
+                "received": extra.get("received").cloned().unwrap_or(json!(0)),
+                "done": extra.get("done").cloned().unwrap_or(json!(false)),
+                "duplicate": extra.get("duplicate").cloned().unwrap_or(json!(false)),
+            }))
+        }
+        None => Json(json!({ "ok": false, "id": id, "error": "传输超时" })),
+    }
 }
 
 async fn file_push(State(app): State<Arc<App>>, Json(r): Json<PushReq>) -> Json<Value> {
@@ -1974,6 +2030,10 @@ async fn main() {
         .route("/api/cancel", post(cancel))
         .route("/api/confirm", post(confirm_job))
         .route("/api/files/push", post(file_push))
+        .route(
+            "/api/files/chunk",
+            post(file_chunk).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/files/pull", post(file_pull))
         .route("/api/devices/{id}/rename", post(device_rename))
         .route("/api/devices/{id}/tags", post(device_tags))
@@ -2116,4 +2176,5 @@ mod token_tests {
         assert!(super::token_eq("", ""));
     }
 }
+
 

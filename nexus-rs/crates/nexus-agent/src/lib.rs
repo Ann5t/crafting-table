@@ -54,10 +54,28 @@ fn write_chunk(
 ) -> std::io::Result<(usize, bool)> {
     let part = format!("{path}.part");
     let idx = format!("{path}.part.idx");
-    let mut have: usize = std::fs::read_to_string(&idx)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
+    // idx 第一行是整文件哈希：换了文件就不能接着续，必须从头来。
+    // 否则会把两个文件的分片拼在一起（最终校验虽然能拦住，但永远传不完）。
+    let mut have: usize = 0;
+    let mut same_file = true;
+    if let Ok(txt) = std::fs::read_to_string(&idx) {
+        let mut lines = txt.lines();
+        let recorded = lines.next().unwrap_or("").trim().to_string();
+        have = lines
+            .next()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        if !recorded.is_empty() && !expect_sha.is_empty() && recorded != expect_sha {
+            same_file = false;
+            have = 0;
+        } else if recorded.is_empty() {
+            have = 0;
+        }
+    }
+    if !same_file {
+        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(&idx);
+    }
     if seq < have {
         return Ok((have, true)); // 这块已经有了
     }
@@ -79,7 +97,7 @@ fn write_chunk(
     f.write_all(data)?;
     f.flush()?;
     have = seq + 1;
-    std::fs::write(&idx, have.to_string())?;
+    std::fs::write(&idx, format!("{expect_sha}\n{have}\n"))?;
 
     if have == total {
         let all = std::fs::read(&part)?;
@@ -1006,6 +1024,25 @@ mod chunk_tests {
     }
 
     #[test]
+    fn resume_state_is_bound_to_the_file_hash() {
+        let path = tmp("d.bin");
+        clean(&path);
+        let first = b"AAAA";
+        let sha1 = nexus_protocol::sha256_hex(first);
+        write_chunk(&path, 0, 2, &sha1, b"AA").unwrap();
+
+        // 换了一个文件（哈希不同）却想接在旧 .part 后面 → 必须丢掉旧的重新来
+        let second = b"BBBB";
+        let sha2 = nexus_protocol::sha256_hex(second);
+        let (have, dup) = write_chunk(&path, 0, 2, &sha2, b"BB").unwrap();
+        assert_eq!((have, dup), (1, false), "换文件后应当从 0 重新开始");
+        let (have2, _) = write_chunk(&path, 1, 2, &sha2, b"BB").unwrap();
+        assert_eq!(have2, 2);
+        assert_eq!(std::fs::read(&path).unwrap(), second, "落的必须是新文件");
+        clean(&path);
+    }
+
+    #[test]
     fn out_of_order_chunks_are_rejected() {
         let path = tmp("b.bin");
         clean(&path);
@@ -1024,3 +1061,4 @@ mod chunk_tests {
         clean(&path);
     }
 }
+

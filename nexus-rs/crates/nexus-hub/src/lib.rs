@@ -31,6 +31,8 @@ pub struct State {
     pub stopped: bool,
     /// 被踢下线的节点：重连一律拒绝，直到解除
     pub revoked: std::collections::HashSet<String>,
+    /// 分片传输最近一次的节点回报（received/done），接口层拿来转述
+    pub last_chunk_reply: HashMap<String, Value>,
     pub xfer_seq: u64,
 }
 
@@ -439,6 +441,23 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
             }
         }
         "file.result" => {
+            // 分片传输要转述 received/done，单独留一份
+            if env.payload.get("received").is_some() {
+                let mut keep = serde_json::Map::new();
+                for k in ["received", "done", "duplicate"] {
+                    if let Some(v) = env.payload.get(k) {
+                        keep.insert(k.to_string(), v.clone());
+                    }
+                }
+                s.last_chunk_reply
+                    .insert(env.corr_id.clone(), Value::Object(keep));
+                if s.last_chunk_reply.len() > 500 {
+                    let old: Vec<String> = s.last_chunk_reply.keys().take(250).cloned().collect();
+                    for k in old {
+                        s.last_chunk_reply.remove(&k);
+                    }
+                }
+            }
             if let Some(t) = s.files.get_mut(&env.corr_id) {
                 let ok = env.payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ok {
@@ -867,7 +886,51 @@ pub fn push_file(state: &Shared, expr: &str, path: &str, data: &[u8]) -> Result<
         }
         let _ = tx.send(line(&Envelope::new("file.push", &id, payload)));
     }
-    println!("[hub] 推文件 {id} → {node_id}  {path}（{}B）", data.len());
+    println!("[hub] 推文件 {id} → {node_id}  {path}（{}B，{} 片）", data.len(), total);
+    Ok(id)
+}
+
+/// 发一片：和 push_file 的切块走同一条消息，只是由调用方决定分片。
+pub fn send_chunk(
+    state: &Shared,
+    expr: &str,
+    path: &str,
+    seq: usize,
+    total: usize,
+    sha: &str,
+    piece: &[u8],
+    whole_bytes: usize,
+) -> Result<String, String> {
+    let mut s = state.lock().expect("state");
+    ensure_running(&s)?;
+    let (node_id, tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
+    s.xfer_seq += 1;
+    let id = format!("F-{:03}", s.xfer_seq);
+    s.files.insert(
+        id.clone(),
+        Transfer {
+            id: id.clone(),
+            kind: "push".to_string(),
+            name: path.to_string(),
+            status: "pending".to_string(),
+            bytes: whole_bytes,
+            data_b64: String::new(),
+            error: None,
+        },
+    );
+    let env = Envelope::new(
+        "file.push",
+        &id,
+        json!({
+            "path": path,
+            "bytes": whole_bytes,
+            "sha256": sha,
+            "seq": seq,
+            "total": total,
+            "data_b64": B64.encode(piece),
+        }),
+    );
+    let _ = tx.send(line(&env));
     Ok(id)
 }
 
@@ -993,6 +1056,11 @@ pub fn dispatch_ex(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
+
+
+
+
 
 
 
