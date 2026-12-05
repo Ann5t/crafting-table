@@ -1,8 +1,9 @@
 # Rust
 nexus-rs/target/
 target/
+desktop/target/
 
-# 鏁版嵁搴撲笌杩愯�屾椂浜х墿
+# 数据库与运行时产物
 *.db
 *.log
 app/*.log
@@ -10,37 +11,35 @@ app/*.err
 artifacts/
 dist/
 
-# 鍑�鎹�
+# 凭据
 nexus.token
 app/.ssh/
-app/.pi.pid
 .ssh/
+app/.pi.pid
 
-# Python 鍘熷瀷閬楃暀
+# Python 遗留
 .venv/
 __pycache__/
 *.pyc
 lab/*.txt
 
-# 绯荤粺
+# 系统
 .DS_Store
 Thumbs.db
 
-# 大文件不进仓库
+# 大文件不进仓库（发布产物走 Releases）
 *.apk
 app/nexusd-linux-x64
-dist/
+app/pkg/
+app/agent.deb
 
 # 用户上传的附件
 uploads/
 
-# local screenshots / temp
+# 本地截图与临时文件
 app/phone-shot.png
 app/nexus-prefs.xml
-audit-file.bin*
 app/*apk*.png
-desktop/target/
+audit-file.bin*
 memory/audit-*
 muted.txt
-app/pkg/
-app/agent.deb

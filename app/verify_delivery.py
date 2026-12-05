@@ -119,7 +119,19 @@ try:
 except Exception as e:
     print("  - 跳过：", e)
 
-print("== 5. 在线节点 ==")
+print("== 5. 环境变量文档 ==")
+try:
+    import subprocess as sp
+    r = sp.run([sys.executable, os.path.join(ROOT, "app/env_audit.py")], capture_output=True, text=True)
+    tail = [l for l in r.stdout.splitlines() if "文档没写" in l]
+    if tail and "有 0 个" in tail[0]:
+        print("  [OK] 代码里的环境变量都在文档里")
+    else:
+        bad((tail[0] if tail else "环境变量审计失败").strip())
+except Exception as e:
+    print("  - 跳过：", e)
+
+print("== 6. 在线节点 ==")
 try:
     token = os.environ.get("NEXUS_TOKEN", "")
     if not token:
