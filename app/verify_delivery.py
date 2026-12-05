@@ -108,7 +108,18 @@ if VERSION:
     except Exception as e:
         bad(f"查 release 失败：{e}")
 
-print("== 4. 在线节点 ==")
+print("== 4. 接口文档覆盖 ==")
+try:
+    import subprocess as sp
+    r = sp.run([sys.executable, os.path.join(ROOT, "app/check_api_doc.py")], capture_output=True, text=True)
+    if r.returncode == 0:
+        print("  [OK] docs/API.md 覆盖全部路由")
+    else:
+        bad("docs/API.md 与路由表不一致：" + r.stdout.strip().splitlines()[-1])
+except Exception as e:
+    print("  - 跳过：", e)
+
+print("== 5. 在线节点 ==")
 try:
     token = os.environ.get("NEXUS_TOKEN", "")
     if not token:
