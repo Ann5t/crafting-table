@@ -551,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-adapter"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "regex",
  "serde",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-agent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "nexus-protocol",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-agentd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "nexus-agent",
  "tokio",
@@ -578,11 +578,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-attach"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "nexus-audit"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -590,14 +590,14 @@ dependencies = [
 
 [[package]]
 name = "nexus-cron"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
 ]
 
 [[package]]
 name = "nexus-duty"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "nexus-memory",
  "nexus-store",
@@ -605,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-hub"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64",
  "getrandom 0.3.4",
@@ -618,15 +618,15 @@ dependencies = [
 
 [[package]]
 name = "nexus-memory"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "nexus-metrics"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "nexus-notify"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -634,11 +634,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-policy"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "nexus-protocol"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -646,11 +646,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-search"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "nexus-store"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "redb",
  "serde",
@@ -659,11 +659,11 @@ dependencies = [
 
 [[package]]
 name = "nexus-trend"
-version = "0.5.0"
+version = "0.5.1"
 
 [[package]]
 name = "nexusd"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "base64",
