@@ -10,7 +10,7 @@
 <div class="app">
 
   <aside class="rail">
-    <div class="brand"><span class="mark">◆</span><span class="name">NEXUS</span><span class="ver">v0.4</span></div>
+    <div class="brand"><span class="mark">◆</span><span class="name">NEXUS</span><span class="ver" id="ver">v-</span><button class="rail-close" id="rail-close" title="收起" onclick="closeDrawer()">×</button></div>
 
     <div class="sec">
       <div class="sec-h">会话</div>
@@ -23,13 +23,17 @@
       <ul class="nodes" id="nodes"></ul>
     </div>
 
-    <div class="rail-foot"><span class="dot ok"></span>hub<span class="spacer"></span><button class="stop-btn" id="stop">急停</button></div>
+    <div class="rail-foot"><span class="dot ok"></span>hub</div>
   </aside>
+
+  <div class="scrim" id="scrim" hidden onclick="closeDrawer()"></div>
 
   <main class="main">
     <header class="top">
+      <button class="drawer-btn" id="drawer" title="设备与面板">≡</button>
       <div class="crumb"><span class="dim">nexus</span><span class="sep">/</span><span>现在</span></div>
       <div class="pills" id="pills"></div>
+      <button class="stop-btn" id="stop">急停</button>
     </header>
 
     <div class="banner" id="banner" hidden>已急停 · 新任务全部拒绝 · 点这里恢复</div>
@@ -128,6 +132,11 @@
 <script src="/app.js"></script>
 </body>
 </html>
+
+
+
+
+
 
 
 

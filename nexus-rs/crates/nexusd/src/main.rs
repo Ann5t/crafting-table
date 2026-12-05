@@ -803,6 +803,7 @@ async fn state(State(app): State<Arc<App>>) -> Json<Value> {
         "thread": thread,
         "unread": unread,
         "stopped": stopped,
+        "version": env!("CARGO_PKG_VERSION"),
         "uptime": (now() - app.started).round(),
     }))
 }
@@ -1610,6 +1611,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 

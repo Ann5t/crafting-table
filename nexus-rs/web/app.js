@@ -49,7 +49,13 @@ let stopped = false;
 function esc(s) {
   return String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 }
-function scrollDown() { thread.scrollTop = thread.scrollHeight; }
+function scrollDown() {
+  // 平滑滚动在连续更新时会互相打断，这里直接跳到底
+  const prev = thread.style.scrollBehavior;
+  thread.style.scrollBehavior = 'auto';
+  thread.scrollTop = thread.scrollHeight;
+  requestAnimationFrame(() => { thread.scrollTop = thread.scrollHeight; thread.style.scrollBehavior = prev || ''; });
+}
 function hhmmss(ts) {
   const d = ts ? new Date(ts * 1000) : new Date();
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
@@ -240,15 +246,20 @@ async function tick() {
       renderDevices(nodes);
     }
     const byId = new Map(s.jobs.map(j => [j.id, j]));
+    let grew = false;
     for (let i = shownThread; i < s.thread.length; i++) {
+      grew = true;
       const it = s.thread[i];
       if (it.kind === 'msg') addMsg(it.role, it.text, it.ts, it.attachment);
       else if (it.kind === 'job' && byId.has(it.id)) upsertJob(byId.get(it.id));
     }
     shownThread = s.thread.length;
     s.jobs.forEach(j => { if (jobs.has(j.id)) upsertJob(j); });
+    if (grew) scrollDown();
     if (!s.thread.length) emptyState();
 
+    const verEl = $('#ver');
+    if (verEl && s.version) verEl.textContent = 'v' + s.version;
     stopped = !!s.stopped;
     const banner = $('#banner');
     banner.hidden = !stopped;
@@ -360,6 +371,22 @@ async function toggleStop() {
   await tick();
 }
 $('#stop').onclick = toggleStop;
+
+/* 窄屏抽屉：设备列表和标签页靠它出来 */
+function closeDrawer() {
+  const rail = document.querySelector('.rail');
+  if (rail) rail.classList.remove('open');
+  const scrim = $('#scrim');
+  if (scrim) scrim.hidden = true;
+}
+$('#drawer').onclick = () => {
+  const rail = document.querySelector('.rail');
+  if (!rail) return;
+  const open = !rail.classList.contains('open');
+  rail.classList.toggle('open', open);
+  $('#scrim').hidden = !open;
+};
+$('#scrim').onclick = closeDrawer;
 $('#banner').onclick = toggleStop;
 
 /* ---------------- 提醒 ---------------- */
@@ -562,6 +589,9 @@ $('#search').addEventListener('keydown', (ev) => {
     if (q) { send('搜 ' + q); ev.target.value = ''; }
   }
 });
+
+
+
 
 
 
