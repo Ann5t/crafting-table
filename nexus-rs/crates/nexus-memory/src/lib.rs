@@ -1,4 +1,4 @@
-//! 记忆：就是一堆 markdown 文件。
+﻿//! 记忆：就是一堆 markdown 文件。
 //!
 //! 为什么不用数据库：记忆是要被**看**、被**改**、被 **git 同步**的东西。
 //! 一个 `global.md` 能直接打开读，比任何 schema 都可靠。
@@ -12,6 +12,9 @@
 //!
 //! - 喜欢直接给结论
 //! ```
+
+mod scrub;
+pub use scrub::{Redacted, scrub};
 
 use std::fs;
 use std::io;
@@ -142,9 +145,11 @@ impl Memory {
     }
 
     pub fn put(&self, name: &str, title: &str, scope: &str, body: &str) -> Result<Meta, String> {
+        // 写入前先脱敏：密钥不该进记忆
+        let clean = scrub(body);
         let path = self.path(name)?;
         let tmp = self.root.join(format!("{name}.md.tmp"));
-        fs::write(&tmp, render(title, scope, body)).map_err(|e| e.to_string())?;
+        fs::write(&tmp, render(title, scope, &clean.text)).map_err(|e| e.to_string())?;
         if path.exists() {
             let _ = fs::remove_file(&path);
         }
@@ -182,7 +187,8 @@ impl Memory {
             Ok(d) => (d.meta.title, d.meta.scope, d.body),
             Err(_) => ("全局记忆".to_string(), "global".to_string(), String::new()),
         };
-        let item = format!("- {}", line.trim());
+        let clean = scrub(line);
+        let item = format!("- {}", clean.text.trim());
         if !body.lines().any(|l| l.trim() == item) {
             if !body.is_empty() && !body.ends_with('\n') {
                 body.push('\n');
@@ -278,3 +284,4 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+

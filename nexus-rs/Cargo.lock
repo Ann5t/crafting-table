@@ -619,6 +619,9 @@ dependencies = [
 [[package]]
 name = "nexus-memory"
 version = "0.5.1"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "nexus-metrics"

@@ -4,3 +4,6 @@ description = "Nexus 的记忆：一堆 markdown 文件，可读、可 diff、�
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+regex = "1"
