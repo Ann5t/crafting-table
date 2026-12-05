@@ -1229,10 +1229,18 @@ async fn reattach(tx: mpsc::UnboundedSender<String>) {
         std::sync::OnceLock::new();
     let seen = DONE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
-    for (cid, j) in load_journals() {
+    let journals = load_journals();
+    eprintln!(
+        "[reattach] 扫描 {} → {} 个遗留任务（cwd={:?}）",
+        jobs_dir().display(),
+        journals.len(),
+        std::env::current_dir().ok()
+    );
+    for (cid, j) in journals {
         {
             let mut s = seen.lock().expect("seen");
             if !s.insert(cid.clone()) {
+                eprintln!("[reattach] {cid} 已经接过，跳过");
                 continue;
             }
         }
@@ -1242,6 +1250,10 @@ async fn reattach(tx: mpsc::UnboundedSender<String>) {
             let _ = std::fs::remove_file(journal_path(&cid));
             continue;
         }
+        eprintln!(
+            "[reattach] {cid} pid={pid} alive={} offset={offset}",
+            pid_alive(pid)
+        );
         if !pid_alive(pid) {
             // 进程在 agent 不在的时候就跑完了：日志和退出码都还在，补报一次
             let tx2 = tx.clone();
@@ -1255,11 +1267,15 @@ async fn reattach(tx: mpsc::UnboundedSender<String>) {
                 let end = drain_log(&cid, &tx2, offset);
                 let _ = end;
                 let code = read_exit_code(&cid);
-                let _ = tx2.send(line(&Envelope::new(
+                eprintln!("[reattach] {cid} 已结束，补报 exit={code}");
+                match tx2.send(line(&Envelope::new(
                     "step.result",
                     &cid,
                     json!({ "exit_code": code, "duration_s": 0.0, "artifacts": [] }),
-                )));
+                ))) {
+                    Ok(_) => eprintln!("[reattach] {cid} 补报已投递"),
+                    Err(e) => eprintln!("[reattach] {cid} 补报投递失败：{e}"),
+                }
                 let _ = std::fs::remove_file(journal_path(&cid));
             });
             continue;
@@ -1939,5 +1955,88 @@ mod log_tests {
         assert_eq!(j["offset"], 12);
         assert_eq!(j["cmd"], "echo hi");
         let _ = std::fs::remove_file(journal_path(&id));
+    }
+}
+
+#[cfg(test)]
+mod reattach_tests {
+    use super::*;
+
+    fn fresh(name: &str) -> String {
+        let id = format!("rt-{name}");
+        let _ = std::fs::remove_file(journal_path(&id));
+        let _ = std::fs::remove_file(log_path(&id));
+        id
+    }
+
+    /// 进程早就没了、日志和退出码都在：重启后要把结果补上，而不是一删了之。
+    #[tokio::test]
+    async fn reattach_reports_finished_jobs() {
+        let id = fresh("done");
+        std::fs::write(log_path(&id), "boom\n__NEXUS_EXIT:3\n").unwrap();
+        save_journal(&id, 999_999, "", 0);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        reattach(tx).await;
+
+        let mut saw_notice = false;
+        let mut exit_code = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            else {
+                break;
+            };
+            let v: serde_json::Value = serde_json::from_str(msg.trim()).unwrap();
+            match v["type"].as_str().unwrap_or("") {
+                "step.stdout" => {
+                    let line = v["payload"]["line"].as_str().unwrap_or("");
+                    if line.contains("已经跑完") {
+                        saw_notice = true;
+                    }
+                }
+                "step.result" => {
+                    exit_code = v["payload"]["exit_code"].as_i64();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_notice, "应当先说明「已经跑完，补报结果」");
+        assert_eq!(exit_code, Some(3), "退出码要从日志标记里还原");
+        assert!(!journal_path(&id).exists(), "补报后记账应当清掉");
+        let _ = std::fs::remove_file(log_path(&id));
+    }
+
+    /// 同一个任务不会被接第二次（每次重连都会调用 reattach）。
+    #[tokio::test]
+    async fn reattach_is_idempotent() {
+        let id = fresh("dup");
+        std::fs::write(log_path(&id), "x\n__NEXUS_EXIT:0\n").unwrap();
+        save_journal(&id, 999_998, "", 0);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        reattach(tx.clone()).await;
+        // 等第一条结果
+        let mut first = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+            else {
+                break;
+            };
+            let v: serde_json::Value = serde_json::from_str(msg.trim()).unwrap();
+            if v["type"] == "step.result" {
+                first = Some(());
+                break;
+            }
+        }
+        assert!(first.is_some(), "第一次要补报");
+
+        // 再调用一次：不该再发任何结果
+        reattach(tx).await;
+        let again = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+        assert!(again.is_err() || again.unwrap().is_none(), "同一个任务不该被接两次");
+        let _ = std::fs::remove_file(log_path(&id));
     }
 }
