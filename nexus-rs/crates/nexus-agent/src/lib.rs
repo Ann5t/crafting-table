@@ -344,10 +344,37 @@ async fn list_windows(tx: mpsc::UnboundedSender<String>, cid: String) {
         // 在 CreateProcess 那层很容易被吃掉，落成脚本文件最稳。
         let dir = artifact_dir();
         let script = dir.join("list-windows.ps1");
+        // 用裸 Win32 EnumWindows：.NET 的 Process.MainWindowTitle 在受限令牌下全是空，
+        // 而同一桌面内直接读窗口标题仍然可行。
         let body = r#"
-Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Sort-Object ProcessName | ForEach-Object {
-  "{0}  {1}  {2}" -f $_.Id, $_.ProcessName, $_.MainWindowTitle
+param([int]$Max = 120)
+Add-Type -Namespace Nex -Name U -MemberDefinition @"
+public delegate bool EnumProc(System.IntPtr hWnd, System.IntPtr lParam);
+[DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, System.IntPtr lParam);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(System.IntPtr hWnd, System.Text.StringBuilder text, int max);
+[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(System.IntPtr hWnd, System.Text.StringBuilder text, int max);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hWnd);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hWnd, out uint pid);
+"@
+$rows = New-Object System.Collections.ArrayList
+$cb = [Nex.U+EnumProc]{
+    param([System.IntPtr]$h, [System.IntPtr]$l)
+    if (-not [Nex.U]::IsWindowVisible($h)) { return $true }
+    $sb = New-Object System.Text.StringBuilder 512
+    $null = [Nex.U]::GetWindowTextW($h, $sb, 512)
+    $title = $sb.ToString()
+    if ([string]::IsNullOrWhiteSpace($title)) { return $true }
+    $cls = New-Object System.Text.StringBuilder 256
+    $null = [Nex.U]::GetClassNameW($h, $cls, 256)
+    $procId = 0
+    $null = [Nex.U]::GetWindowThreadProcessId($h, [ref]$procId)
+    [void]$rows.Add(("{0}  {1}  {2}" -f $procId, $cls.ToString(), $title))
+    return $true
 }
+$null = [Nex.U]::EnumWindows($cb, [System.IntPtr]::Zero)
+$sorted = $rows | Sort-Object
+$sorted | Select-Object -First $Max
+Write-Output ("total {0} visible windows" -f $sorted.Count)
 "#;
         let _ = std::fs::write(&script, body);
         let mut c = tokio::process::Command::new("powershell");
@@ -654,8 +681,17 @@ async fn exec(
     }
     let t0 = Instant::now();
     let mut command = if cfg!(windows) {
+        // Windows 上把命令写进 .cmd 再执行：
+        // 直接把含引号的命令塞给 cmd /C 会被 Rust 的参数转义弄坏
+        // （\" 不是 cmd 的转义），带空格的路径尤其容易踩。
+        let dir = artifact_dir();
+        let script = dir.join(format!("cmd-{}.cmd", cid.replace(|c: char| !c.is_ascii_alphanumeric(), "")));
+        let mut body = String::from("@echo off\r\n");
+        body.push_str(&cmd);
+        body.push_str("\r\n");
+        let _ = std::fs::write(&script, body);
         let mut c = tokio::process::Command::new("cmd");
-        c.arg("/C").arg(&cmd);
+        c.arg("/C").arg(&script);
         c
     } else {
         let mut c = tokio::process::Command::new("sh");
@@ -810,6 +846,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
 
 
 
