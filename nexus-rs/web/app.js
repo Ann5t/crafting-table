@@ -212,7 +212,23 @@ function inspect(job, force) {
       <li class="ok">选中 ${esc(job.node || '无')}</li>
       <li class="ok">回传事件 ${(job.lines || []).length} 条</li>
       <li class="${job.status === 'ok' ? 'ok' : ''}">${esc(job.status)}</li>
-    </ul>`;
+    </ul>
+    <div class="kv"><span class="k">复现</span><span class="v"><button class="btn" id="export-script">下载脚本</button></span></div>`;
+  const exp = $('#export-script');
+  if (exp) {
+    exp.onclick = async (ev) => {
+      ev.stopPropagation();
+      const r = await api(`/api/jobs/${encodeURIComponent(job.id)}/script`);
+      const text = await r.text();
+      const ext = text.startsWith('#!') ? 'sh' : 'ps1';
+      const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${job.id}.${ext}`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    };
+  }
 }
 
 /* ---------------- 设备 ---------------- */
@@ -374,6 +390,7 @@ async function briefLoad() {
   }
 }
 $('#brief-refresh').onclick = () => { briefLoad(); trendLoad(); };
+$('#brief-sched').onclick = () => send('定时简报 0 8 * * *');
 
 async function toggleStop() {
   const path = stopped ? '/api/resume' : '/api/stop';

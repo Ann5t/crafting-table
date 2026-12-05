@@ -19,6 +19,7 @@ use chrono::Timelike;
 use nexus_adapter::Adapter;
 use nexus_metrics::{JobStat, Snapshot};
 use nexus_search::{Doc, search};
+use nexus_script::{default_shell, render as render_script};
 use nexus_audit::{Entry, Log as AuditLog};
 use nexus_trend::{JobRow, bucketize, render as render_trend};
 use nexus_cron::Cron;
@@ -217,7 +218,7 @@ fn resolve(t: &str) -> String {
 fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>) {
     let t = text.trim();
 
-    if t.contains("简报") {
+    if t.contains("简报") && !t.starts_with("定时简报") {
         let b = brief_value(app);
         let lines = b["lines"]
             .as_array()
@@ -395,6 +396,33 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
         let mut w = app.webhook.lock().expect("webhook");
         *w = Some(rest.to_string());
         return (format!("通知已接到 {rest}。"), None);
+    }
+
+    if let Some(rest) = t.strip_prefix("定时简报") {
+        let rest = rest.trim();
+        let cron = match Cron::parse(rest) {
+            Ok(c) => c,
+            Err(e) => return (format!("cron 不对：{e}。例如：定时简报 0 8 * * *"), None),
+        };
+        let now_dt = chrono::Local::now().naive_local();
+        let next = cron.next_after(now_dt).unwrap_or(now_dt);
+        let mut seq = app.sched_seq.lock().expect("seq");
+        *seq += 1;
+        let id = *seq;
+        drop(seq);
+        app.schedules.lock().expect("sched").push(Schedule {
+            id,
+            raw: rest.to_string(),
+            cron,
+            expr: String::new(),
+            cmd: "__brief__".to_string(),
+            next,
+        });
+        app.audit("schedule.add", &format!("#{id}"), true, "brief");
+        return (
+            format!("每天这个点推一次简报（#{id}），下次 {}。", next.format("%m-%d %H:%M")),
+            None,
+        );
     }
 
     if let Some(rest) = t.strip_prefix("定时") {
@@ -1019,6 +1047,43 @@ struct ClientLog {
     where_: Option<String>,
 }
 
+async fn api_job_script(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<AuditQuery>,
+) -> Response {
+    let _ = q;
+    let (cmd, node, started) = {
+        let s = app.hub.lock().expect("hub");
+        match s.jobs.get(&id) {
+            Some(j) => (j.cmd.clone(), j.node.clone(), j.started),
+            None => return (axum::http::StatusCode::NOT_FOUND, "没有这个任务").into_response(),
+        }
+    };
+    let os = {
+        let s = app.hub.lock().expect("hub");
+        s.nodes
+            .get(&node)
+            .map(|n| n.caps.os.clone())
+            .unwrap_or_default()
+    };
+    let shell = if os.is_empty() { default_shell("") } else { default_shell(&os) };
+    let when = chrono::DateTime::from_timestamp(started as i64, 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| started.to_string());
+    let body = render_script(shell, &cmd, &node, &when, &id);
+    let name = format!("{id}.{}", shell.ext());
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (axum::http::header::CONTENT_DISPOSITION, "attachment"),
+        ],
+        [("x-suggested-name", name.as_str())],
+        body,
+    )
+        .into_response()
+}
+
 async fn api_clientlog(Json(r): Json<ClientLog>) -> Json<Value> {
     eprintln!("[client] {} ({})", r.msg, r.where_.unwrap_or_default());
     Json(json!({ "ok": true }))
@@ -1420,6 +1485,22 @@ fn spawn_schedules(app: Arc<App>) {
             }
             for (expr, cmd, id, raw) in due {
                 println!("[cron] #{id} 触发 [{raw}] {cmd}");
+                // 简报不是命令：生成后直接推提醒（+ webhook），不派给节点
+                if cmd == "__brief__" {
+                    let b = brief_value(&app);
+                    let text = b["lines"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default();
+                    app.push_notice(Notice::brief(&text, nexus_hub::now()), &format!("brief:{id}"));
+                    app.audit("brief.push", &format!("#{id}"), true, "");
+                    continue;
+                }
                 if let Err(e) = nexus_hub::dispatch_checked(&app.hub, &expr, &cmd) {
                     eprintln!("[cron] #{id} 派发失败：{e}");
                 }
@@ -1597,6 +1678,7 @@ async fn main() {
         .route("/api/devices/{id}/quarantine", post(device_quarantine))
         .route("/api/metrics", get(api_metrics))
         .route("/api/search", get(api_search))
+        .route("/api/jobs/{id}/script", get(api_job_script))
         .route("/api/clientlog", post(api_clientlog))
         .route(
             "/api/upload",
@@ -1635,6 +1717,11 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
+
+
+
 
 
 

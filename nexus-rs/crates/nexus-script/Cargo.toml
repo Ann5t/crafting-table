@@ -1,0 +1,6 @@
+[package]
+name = "nexus-script"
+description = "把跑成功的命令导出成能手工重跑的脚本。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
