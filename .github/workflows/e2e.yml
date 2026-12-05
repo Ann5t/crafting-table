@@ -1,0 +1,49 @@
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: nexus-rs
+        run: cargo build --release -p nexusd
+      - name: 冷启动验收
+        run: |
+          set -e
+          mkdir -p /tmp/e2e && cd /tmp/e2e
+          cp "$GITHUB_WORKSPACE/nexus-rs/target/release/nexusd" .
+          cp -r "$GITHUB_WORKSPACE/adapters" .
+          NEXUS_HTTP_BIND=127.0.0.1 ./nexusd 8091 > run.log 2>&1 &
+          for i in $(seq 1 30); do
+            [ -f nexus.token ] && break
+            sleep 1
+          done
+          test -f nexus.token || { echo "hub 没启动"; cat run.log; exit 1; }
+
+          python3 "$GITHUB_WORKSPACE/app/e2e_check.py" nexus.token e2e.txt
+
+          echo "--- 验收输出 ---"
+          cat e2e.txt
+
+          echo "--- 断言 ---"
+          grep -q "跑了（J-001）" e2e.txt
+          grep -q "搜到 1 条" e2e.txt
+          grep -q "E_STOPPED" e2e.txt
+          grep -q "已恢复" e2e.txt
+          grep -q "审计条数：4" e2e.txt
+          grep -q "\[已抹除\]" memory/global.md
+          echo "全部断言通过"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-output
+          path: |
+            /tmp/e2e/e2e.txt
+            /tmp/e2e/run.log

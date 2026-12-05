@@ -41,7 +41,6 @@ def main(token_path, out_path):
     step(8, "恢复", "恢复")
     step(9, "审计", "审计")
 
-    audit = post("/api/audit?limit=10") if False else None
     req = urllib.request.Request(BASE + "/api/audit?limit=10", headers=headers)
     with urllib.request.urlopen(req) as r:
         items = json.loads(r.read().decode("utf-8"))["items"]
@@ -52,8 +51,9 @@ def main(token_path, out_path):
 
     with open(out_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
-    print("\n".join(lines))
+    sys.stdout.buffer.write(("\n".join(lines) + "\n").encode("utf-8"))
 
 
 if __name__ == "__main__":
     main(sys.argv[1], sys.argv[2])
+
