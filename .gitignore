@@ -2,7 +2,7 @@
 nexus-rs/target/
 target/
 
-# 数据库与运行时产物
+# 鏁版嵁搴撲笌杩愯�屾椂浜х墿
 *.db
 *.log
 app/*.log
@@ -10,26 +10,30 @@ app/*.err
 artifacts/
 dist/
 
-# 凭据
+# 鍑�鎹�
 nexus.token
 app/.ssh/
 app/.pi.pid
 .ssh/
 
-# Python 原型遗留
+# Python 鍘熷瀷閬楃暀
 .venv/
 __pycache__/
 *.pyc
 lab/*.txt
 
-# 系统
+# 绯荤粺
 .DS_Store
 Thumbs.db
 
-# ���ļ������ֿ�
+# 大文件不进仓库
 *.apk
 app/nexusd-linux-x64
 dist/
 
-# �û��ϴ��ĸ���
+# 用户上传的附件
 uploads/
+
+# local screenshots / temp
+app/phone-shot.png
+app/nexus-prefs.xml
