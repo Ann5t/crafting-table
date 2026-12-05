@@ -1,0 +1,19 @@
+id: ansys.static
+display: ANSYS 静力分析
+os: [windows]
+requires:
+  software: ANSYS 2024R2
+  license: ansys-mechanical
+inputs:
+  model: { type: file, accept: [".stp", ".step"] }
+  material: { type: enum, values: [steel, al6061] }
+run:
+  cmd: 'C:\Program Files\ANSYS Inc\v242\ansys\bin\winx64\ansys242.exe'
+  args: ['-b', '-i', '{{workdir}}\job.mac', '-o', '{{workdir}}\out.txt']
+  timeout_sec: 7200
+artifacts: ['{{workdir}}\stress.png']
+parse:
+  stress_max: 'MAXIMUM STRESS\s*=\s*([0-9.]+)'
+retry:
+  on: [license_busy, network]
+  max: 2
