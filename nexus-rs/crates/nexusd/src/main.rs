@@ -1,4 +1,4 @@
-//! nexusd：一个二进制，既是入口也是执行者。
+﻿//! nexusd：一个二进制，既是入口也是执行者。
 //!
 //! 组合方式：内部起一个 hub（注册表 + 调度），再起一个指向自己的 agent（本机执行）。
 //! 远程节点（WSL / 树莓派 / 手机）连到 hub 端口就成了同一张网里的设备。
@@ -1564,9 +1564,14 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .unwrap_or_else(|e| panic!("端口 {port} 绑定失败：{e}"));
-    println!("\n  nexusd v0.4  →  http://{addr}/?token={token}\n  hub :{hub_port}  db {db}\n");
+    println!(
+        "\n  nexusd v{}  →  http://{addr}/?token={token}\n  hub :{hub_port}  db {db}\n",
+        env!("CARGO_PKG_VERSION")
+    );
     axum::serve(listener, router).await.expect("server");
 }
+
+
 
 
 

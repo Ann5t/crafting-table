@@ -1,6 +1,6 @@
 ﻿; Nexus Windows 安装包（Inno Setup）
 #define MyAppName "Nexus"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.5.0"
 #define MyAppPublisher "Nexus"
 #define MyAppExeName "nexusd.exe"
 
@@ -44,5 +44,6 @@ Filename: "{app}\run-hub.cmd"; Description: "现在启动 hub"; Flags: postinsta
 
 [UninstallRun]
 Filename: "taskkill.exe"; Parameters: "/F /IM nexusd.exe"; Flags: runhidden; RunOnceId: "StopHub"
+
 
 
