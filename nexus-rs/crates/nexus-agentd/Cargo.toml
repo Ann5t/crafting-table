@@ -1,0 +1,10 @@
+[package]
+name = "nexus-agentd"
+description = "独立的执行节点：装到任意一台设备上，连 hub。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
+nexus-agent = { path = "../nexus-agent" }

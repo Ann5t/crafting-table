@@ -1,0 +1,13 @@
+﻿[package]
+name = "nexus-agent"
+description = "Nexus 执行节点：连上 hub，注册能力，执行任务。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "process"] }
+serde_json = "1"
+nexus-protocol = { path = "../nexus-protocol" }
+base64 = "0.22"
+

@@ -1,0 +1,18 @@
+[package]
+name = "nexus-hub"
+description = "Nexus 值班节点：注册表、调度、任务状态。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+serde_json = "1"
+nexus-protocol = { path = "../nexus-protocol" }
+nexus-store = { path = "../nexus-store" }
+nexus-policy = { path = "../nexus-policy" }
+base64 = "0.22"
+getrandom = "0.3"
+
+
+

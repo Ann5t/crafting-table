@@ -1,0 +1,1341 @@
+﻿//! nexusd：一个二进制，既是入口也是执行者。
+//!
+//! 组合方式：内部起一个 hub（注册表 + 调度），再起一个指向自己的 agent（本机执行）。
+//! 远程节点（WSL / 树莓派 / 手机）连到 hub 端口就成了同一张网里的设备。
+
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::{
+    Json, Router,
+    response::{IntoResponse, Response},
+    extract::{Path, State},
+    http::{StatusCode, header},
+    middleware,
+    response::Html,
+    routing::{get, post},
+};
+use base64::Engine;
+use chrono::Timelike;
+use nexus_adapter::Adapter;
+use nexus_metrics::{JobStat, Snapshot};
+use nexus_search::{Doc, search};
+use nexus_cron::Cron;
+use nexus_notify::{Deduper, Notice};
+use base64::engine::general_purpose::STANDARD as B64;
+use nexus_hub::Shared;
+use nexus_memory::{Memory, Meta};
+use nexus_store::Store;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const INDEX: &str = include_str!("../../../web/index.html");
+const CSS: &str = include_str!("../../../web/style.css");
+const JS: &str = include_str!("../../../web/app.js");
+
+struct Schedule {
+    id: u32,
+    raw: String,
+    cron: Cron,
+    expr: String,
+    cmd: String,
+    next: chrono::NaiveDateTime,
+}
+
+struct App {
+    hub: Shared,
+    store: Option<Arc<Store>>,
+    mem: Arc<Memory>,
+    notices: Mutex<Vec<Value>>,
+    schedules: Mutex<Vec<Schedule>>,
+    adapters: Vec<Adapter>,
+    job_adapters: Mutex<std::collections::HashMap<String, String>>,
+    webhook: Mutex<Option<String>>,
+    dedupe: Mutex<Deduper>,
+    sched_seq: Mutex<u32>,
+    thread: Mutex<Vec<Value>>,
+    token: String,
+    hub_port: u16,
+    started: f64,
+}
+
+/// 访问令牌：NEXUS_TOKEN > 文件 > 随机生成。
+/// 生成的会写进 `nexus.token`，重启不变。
+fn load_token() -> String {
+    if let Ok(t) = std::env::var("NEXUS_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let path = std::env::var("NEXUS_TOKEN_FILE").unwrap_or_else(|_| "nexus.token".to_string());
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let t = t.trim().to_string();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let mut buf = [0u8; 32];
+    let _ = getrandom::fill(&mut buf);
+    let token: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = std::fs::write(&path, &token);
+    token
+}
+
+/// 除了静态页，所有 /api 都要求 `Authorization: Bearer <token>` 或 `?token=`。
+async fn require_token(
+    State(app): State<Arc<App>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, StatusCode> {
+    if !req.uri().path().starts_with("/api") {
+        return Ok(next.run(req).await);
+    }
+    let header_ok = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|t| t == app.token)
+        .unwrap_or(false);
+    let query_ok = req
+        .uri()
+        .query()
+        .map(|q| q.split('&').any(|kv| kv.strip_prefix("token=") == Some(app.token.as_str())))
+        .unwrap_or(false);
+    if header_ok || query_ok {
+        Ok(next.run(req).await)
+    } else {
+        Err(StatusCode::UNAUTHORIZED)
+    }
+}
+
+fn meta_json(m: &Meta) -> Value {
+    json!({
+        "name": m.name, "title": m.title, "scope": m.scope,
+        "updated": m.updated, "bytes": m.bytes,
+    })
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn host() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "local".to_string())
+        .to_uppercase()
+}
+
+// ---------------------------------------------------------------- 视图
+
+fn nodes_json(app: &App) -> Vec<Value> {
+    let s = app.hub.lock().expect("hub");
+    let mut v: Vec<Value> = s
+        .nodes
+        .values()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "name": n.name,
+                "quarantined": n.quarantined,
+                "os": n.caps.os,
+                "arch": n.caps.arch,
+                "tags": n.caps.tags,
+                "status": if n.online { "online" } else { "offline" },
+                "load": n.load,
+                "commands": ["shell"],
+            })
+        })
+        .collect();
+    v.sort_by_key(|n| n["id"].as_str().unwrap_or("").to_string());
+    v
+}
+
+fn jobs_json(app: &App) -> Vec<Value> {
+    let s = app.hub.lock().expect("hub");
+    let mut v: Vec<Value> = s
+        .jobs
+        .values()
+        .map(|j| {
+            json!({
+                "id": j.id,
+                "expr": j.expr,
+                "cmd": j.cmd,
+                "node": j.node,
+                "candidates": [j.node],
+                "status": j.status,
+                "lines": j.lines,
+                "artifacts": j.artifacts,
+                "outputs": j.outputs,
+                "duration": j.duration,
+                "started": j.started,
+                "risk": nexus_policy::classify(&j.cmd).as_str(),
+            })
+        })
+        .collect();
+    v.sort_by_key(|j| j["id"].as_str().unwrap_or("").to_string());
+    v
+}
+
+// ---------------------------------------------------------------- 对话（规则版）
+
+fn extract_cmd(t: &str) -> Option<String> {
+    for kw in ["跑一下", "跑", "执行", "运行"] {
+        if let Some(i) = t.find(kw) {
+            let rest = t[i + kw.len()..]
+                .trim_start_matches([' ', '：', ':', '，', '、'])
+                .trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn resolve(t: &str) -> String {
+    let l = t.to_lowercase();
+    if l.contains("wsl") {
+        "tag:wsl".to_string()
+    } else if l.contains("树莓") || l.contains("rpi") || l.contains("pi ") {
+        "tag:rpi".to_string()
+    } else if l.contains("手机") || l.contains("android") {
+        "os=android".to_string()
+    } else {
+        format!("os={}", std::env::consts::OS)
+    }
+}
+
+fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
+    let t = text.trim();
+
+    if t.contains("简报") {
+        let b = brief_value(app);
+        let lines = b["lines"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        return (lines, None);
+    }
+
+    if t.contains("提醒") {
+        let n = app.notices.lock().expect("notices");
+        let total = n.len();
+        let unread = n.iter().filter(|x| x["read"] == json!(false)).count();
+        return (format!("提醒 {total} 条，未读 {unread} 条。"), None);
+    }
+
+    if let Some(rest) = t.strip_prefix("记住") {
+        let line = rest.trim_start_matches([':', '：', ' ', '，']).trim();
+        if line.is_empty() {
+            return ("要记住什么？说「记住：xxx」。".to_string(), None);
+        }
+        return match app.mem.append("global", line) {
+            Ok(_) => (format!("记住了：{line}"), None),
+            Err(e) => (format!("记不进去：{e}"), None),
+        };
+    }
+
+    if t.contains("记忆") {
+        let items = app.mem.list();
+        if items.is_empty() {
+            return ("还没有记忆。说「记住：xxx」开始。".to_string(), None);
+        }
+        let list = items
+            .iter()
+            .map(|m| format!("{}  {}  ({}B)", m.name, m.title, m.bytes))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (format!("现在有 {} 条记忆：\n{}", items.len(), list), None);
+    }
+
+    if let Some(rest) = t.strip_prefix("跑适配器") {
+        let id = rest.split_whitespace().next().unwrap_or("");
+        let Some(a) = app.adapters.iter().find(|a| a.id == id) else {
+            return (format!("没有这个适配器：{id}"), None);
+        };
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("workdir".to_string(), ".".to_string());
+        let cmd = build_adapter_cmd(a, &params);
+        let expr = if a.os.is_empty() { "*".to_string() } else { format!("os={}", a.os[0]) };
+        match nexus_hub::dispatch_with_timeout(&app.hub, &expr, &cmd, a.run.timeout_sec as f64) {
+            Ok(id) => {
+                app.job_adapters.lock().expect("ja").insert(id.clone(), a.id.clone());
+                return (
+                    format!("好，用适配器 {} 跑了（{id}）。", a.id),
+                    Some(json!({ "id": id })),
+                );
+            }
+            Err(e) => return (format!("跑不了：{e}"), None),
+        }
+    } else if t.contains("适配器") {
+        if app.adapters.is_empty() {
+            return (
+                "还没有适配器。把 YAML 放进 adapters/ 目录再重启。".to_string(),
+                None,
+            );
+        }
+        let list = app
+            .adapters
+            .iter()
+            .map(|a| format!("{}  {}  {}s", a.id, a.display, a.run.timeout_sec))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (format!("{} 个适配器：\n{list}", app.adapters.len()), None);
+    }
+
+    if let Some(rest) = t.strip_prefix("搜") {
+        let q = rest.trim();
+        if q.is_empty() {
+            return ("要搜什么？例如：搜 应力".to_string(), None);
+        }
+        let docs = collect_docs(&app);
+        let hits = search(&docs, q, 8);
+        if hits.is_empty() {
+            return (format!("没搜到「{q}」。"), None);
+        }
+        let body = hits.iter().map(|h| h.line()).collect::<Vec<_>>().join("\n");
+        return (format!("搜到 {} 条：\n{body}", hits.len()), None);
+    }
+
+    if let Some(rest) = t.strip_prefix("通知") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            let url = app.webhook.lock().expect("webhook").clone();
+            return (
+                match url {
+                    Some(u) => format!("通知已接到 {u}。改成别的：通知 <url>"),
+                    None => "还没有通知渠道。设置：通知 http://127.0.0.1:9999/hook".to_string(),
+                },
+                None,
+            );
+        }
+        let mut w = app.webhook.lock().expect("webhook");
+        *w = Some(rest.to_string());
+        return (format!("通知已接到 {rest}。"), None);
+    }
+
+    if let Some(rest) = t.strip_prefix("定时") {
+        let rest = rest.trim();
+        let toks: Vec<&str> = rest.split_whitespace().collect();
+        if toks.len() < 6 {
+            return (
+                "格式：定时 0 8 * * * 在 windows 上跑 echo daily".to_string(),
+                None,
+            );
+        }
+        let cron_str = toks[..5].join(" ");
+        let tail = toks[5..].join(" ");
+        let cron = match Cron::parse(&cron_str) {
+            Ok(c) => c,
+            Err(e) => return (format!("cron 不对：{e}"), None),
+        };
+        let cmd = extract_cmd(&tail).unwrap_or_else(|| "echo tick".to_string());
+        let expr = resolve(&tail);
+        let now = chrono::Local::now().naive_local();
+        let next = cron.next_after(now).unwrap_or(now);
+        let mut seq = app.sched_seq.lock().expect("seq");
+        *seq += 1;
+        let id = *seq;
+        drop(seq);
+        app.schedules.lock().expect("sched").push(Schedule {
+            id,
+            raw: cron_str.clone(),
+            cron,
+            expr: expr.clone(),
+            cmd: cmd.clone(),
+            next,
+        });
+        return (
+            format!(
+                "定时任务 #{id} 已建：{cron_str} → {expr} 执行「{cmd}」，下次 {}。",
+                next.format("%m-%d %H:%M")
+            ),
+            None,
+        );
+    }
+
+    if t.contains("添加设备") || t.contains("配对") {
+        let code = nexus_hub::new_code(&app.hub);
+        return (
+            format!(
+                "配对码：{code}（10 分钟，一次性）\n\n在设备上执行：\n  nexus-agentd --hub 127.0.0.1:{} --code {code}\n\n（不在同一台机器上，先用 SSH 反向隧道把 {} 送过去。）",
+                app.hub_port, app.hub_port
+            ),
+            None,
+        );
+    }
+
+    if t.contains("设备") || t.contains("节点") {
+        let nodes = nodes_json(app);
+        let list = nodes
+            .iter()
+            .map(|n| {
+                format!(
+                    "{}  {}/{}  {}",
+                    n["id"].as_str().unwrap_or("?"),
+                    n["os"].as_str().unwrap_or("?"),
+                    n["arch"].as_str().unwrap_or("?"),
+                    n["status"].as_str().unwrap_or("?")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (format!("现在网里有 {} 个节点：\n{}", nodes.len(), list), None);
+    }
+
+    if t.contains("取消") {
+        let target = {
+            let s = app.hub.lock().expect("hub");
+            s.jobs
+                .values()
+                .filter(|j| j.status == "running")
+                .max_by(|a, b| a.started.partial_cmp(&b.started).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|j| j.id.clone())
+        };
+        if let Some(id) = target {
+            let ok = nexus_hub::cancel(&app.hub, &id);
+            return (
+                if ok { format!("已取消 {id}。") } else { format!("{id} 已经结束了。") },
+                None,
+            );
+        }
+        return ("现在没有正在跑的任务。".to_string(), None);
+    }
+
+    if t.contains("急停") || t.contains("全停") {
+        let n = nexus_hub::stop(&app.hub);
+        return (
+            format!("已急停：取消 {n} 条在跑的任务，新任务一律拒绝。说「恢复」继续。"),
+            None,
+        );
+    }
+
+    if t.trim() == "恢复" || t.trim() == "恢复运行" {
+        let was = nexus_hub::resume(&app.hub);
+        return (
+            if was { "已恢复，可以继续派任务了。" } else { "本来就没停。" }.to_string(),
+            None,
+        );
+    }
+
+    let maybe_cmd = if t.contains("窗口") || t.trim().eq_ignore_ascii_case("windows") {
+        Some("windows".to_string())
+    } else if t.contains("截图") || t.to_lowercase().contains("screenshot") {
+        Some("screenshot".to_string())
+    } else {
+        extract_cmd(t)
+    };
+    if let Some(cmd) = maybe_cmd {
+        let expr = resolve(t);
+        match nexus_hub::dispatch_checked(&app.hub, &expr, &cmd) {
+            Ok(ticket) => {
+                let node = {
+                    let s = app.hub.lock().expect("hub");
+                    s.jobs.get(&ticket.id).map(|j| j.node.clone()).unwrap_or_default()
+                };
+                let reply = if ticket.pending {
+                    format!("这条命令是破坏性的（L2），在「任务」里点确认才会执行（{}）。", ticket.id)
+                } else {
+                    format!("好，派给 {node} 了（{}）。", ticket.id)
+                };
+                return (reply, Some(json!({ "id": ticket.id })));
+            }
+            Err(e) => return (format!("派不出去：{e}"), None),
+        }
+    }
+
+    (
+        "现在会三件事：说「设备」看节点、说「跑 <命令>」执行、说「在 wsl 上跑 <命令>」指定机器。"
+            .to_string(),
+        None,
+    )
+}
+
+// ---------------------------------------------------------------- HTTP
+
+#[derive(Deserialize)]
+struct InMsg {
+    text: String,
+}
+
+async fn index() -> Html<&'static str> {
+    Html(INDEX)
+}
+
+async fn style() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS)
+}
+
+async fn script() -> ([(header::HeaderName, &'static str); 1], &'static str) {
+    ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], JS)
+}
+
+async fn wait_transfer(app: &App, id: &str) -> Option<nexus_hub::Transfer> {
+    for _ in 0..200 {
+        {
+            let s = app.hub.lock().expect("hub");
+            if let Some(t) = s.files.get(id)
+                && t.status != "pending"
+            {
+                return Some(t.clone());
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct PushReq {
+    expr: String,
+    path: String,
+    data_b64: String,
+}
+
+#[derive(Deserialize)]
+struct PullReq {
+    expr: String,
+    path: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+}
+
+async fn file_push(State(app): State<Arc<App>>, Json(r): Json<PushReq>) -> Json<Value> {
+    let data = match B64.decode(r.data_b64.as_bytes()) {
+        Ok(d) => d,
+        Err(_) => return Json(json!({ "ok": false, "error": "data_b64 不是合法 base64" })),
+    };
+    let id = match nexus_hub::push_file(&app.hub, &r.expr, &r.path, &data) {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match wait_transfer(&app, &id).await {
+        Some(t) => Json(json!({
+            "ok": t.status == "ok", "id": t.id, "status": t.status,
+            "bytes": t.bytes, "error": t.error,
+        })),
+        None => Json(json!({ "ok": false, "id": id, "error": "传输超时" })),
+    }
+}
+
+async fn file_pull(State(app): State<Arc<App>>, Json(r): Json<PullReq>) -> Json<Value> {
+    // 截图这类产物动辄 2–3 MB，默认放到 8 MB
+    let limit = r.max_bytes.unwrap_or(8 * 1024 * 1024);
+    let id = match nexus_hub::pull_file(&app.hub, &r.expr, &r.path, limit) {
+        Ok(id) => id,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    match wait_transfer(&app, &id).await {
+        Some(t) => Json(json!({
+            "ok": t.status == "ok", "id": t.id, "status": t.status,
+            "name": t.name, "bytes": t.bytes, "data_b64": t.data_b64, "error": t.error,
+        })),
+        None => Json(json!({ "ok": false, "id": id, "error": "传输超时" })),
+    }
+}
+
+async fn memory_list(State(app): State<Arc<App>>) -> Json<Value> {
+    let items: Vec<Value> = app.mem.list().iter().map(meta_json).collect();
+    Json(json!({ "items": items }))
+}
+
+async fn memory_get(State(app): State<Arc<App>>, Path(name): Path<String>) -> Json<Value> {
+    match app.mem.get(&name) {
+        Ok(d) => Json(json!({ "ok": true, "meta": meta_json(&d.meta), "body": d.body })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct MemPut {
+    body: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+async fn memory_put(
+    State(app): State<Arc<App>>,
+    Path(name): Path<String>,
+    Json(p): Json<MemPut>,
+) -> Json<Value> {
+    let title = p.title.unwrap_or_else(|| name.clone());
+    let scope = p.scope.unwrap_or_else(|| "global".to_string());
+    match app.mem.put(&name, &title, &scope, &p.body) {
+        Ok(m) => Json(json!({ "ok": true, "meta": meta_json(&m) })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn memory_delete(State(app): State<Arc<App>>, Path(name): Path<String>) -> Json<Value> {
+    match app.mem.delete(&name) {
+        Ok(removed) => Json(json!({ "ok": true, "removed": removed })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+fn brief_value(app: &App) -> Value {
+    let jobs = app.store.as_ref().map(|s| s.load_jobs()).unwrap_or_default();
+    let mems = app.mem.list();
+    let b = nexus_duty::build(now(), &jobs, &mems);
+    json!({
+        "title": b.title,
+        "lines": b.lines,
+        "stats": {
+            "total": b.stats.total, "ok": b.stats.ok, "failed": b.stats.failed,
+            "cancelled": b.stats.cancelled, "running": b.stats.running,
+        },
+    })
+}
+
+#[derive(Deserialize)]
+struct RenameReq {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TagsReq {
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct QuarReq {
+    on: bool,
+}
+
+async fn device_rename(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(r): Json<RenameReq>,
+) -> Json<Value> {
+    Json(json!({ "ok": nexus_hub::rename(&app.hub, &id, &r.name) }))
+}
+
+async fn device_tags(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(r): Json<TagsReq>,
+) -> Json<Value> {
+    Json(json!({ "ok": nexus_hub::set_tags(&app.hub, &id, r.tags) }))
+}
+
+async fn device_quarantine(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(r): Json<QuarReq>,
+) -> Json<Value> {
+    Json(json!({ "ok": nexus_hub::quarantine(&app.hub, &id, r.on) }))
+}
+
+async fn api_enroll(State(app): State<Arc<App>>) -> Json<Value> {
+    let code = nexus_hub::new_code(&app.hub);
+    Json(json!({ "code": code, "ttl": 600, "hub_port": app.hub_port }))
+}
+
+async fn api_brief(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(brief_value(&app))
+}
+
+async fn api_notices(State(app): State<Arc<App>>) -> Json<Value> {
+    let n = app.notices.lock().expect("notices").clone();
+    Json(json!({ "items": n }))
+}
+
+async fn api_notices_read(State(app): State<Arc<App>>) -> Json<Value> {
+    let mut n = app.notices.lock().expect("notices");
+    for item in n.iter_mut() {
+        item["read"] = json!(true);
+    }
+    Json(json!({ "ok": true, "count": n.len() }))
+}
+
+async fn state(State(app): State<Arc<App>>) -> Json<Value> {
+    let thread = app.thread.lock().expect("thread").clone();
+    let unread = app
+        .notices
+        .lock()
+        .map(|n| n.iter().filter(|x| x["read"] == json!(false)).count())
+        .unwrap_or(0);
+    let stopped = app.hub.lock().map(|s| s.stopped).unwrap_or(false);
+    Json(json!({
+        "nodes": nodes_json(&app),
+        "jobs": jobs_json(&app),
+        "thread": thread,
+        "unread": unread,
+        "stopped": stopped,
+        "uptime": (now() - app.started).round(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct CancelReq {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ConfirmReq {
+    id: String,
+    approve: bool,
+}
+
+async fn confirm_job(State(app): State<Arc<App>>, Json(r): Json<ConfirmReq>) -> Json<Value> {
+    if r.approve {
+        match nexus_hub::confirm(&app.hub, &r.id) {
+            Ok(()) => Json(json!({ "ok": true, "id": r.id })),
+            Err(e) => Json(json!({ "ok": false, "error": e })),
+        }
+    } else {
+        Json(json!({ "ok": nexus_hub::reject(&app.hub, &r.id), "id": r.id }))
+    }
+}
+
+async fn cancel(State(app): State<Arc<App>>, Json(req): Json<CancelReq>) -> Json<Value> {
+    let ok = nexus_hub::cancel(&app.hub, &req.id);
+    Json(json!({ "ok": ok, "id": req.id }))
+}
+
+async fn message(State(app): State<Arc<App>>, Json(m): Json<InMsg>) -> Json<Value> {
+    let text = m.text.trim().to_string();
+    if text.is_empty() {
+        return Json(json!({ "reply": "说点什么。" }));
+    }
+    let user_item = json!({ "kind": "msg", "role": "user", "text": text, "ts": now() });
+    app.thread.lock().expect("thread").push(user_item.clone());
+
+    let (reply, job) = reply_text(&app, &text);
+    let bot_item = json!({ "kind": "msg", "role": "bot", "text": reply, "ts": now() });
+    let job_item = job.as_ref().map(|j| json!({ "kind": "job", "id": j["id"] }));
+
+    {
+        let mut thread = app.thread.lock().expect("thread");
+        thread.push(bot_item.clone());
+        if let Some(ji) = &job_item {
+            thread.push(ji.clone());
+        }
+        if thread.len() > 120 {
+            let cut = thread.len() - 120;
+            thread.drain(0..cut);
+        }
+    }
+
+    if let Some(st) = &app.store {
+        let _ = st.add_thread(&user_item.to_string(), now());
+        let _ = st.add_thread(&bot_item.to_string(), now());
+        if let Some(ji) = &job_item {
+            let _ = st.add_thread(&ji.to_string(), now());
+        }
+    }
+
+    Json(json!({ "reply": reply, "job": job }))
+}
+
+// ---------------------------------------------------------------- 值班提醒
+
+/// 每 5 秒扫一次：任务失败、节点掉线，各提醒一次（同一个只报一次）。
+fn spawn_alerts(app: Arc<App>) {
+    tokio::spawn(async move {
+        let mut seen_failed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut offline: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut iv = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            iv.tick().await;
+            let (jobs, nodes) = {
+                let s = app.hub.lock().expect("hub");
+                (
+                    s.jobs
+                        .values()
+                        .map(|j| (j.id.clone(), j.status.clone(), j.node.clone(), j.started))
+                        .collect::<Vec<_>>(),
+                    s.nodes.values().map(|n| (n.id.clone(), n.online)).collect::<Vec<_>>(),
+                )
+            };
+
+            for (id, status, node, started) in jobs {
+                if status == "failed" && started >= app.started && seen_failed.insert(id.clone()) {
+                    app.push_notice(
+                        Notice::alert("任务失败", &format!("{id} 在 {node} 失败"), now()),
+                        &format!("job:{id}"),
+                    );
+                }
+            }
+            for (id, online) in nodes {
+                if !online && offline.insert(id.clone()) {
+                    app.push_notice(
+                        Notice::alert("节点离线", &format!("{id} 掉线了"), now()),
+                        &format!("node:{id}"),
+                    );
+                } else if online {
+                    offline.remove(&id);
+                }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- 适配器
+
+fn load_adapters(dir: &str) -> Vec<Adapter> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+        if ext != "yaml" && ext != "yml" {
+            continue;
+        }
+        match Adapter::from_file(&p) {
+            Ok(a) => {
+                println!("[adapter] 载入 {}（{}）", a.id, p.display());
+                out.push(a);
+            }
+            Err(err) => eprintln!("[adapter] 跳过 {}：{err}", p.display()),
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+fn adapters_json(app: &App) -> Vec<Value> {
+    app.adapters
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id,
+                "display": a.display,
+                "os": a.os,
+                "software": a.requires.software,
+                "license": a.requires.license,
+                "timeout_sec": a.run.timeout_sec,
+                "inputs": a.inputs.keys().cloned().collect::<Vec<_>>(),
+                "artifacts": a.artifacts.len(),
+            })
+        })
+        .collect()
+}
+
+/// 命令行参数按 shell 习惯加引号：带空格或特殊字符的包起来。
+fn quote_arg(a: &str) -> String {
+    if a.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs = a.chars().any(|c| matches!(c, ' ' | '\t' | '&' | '|' | '>' | '<'));
+    if needs { format!("\"{a}\"") } else { a.to_string() }
+}
+
+fn build_adapter_cmd(a: &Adapter, params: &std::collections::BTreeMap<String, String>) -> String {
+    let args = a.render(params);
+    let mut cmd = quote_arg(&a.run.cmd);
+    for x in args {
+        cmd.push(' ');
+        cmd.push_str(&quote_arg(&x));
+    }
+    cmd
+}
+
+#[derive(Deserialize)]
+struct RunReq {
+    adapter: String,
+    #[serde(default)]
+    params: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    expr: Option<String>,
+}
+
+async fn api_run_adapter(State(app): State<Arc<App>>, Json(r): Json<RunReq>) -> Json<Value> {
+    let Some(a) = app.adapters.iter().find(|a| a.id == r.adapter) else {
+        return Json(json!({ "ok": false, "error": format!("没有这个适配器：{}", r.adapter) }));
+    };
+    let mut params = r.params.clone();
+    params.entry("workdir".to_string()).or_insert_with(|| ".".to_string());
+    let cmd = build_adapter_cmd(a, &params);
+    let expr = r.expr.unwrap_or_else(|| {
+        if a.os.is_empty() {
+            "*".to_string()
+        } else {
+            format!("os={}", a.os[0])
+        }
+    });
+    match nexus_hub::dispatch_with_timeout(&app.hub, &expr, &cmd, a.run.timeout_sec as f64) {
+        Ok(id) => {
+            app.job_adapters.lock().expect("ja").insert(id.clone(), a.id.clone());
+            Json(json!({ "ok": true, "id": id, "cmd": cmd }))
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+/// 任务跑完后，用适配器的 parse 规则从输出里提取字段。
+fn spawn_adapter_outputs(app: Arc<App>) {
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            iv.tick().await;
+            let map = app.job_adapters.lock().expect("ja").clone();
+            if map.is_empty() {
+                continue;
+            }
+            let mut done: Vec<(String, String, String)> = Vec::new();
+            {
+                let s = app.hub.lock().expect("hub");
+                for (job_id, adapter_id) in &map {
+                    if let Some(j) = s.jobs.get(job_id) {
+                        if j.status == "running" || j.status == "pending" || !j.outputs.is_empty() {
+                            continue;
+                        }
+                        done.push((job_id.clone(), adapter_id.clone(), j.lines.join("\n")));
+                    }
+                }
+            }
+            for (job_id, adapter_id, text) in done {
+                let Some(a) = app.adapters.iter().find(|a| a.id == adapter_id) else {
+                    continue;
+                };
+                let got = a.extract(&text);
+                let mut s = app.hub.lock().expect("hub");
+                if let Some(j) = s.jobs.get_mut(&job_id) {
+                    for (k, v) in got {
+                        j.outputs.insert(k, Value::String(v));
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// 把记忆、任务、适配器摊平成可检索的文档。
+fn collect_docs(app: &App) -> Vec<Doc> {
+    let mut docs: Vec<Doc> = Vec::new();
+    {
+        let s = app.hub.lock().expect("hub");
+        for j in s.jobs.values() {
+            docs.push(Doc {
+                kind: "job".to_string(),
+                id: j.id.clone(),
+                title: format!("{} {}", j.id, j.cmd),
+                body: format!("{}\n{}", j.node, j.lines.join("\n")),
+                ts: j.started,
+            });
+        }
+    }
+    {
+        let items = app.mem.list();
+        for m in items {
+            if let Ok(view) = app.mem.get(&m.name) {
+                docs.push(Doc {
+                    kind: "memory".to_string(),
+                    id: m.name.clone(),
+                    title: m.title.clone(),
+                    body: view.body,
+                    ts: m.updated,
+                });
+            }
+        }
+    }
+    for a in &app.adapters {
+        docs.push(Doc {
+            kind: "adapter".to_string(),
+            id: a.id.clone(),
+            title: format!("{} {}", a.id, a.display),
+            body: format!("{} {}", a.requires.software, a.requires.license),
+            ts: 0.0,
+        });
+    }
+    docs
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn api_search(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<SearchQuery>,
+) -> Json<Value> {
+    let docs = collect_docs(&app);
+    let hits = search(&docs, &q.q, q.limit.unwrap_or(20));
+    let items: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            json!({
+                "kind": h.kind, "id": h.id, "title": h.title,
+                "snippet": h.snippet, "score": h.score, "ts": h.ts,
+            })
+        })
+        .collect();
+    Json(json!({ "q": q.q, "items": items }))
+}
+
+async fn api_stop(State(app): State<Arc<App>>) -> Json<Value> {
+    let n = nexus_hub::stop(&app.hub);
+    Json(json!({ "ok": true, "cancelled": n, "stopped": true }))
+}
+
+async fn api_resume(State(app): State<Arc<App>>) -> Json<Value> {
+    let was = nexus_hub::resume(&app.hub);
+    Json(json!({ "ok": true, "was_stopped": was, "stopped": false }))
+}
+
+async fn api_metrics(State(app): State<Arc<App>>) -> Response {
+    let mut jobs: std::collections::BTreeMap<String, JobStat> = std::collections::BTreeMap::new();
+    let (nodes_online, nodes_total, nodes_q, files) = {
+        let s = app.hub.lock().expect("hub");
+        for j in s.jobs.values() {
+            let e = jobs.entry(j.status.clone()).or_insert_with(|| JobStat {
+                status: j.status.clone(),
+                count: 0,
+                duration_sum: 0.0,
+            });
+            e.count += 1;
+            e.duration_sum += j.duration.unwrap_or(0.0);
+        }
+        (
+            s.nodes.values().filter(|n| n.online).count(),
+            s.nodes.len(),
+            s.nodes.values().filter(|n| n.quarantined).count(),
+            s.files.len(),
+        )
+    };
+    let unread = app
+        .notices
+        .lock()
+        .map(|n| n.iter().filter(|x| x["read"] == json!(false)).count())
+        .unwrap_or(0);
+    let snap = Snapshot {
+        uptime_sec: now() - app.started,
+        nodes_online,
+        nodes_total,
+        nodes_quarantined: nodes_q,
+        jobs: jobs.into_values().collect(),
+        files,
+        notices_unread: unread,
+        schedules: app.schedules.lock().map(|s| s.len()).unwrap_or(0),
+        adapters: app.adapters.len(),
+    };
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        nexus_metrics::render(&snap),
+    )
+        .into_response()
+}
+
+async fn api_adapters(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({ "items": adapters_json(&app) }))
+}
+
+// ---------------------------------------------------------------- 通知
+
+impl App {
+    /// 记录一条提醒；去重、免打扰、webhook 都在这里收口。
+    fn push_notice(&self, n: Notice, key: &str) {
+        let send = {
+            let mut d = self.dedupe.lock().expect("dedupe");
+            d.should_send(key, n.ts)
+        };
+        if !send {
+            return;
+        }
+        {
+            let mut list = self.notices.lock().expect("notices");
+            list.push(json!({
+                "kind": n.kind, "title": n.title, "body": n.body, "ts": n.ts, "read": false,
+            }));
+            if list.len() > 50 {
+                let cut = list.len() - 50;
+                list.drain(0..cut);
+            }
+        }
+
+        let hour = chrono::Local::now().hour();
+        if nexus_notify::in_quiet_hours(hour) && !nexus_notify::allowed_in_quiet(&n.title) {
+            return;
+        }
+
+        let url = self.webhook.lock().expect("webhook").clone();
+        if let Some(url) = url {
+            let payload = n.to_payload();
+            std::thread::spawn(move || {
+                let r = ureq::post(&url)
+                    .timeout(std::time::Duration::from_secs(8))
+                    .send_json(payload);
+                match r {
+                    Ok(resp) => println!("[notify] → {url} {}", resp.status()),
+                    Err(e) => eprintln!("[notify] 失败 {url}: {e}"),
+                }
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 定时任务
+
+/// 每 20 秒看一次有没有到点的定时任务。
+fn spawn_schedules(app: Arc<App>) {
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(std::time::Duration::from_secs(20));
+        loop {
+            iv.tick().await;
+            let now = chrono::Local::now().naive_local();
+            let mut due: Vec<(String, String, u32, String)> = Vec::new();
+            {
+                let mut list = app.schedules.lock().expect("sched");
+                for s in list.iter_mut() {
+                    if s.next <= now {
+                        due.push((s.expr.clone(), s.cmd.clone(), s.id, s.raw.clone()));
+                        s.next = match s.cron.next_after(now) {
+                            Some(n) => n,
+                            None => now + chrono::Duration::days(1),
+                        };
+                    }
+                }
+            }
+            for (expr, cmd, id, raw) in due {
+                println!("[cron] #{id} 触发 [{raw}] {cmd}");
+                if let Err(e) = nexus_hub::dispatch_checked(&app.hub, &expr, &cmd) {
+                    eprintln!("[cron] #{id} 派发失败：{e}");
+                }
+            }
+        }
+    });
+}
+
+fn schedules_json(app: &App) -> Vec<Value> {
+    let list = app.schedules.lock().expect("sched");
+    list.iter()
+        .map(|s| {
+            json!({
+                "id": s.id, "cron": s.raw, "expr": s.expr, "cmd": s.cmd,
+                "next": s.next.format("%Y-%m-%d %H:%M").to_string(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct SchedReq {
+    cron: String,
+    expr: String,
+    cmd: String,
+}
+
+#[derive(Deserialize)]
+struct NotifyReq {
+    url: Option<String>,
+}
+
+async fn api_notify_get(State(app): State<Arc<App>>) -> Json<Value> {
+    let url = app.webhook.lock().expect("webhook").clone();
+    Json(json!({ "url": url }))
+}
+
+async fn api_notify_set(State(app): State<Arc<App>>, Json(r): Json<NotifyReq>) -> Json<Value> {
+    let url = r.url.unwrap_or_default().trim().to_string();
+    {
+        let mut w = app.webhook.lock().expect("webhook");
+        *w = if url.is_empty() { None } else { Some(url.clone()) };
+    }
+    println!("[notify] webhook = {url}");
+    Json(json!({ "ok": true, "url": if url.is_empty() { None } else { Some(url) } }))
+}
+
+async fn api_schedules(State(app): State<Arc<App>>) -> Json<Value> {
+    Json(json!({ "items": schedules_json(&app) }))
+}
+
+async fn api_schedule_add(State(app): State<Arc<App>>, Json(r): Json<SchedReq>) -> Json<Value> {
+    let cron = match Cron::parse(&r.cron) {
+        Ok(c) => c,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+    let now = chrono::Local::now().naive_local();
+    let next = cron.next_after(now).unwrap_or(now);
+    let mut seq = app.sched_seq.lock().expect("seq");
+    *seq += 1;
+    let id = *seq;
+    drop(seq);
+    app.schedules.lock().expect("sched").push(Schedule {
+        id,
+        raw: r.cron.clone(),
+        cron,
+        expr: r.expr.clone(),
+        cmd: r.cmd.clone(),
+        next,
+    });
+    println!("[cron] 新增 #{id} {cron} → {expr} {cmd}", cron = r.cron, expr = r.expr, cmd = r.cmd);
+    Json(json!({ "ok": true, "id": id, "next": next.format("%Y-%m-%d %H:%M").to_string() }))
+}
+
+async fn api_schedule_del(State(app): State<Arc<App>>, Path(id): Path<u32>) -> Json<Value> {
+    let mut list = app.schedules.lock().expect("sched");
+    let before = list.len();
+    list.retain(|s| s.id != id);
+    Json(json!({ "ok": list.len() != before }))
+}
+
+// ---------------------------------------------------------------- 入口
+
+#[tokio::main]
+async fn main() {
+    let port: u16 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8081);
+
+    let db = std::env::var("NEXUS_DB").unwrap_or_else(|_| "nexus.db".to_string());
+    let store = match Store::open(&db) {
+        Ok(s) => Some(Arc::new(s)),
+        Err(e) => {
+            eprintln!("[store] 打不开 {db}：{e}");
+            None
+        }
+    };
+
+    let hub_bind = std::env::var("NEXUS_HUB_BIND").unwrap_or_else(|_| "127.0.0.1:0".to_string());
+    let (hub, hub_port) = nexus_hub::serve(&hub_bind, store.clone())
+        .await
+        .expect("hub 起不来");
+
+    // 本机 agent：连自己的 hub
+    let local = nexus_agent::Agent {
+        id: host(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        tags: vec!["local".to_string()],
+        addr: {
+            // 本地 agent 连 hub：hub 绑在 0.0.0.0 时走回环
+            let host = if hub_bind.starts_with("0.0.0.0") { "127.0.0.1".to_string() } else { hub_bind.split(':').next().unwrap_or("127.0.0.1").to_string() };
+            format!("{host}:{hub_port}")
+        },
+        code: None,
+    };
+    tokio::spawn(async move {
+        if let Err(e) = local.run().await {
+            eprintln!("[agent] {e}");
+        }
+    });
+
+    let restored: Vec<Value> = match &store {
+        Some(st) => st
+            .load_thread(120)
+            .into_iter()
+            .filter_map(|s| serde_json::from_str::<Value>(&s).ok())
+            .collect(),
+        None => Vec::new(),
+    };
+
+    let mem_dir = std::env::var("NEXUS_MEMORY").unwrap_or_else(|_| "memory".to_string());
+    let mem = Arc::new(Memory::open(&mem_dir).expect("记忆目录建不出来"));
+
+    let token = load_token();
+    let app = Arc::new(App {
+        hub,
+        store,
+        mem,
+        notices: Mutex::new(Vec::new()),
+        schedules: Mutex::new(Vec::new()),
+        adapters: load_adapters(&std::env::var("NEXUS_ADAPTERS").unwrap_or_else(|_| "adapters".to_string())),
+        job_adapters: Mutex::new(std::collections::HashMap::new()),
+        webhook: Mutex::new(std::env::var("NEXUS_WEBHOOK").ok().filter(|s| !s.is_empty())),
+        dedupe: Mutex::new(Deduper::default()),
+        sched_seq: Mutex::new(0),
+        thread: Mutex::new(restored),
+        token: token.clone(),
+        hub_port,
+        started: now(),
+    });
+    spawn_alerts(app.clone());
+    spawn_schedules(app.clone());
+    spawn_adapter_outputs(app.clone());
+
+    let router = Router::new()
+        .route("/", get(index))
+        .route("/style.css", get(style))
+        .route("/app.js", get(script))
+        .route("/api/state", get(state))
+        .route("/api/message", post(message))
+        .route("/api/cancel", post(cancel))
+        .route("/api/confirm", post(confirm_job))
+        .route("/api/files/push", post(file_push))
+        .route("/api/files/pull", post(file_pull))
+        .route("/api/devices/{id}/rename", post(device_rename))
+        .route("/api/devices/{id}/tags", post(device_tags))
+        .route("/api/devices/{id}/quarantine", post(device_quarantine))
+        .route("/api/metrics", get(api_metrics))
+        .route("/api/search", get(api_search))
+        .route("/api/stop", post(api_stop))
+        .route("/api/resume", post(api_resume))
+        .route("/api/adapters", get(api_adapters))
+        .route("/api/run", post(api_run_adapter))
+        .route("/api/notify", get(api_notify_get).post(api_notify_set))
+        .route("/api/schedules", get(api_schedules).post(api_schedule_add))
+        .route("/api/schedules/{id}", axum::routing::delete(api_schedule_del))
+        .route("/api/enroll", post(api_enroll))
+        .route("/api/brief", get(api_brief))
+        .route("/api/notices", get(api_notices))
+        .route("/api/notices/read", post(api_notices_read))
+        .route("/api/memory", get(memory_list))
+        .route(
+            "/api/memory/{name}",
+            get(memory_get).put(memory_put).delete(memory_delete),
+        )
+        .with_state(app.clone())
+        .layer(middleware::from_fn_with_state(app.clone(), require_token));
+
+    let http_host = std::env::var("NEXUS_HTTP_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let addr = format!("{http_host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .unwrap_or_else(|e| panic!("端口 {port} 绑定失败：{e}"));
+    println!("\n  nexusd v0.4  →  http://{addr}/?token={token}\n  hub :{hub_port}  db {db}\n");
+    axum::serve(listener, router).await.expect("server");
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

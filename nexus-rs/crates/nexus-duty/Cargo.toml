@@ -1,0 +1,10 @@
+[package]
+name = "nexus-duty"
+description = "值班模式：从任务与记忆里生成简报和提醒。纯逻辑，好测。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nexus-memory = { path = "../nexus-memory" }
+nexus-store = { path = "../nexus-store" }

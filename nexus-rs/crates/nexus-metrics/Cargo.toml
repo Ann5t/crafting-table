@@ -1,0 +1,8 @@
+[package]
+name = "nexus-metrics"
+description = "Prometheus 文本格式：把运行时状态摊平成一行行指标。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

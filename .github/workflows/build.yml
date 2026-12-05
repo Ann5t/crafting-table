@@ -1,0 +1,121 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: nexus-rs
+        run: cargo build --release -p nexusd -p nexus-agentd
+      - name: Stage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\win-x64 | Out-Null
+          Copy-Item nexus-rs\target\release\nexusd.exe dist\win-x64\
+          Copy-Item nexus-rs\target\release\nexus-agentd.exe dist\win-x64\
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" app\installer.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist\nexus-setup-*.exe
+            dist\win-x64\*.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Cross toolchain
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+      - name: Build
+        working-directory: nexus-rs
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -e
+          if [ "$ARCH" = "amd64" ]; then
+            cargo build --release -p nexusd -p nexus-agentd
+            echo "BIN=$PWD/target/release" >> $GITHUB_ENV
+          else
+            cargo build --release --target "$TARGET" -p nexusd -p nexus-agentd
+            echo "BIN=$PWD/target/$TARGET/release" >> $GITHUB_ENV
+          fi
+      - name: Packages
+        run: |
+          set -e
+          VER=0.4.0
+          mkdir -p dist
+          pack() {
+            NAME=$1; BINNAME=$2; UNIT=$3
+            ROOT=/tmp/deb-$NAME-$ARCH
+            rm -rf $ROOT
+            mkdir -p $ROOT/DEBIAN $ROOT/usr/bin $ROOT/lib/systemd/system $ROOT/opt/nexus/adapters
+            install -m 0755 "$BIN/$BINNAME" "$ROOT/usr/bin/$BINNAME"
+            {
+              echo "Package: $NAME"
+              echo "Version: $VER"
+              echo "Section: utils"
+              echo "Priority: optional"
+              echo "Architecture: $ARCH"
+              echo "Maintainer: nexus <nexus@example.com>"
+              echo "Description: Nexus distributed agent network"
+            } > "$ROOT/DEBIAN/control"
+            install -m 0644 "$UNIT" "$ROOT/lib/systemd/system/"
+            cp adapters/*.yaml "$ROOT/opt/nexus/adapters/" 2>/dev/null || true
+            printf '#!/bin/sh\nsystemctl daemon-reload || true\nsystemctl enable nexusd || true\nsystemctl restart nexusd || true\nexit 0\n' > "$ROOT/DEBIAN/postinst"
+            printf '#!/bin/sh\nsystemctl stop nexusd || true\nsystemctl disable nexusd || true\nexit 0\n' > "$ROOT/DEBIAN/prerm"
+            chmod 0755 "$ROOT/DEBIAN/postinst" "$ROOT/DEBIAN/prerm"
+            dpkg-deb --build --root-owner-group "$ROOT" "dist/${NAME}_${VER}_${ARCH}.deb"
+          }
+          pack nexus-hub nexusd app/nexusd.service
+          pack nexus-agent nexus-agentd app/nexus-agent.service
+          ls -lh dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*.deb
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/**/*.exe
+            artifacts/**/*.deb

@@ -1,0 +1,32 @@
+# Rust
+nexus-rs/target/
+target/
+
+# æ•°æ®åº“ä¸è¿è¡Œæ—¶äº§ç‰©
+*.db
+*.log
+app/*.log
+app/*.err
+artifacts/
+dist/
+
+# å‡­æ®
+nexus.token
+app/.ssh/
+app/.pi.pid
+.ssh/
+
+# Python åŸå‹é—ç•™
+.venv/
+__pycache__/
+*.pyc
+lab/*.txt
+
+# ç³»ç»Ÿ
+.DS_Store
+Thumbs.db
+
+# ´óÎÄ¼ş²»½ø²Ö¿â
+*.apk
+app/nexusd-linux-x64
+dist/

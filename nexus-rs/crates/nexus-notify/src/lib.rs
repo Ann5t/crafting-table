@@ -1,0 +1,115 @@
+//! 通知的策略层：什么时候该发、发什么、怎么去重。
+//!
+//! 真正发 HTTP 的事不在这里——这里只产出"该不该发"和"发什么"，
+//! 这样规则可以单独测，不会因为网络抖动而测试失败。
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Notice {
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub ts: f64,
+}
+
+impl Notice {
+    pub fn alert(title: &str, body: &str, ts: f64) -> Self {
+        Self {
+            kind: "alert".to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            ts,
+        }
+    }
+
+    pub fn brief(body: &str, ts: f64) -> Self {
+        Self {
+            kind: "brief".to_string(),
+            title: "值班简报".to_string(),
+            body: body.to_string(),
+            ts,
+        }
+    }
+
+    /// 通用 webhook 载荷：不改，飞书/钉钉的自定义机器人也能直接吃。
+    pub fn to_payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": self.kind,
+            "title": self.title,
+            "body": self.body,
+            "ts": self.ts,
+        })
+    }
+}
+
+/// 同一条提醒 5 分钟内不重复发。
+pub const DEDUPE_WINDOW: f64 = 300.0;
+
+#[derive(Default)]
+pub struct Deduper {
+    last: HashMap<String, f64>,
+}
+
+impl Deduper {
+    pub fn should_send(&mut self, key: &str, now: f64) -> bool {
+        match self.last.get(key) {
+            Some(t) if now - *t < DEDUPE_WINDOW => false,
+            _ => {
+                self.last.insert(key.to_string(), now);
+                true
+            }
+        }
+    }
+}
+
+/// 免打扰：22:00–07:00 之间，非失败类通知先压着。
+pub fn in_quiet_hours(hour: u32) -> bool {
+    !(7..22).contains(&hour)
+}
+
+/// 免打扰时段里只放行"失败"和"离线"这种真要紧的。
+pub fn allowed_in_quiet(title: &str) -> bool {
+    title.contains("失败") || title.contains("离线")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payload_has_the_basics() {
+        let n = Notice::alert("任务失败", "J-1 在 RPI 失败", 100.0);
+        let p = n.to_payload();
+        assert_eq!(p["kind"], "alert");
+        assert_eq!(p["title"], "任务失败");
+        assert_eq!(p["ts"], 100.0);
+        assert!(p["body"].as_str().unwrap().contains("J-1"));
+    }
+
+    #[test]
+    fn dedupe_within_window() {
+        let mut d = Deduper::default();
+        assert!(d.should_send("job:J-1", 0.0));
+        assert!(!d.should_send("job:J-1", 10.0));
+        assert!(d.should_send("job:J-2", 10.0));
+        assert!(d.should_send("job:J-1", DEDUPE_WINDOW + 1.0));
+    }
+
+    #[test]
+    fn quiet_hours_are_late_night() {
+        assert!(in_quiet_hours(23));
+        assert!(in_quiet_hours(3));
+        assert!(!in_quiet_hours(8));
+        assert!(!in_quiet_hours(21));
+    }
+
+    #[test]
+    fn quiet_hours_only_let_failures_through() {
+        assert!(allowed_in_quiet("任务失败"));
+        assert!(allowed_in_quiet("节点离线"));
+        assert!(!allowed_in_quiet("值班简报"));
+    }
+}

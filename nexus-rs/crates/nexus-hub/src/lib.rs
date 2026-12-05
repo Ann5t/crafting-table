@@ -1,0 +1,788 @@
+﻿//! Hub：注册表 + 调度 + 任务状态。
+//!
+//! 传输是 TCP + 每行一个 JSON（NDJSON），信封就是 `nexus_protocol::Envelope`。
+//! 选 NDJSON 不是因为优雅，是因为 Python 那套节点协议就是这个格式——
+//! 新旧实现能直接互通，迁移期不用停机。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use nexus_protocol::{Caps, Envelope, matches};
+use nexus_store::{JobRecord, Store};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+pub type Shared = Arc<Mutex<State>>;
+
+#[derive(Default)]
+pub struct State {
+    pub nodes: HashMap<String, Node>,
+    pub jobs: HashMap<String, Job>,
+    pub seq: u64,
+    pub conn_seq: u64,
+    pub store: Option<Arc<Store>>,
+    pub files: HashMap<String, Transfer>,
+    pub codes: HashMap<String, f64>,
+    pub stopped: bool,
+    pub xfer_seq: u64,
+}
+
+pub struct Node {
+    pub id: String,
+    pub name: String,
+    pub caps: Caps,
+    pub tx: mpsc::UnboundedSender<String>,
+    pub online: bool,
+    pub load: f64,
+    pub last_seen: f64,
+    pub conn_id: u64,
+    pub quarantined: bool,
+}
+
+/// 心跳丢多久算离线。
+pub const OFFLINE_AFTER: f64 = 3.0;
+/// 单任务默认超时（秒）。
+pub const JOB_TIMEOUT: f64 = 600.0;
+
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub id: String,
+    pub kind: String,
+    pub status: String,
+    pub name: String,
+    pub bytes: usize,
+    pub data_b64: String,
+    pub error: Option<String>,
+}
+
+pub struct Job {
+    pub id: String,
+    pub expr: String,
+    pub cmd: String,
+    pub node: String,
+    pub status: String,
+    pub lines: Vec<String>,
+    pub artifacts: Vec<String>,
+    pub outputs: Map<String, Value>,
+    pub timeout: f64,
+    pub duration: Option<f64>,
+    pub started: f64,
+}
+
+pub fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn to_record(j: &Job) -> JobRecord {
+    JobRecord {
+        id: j.id.clone(),
+        expr: j.expr.clone(),
+        cmd: j.cmd.clone(),
+        node: j.node.clone(),
+        status: j.status.clone(),
+        lines: j.lines.clone(),
+        artifacts: j.artifacts.clone(),
+        timeout: j.timeout,
+        duration: j.duration,
+        started: j.started,
+    }
+}
+
+/// 把某个任务的最新状态写回库。失败不影响内存里的结果。
+fn persist(s: &State, id: &str) {
+    if let Some(st) = &s.store
+        && let Some(j) = s.jobs.get(id)
+    {
+        let _ = st.save_job(&to_record(j));
+    }
+}
+
+fn parse_caps(env: &Envelope) -> Caps {
+    serde_json::from_value(env.payload.get("caps").cloned().unwrap_or(json!({}))).unwrap_or_default()
+}
+
+fn line(env: &Envelope) -> String {
+    serde_json::to_string(env).unwrap_or_default()
+}
+
+/// 起一个 hub，返回共享状态和监听端口。
+/// 生成一个 8 位一次性配对码，10 分钟有效。
+pub fn new_code(state: &Shared) -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut buf = [0u8; 8];
+    let _ = getrandom::fill(&mut buf);
+    let code: String = buf
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect();
+    let mut s = state.lock().expect("state");
+    s.codes.insert(code.clone(), now() + 600.0);
+    println!("[hub] 配对码 {code}（10 分钟内有效）");
+    code
+}
+
+fn take_code(s: &mut State, code: &str) -> bool {
+    match s.codes.get(code).copied() {
+        Some(exp) if exp > now() => {
+            s.codes.remove(code);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn clean_id(raw: &str) -> String {
+    let id: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect::<String>()
+        .to_uppercase();
+    if id.is_empty() {
+        "NODE".to_string()
+    } else {
+        id
+    }
+}
+
+pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Shared, u16)> {
+    let listener = TcpListener::bind(bind).await?;
+    let port = listener.local_addr()?.port();
+    let state: Shared = Arc::new(Mutex::new(State::default()));
+
+    if let Some(st) = &store {
+        let mut s = state.lock().expect("state");
+        s.store = Some(st.clone());
+        for rec in st.load_jobs() {
+            s.seq = s.seq.max(
+                rec.id
+                    .trim_start_matches("J-")
+                    .parse::<u64>()
+                    .unwrap_or(0),
+            );
+            s.jobs.insert(
+                rec.id.clone(),
+                Job {
+                    id: rec.id,
+                    expr: rec.expr,
+                    cmd: rec.cmd,
+                    node: rec.node,
+                    status: rec.status,
+                    lines: rec.lines,
+                    artifacts: rec.artifacts,
+                    outputs: Map::new(),
+                    timeout: rec.timeout,
+                    duration: rec.duration,
+                    started: rec.started,
+                },
+            );
+        }
+    }
+    let st = state.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let st2 = st.clone();
+            tokio::spawn(handle_conn(sock, st2));
+        }
+    });
+
+    // 巡检：心跳超时判离线、任务超时判失败
+    let sweep = state.clone();
+    tokio::spawn(async move {
+        let mut iv = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            iv.tick().await;
+            let t = now();
+            let mut s = sweep.lock().expect("state");
+            for n in s.nodes.values_mut() {
+                if n.online && t - n.last_seen > OFFLINE_AFTER {
+                    n.online = false;
+                    println!("[hub] {} 心跳超时，判离线", n.id);
+                }
+            }
+            for j in s.jobs.values_mut() {
+                if j.status == "running" && j.duration.is_none() && t - j.started > j.timeout {
+                    j.status = "failed".to_string();
+                    j.duration = Some((t - j.started).round());
+                    println!("[hub] {} 执行超时", j.id);
+                }
+            }
+        }
+    });
+
+    Ok((state, port))
+}
+
+async fn handle_conn(sock: TcpStream, state: Shared) {
+    let (r, w) = sock.into_split();
+    let mut reader = BufReader::new(r).lines();
+
+    let first = match reader.next_line().await {
+        Ok(Some(l)) => l,
+        _ => return,
+    };
+    let env: Envelope = match serde_json::from_str(&first) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let (node_id, caps) = match env.kind.as_str() {
+        "node.hello" => {
+            let id = env
+                .payload
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            (id, parse_caps(&env))
+        }
+        "node.enroll" => {
+            let code = env
+                .payload
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ok = {
+                let mut s = state.lock().expect("state");
+                take_code(&mut s, &code)
+            };
+            if !ok {
+                println!("[hub] 配对码无效或已过期：{code}");
+                return;
+            }
+            let host = env
+                .payload
+                .get("hostname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("node");
+            (clean_id(host), parse_caps(&env))
+        }
+        _ => return,
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+
+    // 写给这个节点的通道
+    let mut writer = w;
+    tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if writer.write_all(msg.as_bytes()).await.is_err() {
+                break;
+            }
+            if writer.write_all(b"\n").await.is_err() {
+                break;
+            }
+            let _ = writer.flush().await;
+        }
+    });
+
+    let conn_id = {
+        let mut probe = state.lock().expect("state");
+        probe.conn_seq += 1;
+        probe.conn_seq
+    };
+
+    let welcome = {
+        let mut s = state.lock().expect("state");
+        s.nodes.insert(
+            node_id.clone(),
+            Node {
+                id: node_id.clone(),
+                name: node_id.clone(),
+                caps: caps.clone(),
+                tx,
+                online: true,
+                load: 0.0,
+                last_seen: now(),
+                conn_id,
+                quarantined: false,
+            },
+        );
+        if let Some(st) = &s.store {
+            let rec = nexus_store::DeviceRecord {
+                id: node_id.clone(),
+                os: caps.os.clone(),
+                arch: caps.arch.clone(),
+                tags: caps.tags.clone(),
+                last_seen: now(),
+            };
+            let _ = st.upsert_device(&rec);
+        }
+        let w = Envelope::new(
+            "node.welcome",
+            "",
+            json!({ "heartbeat_ms": 1000, "node_id": node_id.clone() }),
+        );
+        s.nodes.get(&node_id).map(|n| (n.tx.clone(), line(&w)))
+    };
+    if let Some((tx, msg)) = welcome {
+        let _ = tx.send(msg);
+    }
+    println!(
+        "[hub] 节点接入 {node_id}  {}/{}",
+        caps.os, caps.arch
+    );
+
+    while let Ok(Some(raw)) = reader.next_line().await {
+        let Ok(env) = serde_json::from_str::<Envelope>(&raw) else {
+            continue;
+        };
+        handle_msg(&state, &node_id, conn_id, env);
+    }
+
+    let mut s = state.lock().expect("state");
+    if let Some(n) = s.nodes.get_mut(&node_id)
+        && n.conn_id == conn_id
+    {
+        n.online = false;
+    }
+    println!("[hub] 节点断开 {node_id}");
+}
+
+fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
+    let mut s = state.lock().expect("state");
+    let stale = s
+        .nodes
+        .get(node_id)
+        .map(|n| n.conn_id != conn_id)
+        .unwrap_or(false);
+    if stale {
+        return; // 旧连接的残留消息，丢弃
+    }
+    if let Some(n) = s.nodes.get_mut(node_id) {
+        n.last_seen = now();
+        n.online = true;
+    }
+    let cid = env.corr_id.clone();
+    match env.kind.as_str() {
+        "node.heartbeat" => {
+            if let Some(n) = s.nodes.get_mut(node_id) {
+                n.online = true;
+                n.load = env.payload.get("load").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            }
+        }
+        "step.stdout" => {
+            if let Some(j) = s.jobs.get_mut(&env.corr_id)
+                && let Some(text) = env.payload.get("line").and_then(|v| v.as_str())
+            {
+                j.lines.push(text.to_string());
+            }
+        }
+        "file.result" => {
+            if let Some(t) = s.files.get_mut(&env.corr_id) {
+                let ok = env.payload.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                if ok {
+                    t.status = "ok".to_string();
+                    t.bytes = env.payload.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    if let Some(n) = env.payload.get("name").and_then(|v| v.as_str()) {
+                        t.name = n.to_string();
+                    }
+                    if let Some(d) = env.payload.get("data_b64").and_then(|v| v.as_str()) {
+                        t.data_b64 = d.to_string();
+                    }
+                } else {
+                    t.status = "failed".to_string();
+                    t.error = env
+                        .payload
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .map(|x| x.to_string());
+                }
+            }
+        }
+        "step.result" | "step.reject" => {
+            if let Some(j) = s.jobs.get_mut(&env.corr_id) {
+                if j.status == "cancelled" {
+                    return;
+                }
+                let ok = env
+                    .payload
+                    .get("exit_code")
+                    .and_then(|v| v.as_i64())
+                    .map(|c| c == 0)
+                    .unwrap_or(false);
+                let dur = env
+                    .payload
+                    .get("duration_s")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or_else(|| (now() - j.started * 1.0).max(0.0));
+                j.duration = Some((dur * 100.0).round() / 100.0);
+                j.status = if ok { "ok" } else { "failed" }.to_string();
+                if let Some(arr) = env.payload.get("artifacts").and_then(|v| v.as_array()) {
+                    j.artifacts = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect();
+                }
+            }
+        }
+        _ => {}
+    }
+    persist(&s, &cid);
+}
+
+/// 取消一个正在跑的任务，并通知节点杀掉进程。
+pub fn cancel(state: &Shared, id: &str) -> bool {
+    let mut s = state.lock().expect("state");
+    let node_id = {
+        let Some(job) = s.jobs.get_mut(id) else {
+            return false;
+        };
+        if job.status != "running" {
+            return false;
+        }
+        job.status = "cancelled".to_string();
+        job.duration = Some(((now() - job.started) * 100.0).round() / 100.0);
+        job.node.clone()
+    };
+    if let Some(n) = s.nodes.get(&node_id) {
+        let env = Envelope::new("job.cancel", id, json!({}));
+        let _ = n.tx.send(line(&env));
+    }
+    persist(&s, id);
+    println!("[hub] 取消 {id} → {node_id}");
+    true
+}
+
+/// 派发结果：可能需要人工确认。
+#[derive(Debug, Clone)]
+pub struct Ticket {
+    pub id: String,
+    pub pending: bool,
+}
+
+// ---------------------------------------------------------------- 设备管理
+
+/// 改显示名（不影响节点 id，调度和连接都用 id）。
+pub fn rename(state: &Shared, id: &str, name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let mut s = state.lock().expect("state");
+    match s.nodes.get_mut(id) {
+        Some(n) => {
+            n.name = name.to_string();
+            println!("[hub] {id} 改名为 {name}");
+            true
+        }
+        None => false,
+    }
+}
+
+/// 覆盖节点的标签（影响能力匹配）。
+pub fn set_tags(state: &Shared, id: &str, tags: Vec<String>) -> bool {
+    let mut s = state.lock().expect("state");
+    let rec = {
+        let Some(n) = s.nodes.get_mut(id) else {
+            return false;
+        };
+        n.caps.tags = tags;
+        let rec = nexus_store::DeviceRecord {
+            id: n.id.clone(),
+            os: n.caps.os.clone(),
+            arch: n.caps.arch.clone(),
+            tags: n.caps.tags.clone(),
+            last_seen: now(),
+        };
+        println!("[hub] {id} 标签更新：{:?}", n.caps.tags);
+        rec
+    };
+    if let Some(st) = &s.store {
+        let _ = st.upsert_device(&rec);
+    }
+    true
+}
+
+/// 隔离：不再接新任务，但保持连接（还能看日志、还能恢复）。
+pub fn quarantine(state: &Shared, id: &str, on: bool) -> bool {
+    let mut s = state.lock().expect("state");
+    match s.nodes.get_mut(id) {
+        Some(n) => {
+            n.quarantined = on;
+            println!("[hub] {id} {}隔离", if on { "" } else { "解除" });
+            true
+        }
+        None => false,
+    }
+}
+
+// ---------------------------------------------------------------- 急停
+
+/// 全局急停：拒接新任务，并把正在跑的全部取消。返回被取消的任务数。
+pub fn stop(state: &Shared) -> usize {
+    let mut s = state.lock().expect("state");
+    s.stopped = true;
+    let mut cancelled = Vec::new();
+    for j in s.jobs.values_mut() {
+        if j.status == "running" || j.status == "pending" {
+            j.status = "cancelled".to_string();
+            j.duration.get_or_insert(0.0);
+            cancelled.push((j.id.clone(), j.node.clone()));
+        }
+    }
+    for (id, node) in &cancelled {
+        if let Some(n) = s.nodes.get(node) {
+            let _ = n.tx.send(line(&Envelope::new("job.cancel", id, json!({}))));
+        }
+    }
+    let ids: Vec<String> = cancelled.iter().map(|(id, _)| id.clone()).collect();
+    drop(s);
+    for id in &ids {
+        let s = state.lock().expect("state");
+        persist(&s, id);
+    }
+    println!("[hub] 急停：取消 {} 条任务", cancelled.len());
+    cancelled.len()
+}
+
+/// 恢复：允许新任务。
+pub fn resume(state: &Shared) -> bool {
+    let mut s = state.lock().expect("state");
+    let was = s.stopped;
+    s.stopped = false;
+    println!("[hub] 恢复接收任务");
+    was
+}
+
+fn ensure_running(s: &State) -> Result<(), String> {
+    if s.stopped {
+        Err("E_STOPPED：已急停，先说「恢复」再派任务".to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn pick_node(s: &State, expr: &str) -> Option<(String, mpsc::UnboundedSender<String>)> {
+    s.nodes
+        .values()
+        .find(|n| n.online && !n.quarantined && matches(expr, &n.caps).unwrap_or(false))
+        .map(|n| (n.id.clone(), n.tx.clone()))
+}
+
+fn insert_job(s: &mut State, expr: &str, cmd: &str, node: &str, status: &str) -> String {
+    s.seq += 1;
+    let id = format!("J-{:03}", s.seq);
+    s.jobs.insert(
+        id.clone(),
+        Job {
+            id: id.clone(),
+            expr: expr.to_string(),
+            cmd: cmd.to_string(),
+            node: node.to_string(),
+            status: status.to_string(),
+            lines: Vec::new(),
+            artifacts: Vec::new(),
+            outputs: serde_json::Map::new(),
+            timeout: 600.0,
+            duration: None,
+            started: now(),
+        },
+    );
+    id
+}
+
+/// 带策略的派发：L3 拒绝，L2 挂起等确认，其余直接派。
+pub fn dispatch_checked(state: &Shared, expr: &str, cmd: &str) -> Result<Ticket, String> {
+    match nexus_policy::classify(cmd) {
+        nexus_policy::Risk::L3 => Err(format!("E_POLICY_301：高危命令被拦截：{cmd}")),
+        nexus_policy::Risk::L2 => {
+            let mut s = state.lock().expect("state");
+            ensure_running(&s)?;
+            let (node_id, _tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
+            let id = insert_job(&mut s, expr, cmd, &node_id, "pending");
+            persist(&s, &id);
+            println!("[hub] {id} 待确认（L2：{cmd}）");
+            Ok(Ticket { id, pending: true })
+        }
+        _ => {
+            let id = dispatch(state, expr, cmd)?;
+            Ok(Ticket { id, pending: false })
+        }
+    }
+}
+
+/// 人工确认一条待确认的任务。
+pub fn confirm(state: &Shared, id: &str) -> Result<(), String> {
+    let mut s = state.lock().expect("state");
+    let (node_id, cmd) = {
+        let j = s.jobs.get_mut(id).ok_or_else(|| "没有这个任务".to_string())?;
+        if j.status != "pending" {
+            return Err(format!("{id} 不在待确认状态"));
+        }
+        (j.node.clone(), j.cmd.clone())
+    };
+    let tx = s
+        .nodes
+        .get(&node_id)
+        .map(|n| n.tx.clone())
+        .ok_or_else(|| format!("{node_id} 不在了"))?;
+    let env = Envelope::new(
+        "job.dispatch",
+        id,
+        json!({ "cmd": cmd, "workdir": ".", "timeout_s": 600 }),
+    );
+    let _ = tx.send(line(&env));
+    if let Some(j) = s.jobs.get_mut(id) {
+        j.status = "running".to_string();
+        j.started = now();
+    }
+    persist(&s, id);
+    println!("[hub] {id} 已确认执行");
+    Ok(())
+}
+
+/// 拒绝一条待确认的任务。
+pub fn reject(state: &Shared, id: &str) -> bool {
+    let mut s = state.lock().expect("state");
+    let ok = match s.jobs.get_mut(id) {
+        Some(j) if j.status == "pending" => {
+            j.status = "cancelled".to_string();
+            j.duration = Some(0.0);
+            true
+        }
+        _ => false,
+    };
+    if ok {
+        persist(&s, id);
+        println!("[hub] {id} 被拒绝");
+    }
+    ok
+}
+
+/// 把文件推到节点上。返回传输号，结果异步回填到 `state.files`。
+pub fn push_file(state: &Shared, expr: &str, path: &str, data: &[u8]) -> Result<String, String> {
+    let mut s = state.lock().expect("state");
+    ensure_running(&s)?;
+    let (node_id, tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
+    s.xfer_seq += 1;
+    let id = format!("F-{:03}", s.xfer_seq);
+    s.files.insert(
+        id.clone(),
+        Transfer {
+            id: id.clone(),
+            kind: "push".to_string(),
+            status: "pending".to_string(),
+            name: path.to_string(),
+            bytes: data.len(),
+            data_b64: String::new(),
+            error: None,
+        },
+    );
+    let env = Envelope::new(
+        "file.push",
+        &id,
+        json!({ "path": path, "bytes": data.len(), "data_b64": B64.encode(data) }),
+    );
+    let _ = tx.send(line(&env));
+    println!("[hub] 推文件 {id} → {node_id}  {path}（{}B）", data.len());
+    Ok(id)
+}
+
+/// 从节点拉一个文件。结果异步回填。
+pub fn pull_file(state: &Shared, expr: &str, path: &str, max_bytes: usize) -> Result<String, String> {
+    let mut s = state.lock().expect("state");
+    ensure_running(&s)?;
+    let (node_id, tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
+    s.xfer_seq += 1;
+    let id = format!("F-{:03}", s.xfer_seq);
+    s.files.insert(
+        id.clone(),
+        Transfer {
+            id: id.clone(),
+            kind: "pull".to_string(),
+            status: "pending".to_string(),
+            name: path.to_string(),
+            bytes: 0,
+            data_b64: String::new(),
+            error: None,
+        },
+    );
+    let env = Envelope::new("file.pull", &id, json!({ "path": path, "max_bytes": max_bytes }));
+    let _ = tx.send(line(&env));
+    println!("[hub] 拉文件 {id} ← {node_id}  {path}");
+    Ok(id)
+}
+
+/// 按能力表达式挑一台在线节点，派一个任务，返回任务号。
+pub fn dispatch(state: &Shared, expr: &str, cmd: &str) -> Result<String, String> {
+    dispatch_with_timeout(state, expr, cmd, 600.0)
+}
+
+/// 同 dispatch，但可以指定超时（适配器里有自己的 timeout_sec）。
+pub fn dispatch_with_timeout(
+    state: &Shared,
+    expr: &str,
+    cmd: &str,
+    timeout_s: f64,
+) -> Result<String, String> {
+    // 刹车：高危命令在 Hub 侧就拦掉，不进入执行队列
+    if nexus_policy::classify(cmd) == nexus_policy::Risk::L3 {
+        return Err(format!("E_POLICY_301：高危命令被拦截：{cmd}"));
+    }
+    let mut s = state.lock().expect("state");
+    ensure_running(&s)?;
+    let (node_id, tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
+    s.seq += 1;
+    let id = format!("J-{:03}", s.seq);
+    s.jobs.insert(
+        id.clone(),
+        Job {
+            id: id.clone(),
+            expr: expr.to_string(),
+            cmd: cmd.to_string(),
+            node: node_id.clone(),
+            status: "running".to_string(),
+            lines: Vec::new(),
+            artifacts: Vec::new(),
+            outputs: Map::new(),
+            timeout: timeout_s,
+            duration: None,
+            started: now(),
+        },
+    );
+    let env = Envelope::new(
+        "job.dispatch",
+        &id,
+        json!({ "cmd": cmd, "workdir": ".", "timeout_s": timeout_s }),
+    );
+    let _ = tx.send(line(&env));
+    persist(&s, &id);
+    println!("[hub] 调度 {id} → {node_id}  [{expr}]");
+    Ok(id)
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

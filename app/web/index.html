@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nexus</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+
+  <aside class="rail">
+    <div class="brand"><span class="mark">◆</span><span class="name">NEXUS</span><span class="ver">v0.1</span></div>
+
+    <div class="sec">
+      <div class="sec-h">会话</div>
+      <button class="sess active"><span class="dot ok"></span>现在<span class="when">live</span></button>
+    </div>
+
+    <div class="sec grow">
+      <div class="sec-h">设备<span class="count" id="n-count">0</span></div>
+      <ul class="nodes" id="nodes"></ul>
+    </div>
+
+    <div class="rail-foot"><span class="dot ok"></span>hub · 127.0.0.1</div>
+  </aside>
+
+  <main class="main">
+    <header class="top">
+      <div class="crumb"><span class="dim">nexus</span><span class="sep">/</span><span>现在</span></div>
+      <div class="pills" id="pills"></div>
+    </header>
+
+    <div class="thread" id="thread"></div>
+
+    <div class="composer">
+      <div class="box">
+        <span class="prompt">❯</span>
+        <input id="input" autocomplete="off" spellcheck="false" placeholder="说点什么，比如：在 jetson 上编译">
+        <kbd>↵</kbd>
+      </div>
+      <div class="hint">规则版助手 · 协议与执行是真的，模型是下一步</div>
+    </div>
+  </main>
+
+  <aside class="inspector" id="inspector">
+    <div class="sec-h">任务详情</div>
+    <div id="insp" class="insp-empty">选一个任务看它的调度过程</div>
+  </aside>
+
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

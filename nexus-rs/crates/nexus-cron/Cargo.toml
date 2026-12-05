@@ -1,0 +1,9 @@
+[package]
+name = "nexus-cron"
+description = "五段 cron 表达式：解析 + 下一次触发时间。纯逻辑，不碰时区。"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }

@@ -1,0 +1,436 @@
+﻿//! Hub 的契约测试：一个假节点注册、接活、回结果，覆盖调度与离线判定。
+
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+
+use nexus_hub::Shared;
+use nexus_protocol::Envelope;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedWriteHalf;
+
+struct FakeNode {
+    w: OwnedWriteHalf,
+    lines: Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+}
+
+impl FakeNode {
+    async fn raw(port: u16) -> Self {
+        let sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (r, w) = sock.into_split();
+        Self {
+            w,
+            lines: BufReader::new(r).lines(),
+        }
+    }
+
+    async fn connect(port: u16, id: &str, caps: Value) -> Self {
+        let mut node = Self::raw(port).await;
+        node.send(Envelope::new(
+            "node.hello",
+            "",
+            json!({ "node_id": id, "caps": caps }),
+        ))
+        .await;
+        let welcome = node.next().await.expect("没有收到 welcome");
+        assert_eq!(welcome.kind, "node.welcome");
+        node
+    }
+
+    async fn enroll(port: u16, host: &str, code: &str, caps: Value) -> Option<Self> {
+        let mut node = Self::raw(port).await;
+        node.send(Envelope::new(
+            "node.enroll",
+            "",
+            json!({ "code": code, "hostname": host, "caps": caps }),
+        ))
+        .await;
+        match node.next().await {
+            Some(w) if w.kind == "node.welcome" => Some(node),
+            _ => None,
+        }
+    }
+
+    async fn send(&mut self, env: Envelope) {
+        let s = serde_json::to_string(&env).unwrap() + "\n";
+        self.w.write_all(s.as_bytes()).await.unwrap();
+        self.w.flush().await.unwrap();
+    }
+
+    async fn next(&mut self) -> Option<Envelope> {
+        let line = tokio::time::timeout(Duration::from_secs(3), self.lines.next_line())
+            .await
+            .ok()?
+            .ok()??;
+        serde_json::from_str(&line).ok()
+    }
+}
+
+fn caps(os: &str, tags: &[&str]) -> Value {
+    json!({ "os": os, "arch": "x86_64", "tags": tags, "software": {}, "cpu": 4 })
+}
+
+fn is_online(hub: &Shared, id: &str) -> bool {
+    hub.lock()
+        .unwrap()
+        .nodes
+        .get(id)
+        .map(|n| n.online)
+        .unwrap_or(false)
+}
+
+async fn boot() -> (Shared, u16) {
+    nexus_hub::serve("127.0.0.1:0", None).await.unwrap()
+}
+
+#[tokio::test]
+async fn stop_blocks_new_jobs_and_cancels_running() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    // 先派一个跑着的
+    let running = nexus_hub::dispatch(&hub, "tag:wsl", "sleep 100").unwrap();
+    let _ = node.next().await.expect("先收到 dispatch");
+
+    // 急停
+    let n = nexus_hub::stop(&hub);
+    assert_eq!(n, 1);
+    let cancel = node.next().await.expect("应收到 job.cancel");
+    assert_eq!(cancel.kind, "job.cancel");
+    assert_eq!(cancel.corr_id, running);
+
+    // 新任务被拒
+    let err = nexus_hub::dispatch(&hub, "tag:wsl", "ls").unwrap_err();
+    assert!(err.contains("E_STOPPED"), "{err}");
+    assert_eq!(hub.lock().unwrap().jobs[&running].status, "cancelled");
+
+    // 恢复后能派
+    nexus_hub::resume(&hub);
+    let id2 = nexus_hub::dispatch(&hub, "tag:wsl", "ls").unwrap();
+    let env = node.next().await.expect("恢复后应收到新任务");
+    assert_eq!(env.corr_id, id2);
+}
+
+#[tokio::test]
+async fn short_timeout_marks_job_failed() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+    let id = nexus_hub::dispatch_with_timeout(&hub, "tag:wsl", "sleep 100", 0.5).unwrap();
+    let env = node.next().await.expect("应收到任务");
+    assert_eq!(env.payload["timeout_s"], 0.5);
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let s = hub.lock().unwrap();
+    assert_eq!(s.jobs[&id].status, "failed", "超过自己的超时时间应判失败");
+}
+
+#[tokio::test]
+async fn result_artifacts_are_recorded() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+    let id = nexus_hub::dispatch(&hub, "tag:wsl", "screenshot").unwrap();
+    let _ = node.next().await;
+    node.send(Envelope::new(
+        "step.result",
+        &id,
+        json!({ "exit_code": 0, "duration_s": 0.5, "artifacts": ["/tmp/a.png"] }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let s = hub.lock().unwrap();
+    assert_eq!(s.jobs[&id].artifacts, vec!["/tmp/a.png".to_string()]);
+}
+
+#[tokio::test]
+async fn quarantine_blocks_scheduling() {
+    let (hub, port) = boot().await;
+    let _node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    assert!(nexus_hub::quarantine(&hub, "T1", true));
+    let err = nexus_hub::dispatch(&hub, "tag:wsl", "ls").unwrap_err();
+    assert!(err.contains("没有节点满足"), "隔离后不该被选中：{err}");
+
+    assert!(nexus_hub::quarantine(&hub, "T1", false));
+    assert!(nexus_hub::dispatch(&hub, "tag:wsl", "ls").is_ok());
+}
+
+#[tokio::test]
+async fn rename_and_tags_change_matching() {
+    let (hub, port) = boot().await;
+    let _node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    assert!(nexus_hub::rename(&hub, "T1", "客厅那台"));
+    assert_eq!(hub.lock().unwrap().nodes["T1"].name, "客厅那台");
+
+    assert!(nexus_hub::set_tags(&hub, "T1", vec!["rpi".into()]));
+    assert!(nexus_hub::dispatch(&hub, "tag:rpi", "ls").is_ok());
+    assert!(nexus_hub::dispatch(&hub, "tag:wsl", "ls").is_err(), "旧标签应该不匹配了");
+}
+
+#[tokio::test]
+async fn enroll_with_valid_code_registers_hostname() {
+    let (hub, port) = boot().await;
+    let code = nexus_hub::new_code(&hub);
+    assert_eq!(code.len(), 8);
+
+    let _node = FakeNode::enroll(port, "Pi-4b", &code, caps("linux", &["rpi"]))
+        .await
+        .expect("有效配对码应该被接受");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = hub.lock().unwrap();
+    assert!(s.nodes.contains_key("PI-4B"), "节点应按主机名注册");
+    assert!(s.codes.is_empty(), "配对码用过就该失效");
+}
+
+#[tokio::test]
+async fn enroll_with_bad_code_is_rejected() {
+    let (hub, port) = boot().await;
+    let _ = nexus_hub::new_code(&hub);
+    let node = FakeNode::enroll(port, "evil", "BADCODE1", caps("linux", &[])).await;
+    assert!(node.is_none(), "错误配对码不该拿到 welcome");
+    assert!(hub.lock().unwrap().nodes.is_empty());
+}
+
+#[tokio::test]
+async fn registration_dispatch_and_result() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    {
+        let s = hub.lock().unwrap();
+        assert_eq!(s.nodes["T1"].caps.os, "linux");
+        assert!(s.nodes["T1"].online);
+    }
+
+    let id = nexus_hub::dispatch(&hub, "tag:wsl", "uname -a").expect("应该能派出去");
+    let env = node.next().await.expect("节点应该收到分派");
+    assert_eq!(env.kind, "job.dispatch");
+    assert_eq!(env.corr_id, id);
+    assert_eq!(env.payload["cmd"], "uname -a");
+
+    node.send(Envelope::new("step.stdout", &id, json!({ "line": "Linux" })))
+        .await;
+    node.send(Envelope::new(
+        "step.result",
+        &id,
+        json!({ "exit_code": 0, "duration_s": 0.02 }),
+    ))
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let s = hub.lock().unwrap();
+    let job = &s.jobs[&id];
+    assert_eq!(job.status, "ok");
+    assert_eq!(job.lines, vec!["Linux".to_string()]);
+    assert_eq!(job.node, "T1");
+}
+
+#[tokio::test]
+async fn push_file_reaches_node_and_records_result() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let id = nexus_hub::push_file(&hub, "tag:wsl", "/tmp/x.txt", "你好".as_bytes()).unwrap();
+    let env = node.next().await.expect("节点应收到 file.push");
+    assert_eq!(env.kind, "file.push");
+    assert_eq!(env.corr_id, id);
+    assert_eq!(env.payload["path"], "/tmp/x.txt");
+    let sent = B64.decode(env.payload["data_b64"].as_str().unwrap()).unwrap();
+    assert_eq!(sent, "你好".as_bytes());
+
+    node.send(Envelope::new(
+        "file.result",
+        &id,
+        json!({ "ok": true, "bytes": 6 }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let s = hub.lock().unwrap();
+    assert_eq!(s.files[&id].status, "ok");
+    assert_eq!(s.files[&id].bytes, 6);
+}
+
+#[tokio::test]
+async fn pull_file_returns_content() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let id = nexus_hub::pull_file(&hub, "tag:wsl", "/etc/hostname", 1024).unwrap();
+    let env = node.next().await.expect("节点应收到 file.pull");
+    assert_eq!(env.kind, "file.pull");
+    assert_eq!(env.payload["max_bytes"], 1024);
+
+    node.send(Envelope::new(
+        "file.result",
+        &id,
+        json!({ "ok": true, "bytes": 5, "name": "/etc/hostname", "data_b64": B64.encode(b"hello") }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let s = hub.lock().unwrap();
+    assert_eq!(s.files[&id].status, "ok");
+    assert_eq!(B64.decode(&s.files[&id].data_b64).unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn l2_command_waits_for_confirmation() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let ticket = nexus_hub::dispatch_checked(&hub, "tag:wsl", "rm -rf build/").unwrap();
+    assert!(ticket.pending, "L2 应该挂起等确认");
+
+    // 挂起时节点不该收到任何东西
+    assert!(node.next().await.is_none());
+    {
+        let s = hub.lock().unwrap();
+        assert_eq!(s.jobs[&ticket.id].status, "pending");
+    }
+
+    // 确认后才下发
+    nexus_hub::confirm(&hub, &ticket.id).unwrap();
+    let env = node.next().await.expect("确认后应收到任务");
+    assert_eq!(env.kind, "job.dispatch");
+    assert_eq!(env.corr_id, ticket.id);
+    assert_eq!(hub.lock().unwrap().jobs[&ticket.id].status, "running");
+}
+
+#[tokio::test]
+async fn l2_command_can_be_rejected() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let ticket = nexus_hub::dispatch_checked(&hub, "tag:wsl", "systemctl stop nginx").unwrap();
+    assert!(ticket.pending);
+    assert!(nexus_hub::reject(&hub, &ticket.id));
+    assert!(node.next().await.is_none(), "被拒绝的任务不该下发");
+    assert_eq!(hub.lock().unwrap().jobs[&ticket.id].status, "cancelled");
+}
+
+#[tokio::test]
+async fn l0_command_runs_without_confirmation() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+    let ticket = nexus_hub::dispatch_checked(&hub, "tag:wsl", "ls -la").unwrap();
+    assert!(!ticket.pending);
+    let env = node.next().await.expect("L0 应该直接下发");
+    assert_eq!(env.kind, "job.dispatch");
+}
+
+#[tokio::test]
+async fn dangerous_command_is_blocked_before_dispatch() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    let err = nexus_hub::dispatch(&hub, "tag:wsl", "rm -rf /").unwrap_err();
+    assert!(err.contains("E_POLICY_301"), "应被策略拦截：{err}");
+
+    // 没有派出去，节点不该收到任何东西
+    assert!(node.next().await.is_none(), "被拦截的命令不该下发");
+    assert!(hub.lock().unwrap().jobs.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_running_job_notifies_node() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+    let id = nexus_hub::dispatch(&hub, "tag:wsl", "sleep 100").unwrap();
+
+    let first = node.next().await.expect("应收到 job.dispatch");
+    assert_eq!(first.kind, "job.dispatch");
+
+    assert!(nexus_hub::cancel(&hub, &id));
+    let cancel = node.next().await.expect("应收到 job.cancel");
+    assert_eq!(cancel.kind, "job.cancel");
+    assert_eq!(cancel.corr_id, id);
+
+    // 被取消之后，晚到的 result 不许把状态改回去
+    node.send(Envelope::new(
+        "step.result",
+        &id,
+        json!({ "exit_code": 1, "duration_s": 1.0 }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let s = hub.lock().unwrap();
+    assert_eq!(s.jobs[&id].status, "cancelled");
+}
+
+#[tokio::test]
+async fn cancel_finished_job_is_noop() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+    let id = nexus_hub::dispatch(&hub, "tag:wsl", "true").unwrap();
+    let _ = node.next().await;
+    node.send(Envelope::new(
+        "step.result",
+        &id,
+        json!({ "exit_code": 0, "duration_s": 0.01 }),
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    assert!(!nexus_hub::cancel(&hub, &id), "结束了就不该再取消");
+}
+
+#[tokio::test]
+async fn unmatched_expression_is_refused() {
+    let (hub, port) = boot().await;
+    let _node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+    let err = nexus_hub::dispatch(&hub, "tag:rpi", "ls").unwrap_err();
+    assert!(err.contains("没有节点"), "错误信息要能看懂：{err}");
+}
+
+#[tokio::test]
+async fn silent_node_goes_offline_on_heartbeat_timeout() {
+    let (hub, port) = boot().await;
+    let _node = FakeNode::connect(port, "T1", caps("linux", &[])).await;
+    assert!(is_online(&hub, "T1"));
+
+    tokio::time::sleep(Duration::from_secs_f64(nexus_hub::OFFLINE_AFTER + 1.0)).await;
+    assert!(!is_online(&hub, "T1"), "心跳停了就应判离线");
+}
+
+#[tokio::test]
+async fn reconnect_supersedes_old_connection() {
+    let (hub, port) = boot().await;
+    let old = FakeNode::connect(port, "T1", caps("linux", &[])).await;
+    let mut fresh = FakeNode::connect(port, "T1", caps("linux", &[])).await;
+
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(is_online(&hub, "T1"), "旧连接断开不应把新连接判离线");
+
+    fresh
+        .send(Envelope::new("node.heartbeat", "", json!({ "load": 0.2 })))
+        .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(is_online(&hub, "T1"));
+}
+
+#[tokio::test]
+async fn closed_connection_goes_offline_immediately() {
+    let (hub, port) = boot().await;
+    let node = FakeNode::connect(port, "T1", caps("linux", &[])).await;
+    drop(node);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!is_online(&hub, "T1"), "连接断了就应判离线");
+}
+
+
+
+
+
+
+
+
+
+
+
