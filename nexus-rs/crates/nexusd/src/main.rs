@@ -151,6 +151,7 @@ fn nodes_json(app: &App) -> Vec<Value> {
                 "os": n.caps.os,
                 "arch": n.caps.arch,
                 "tags": n.caps.tags,
+                "software": n.caps.software,
                 "status": if n.online { "online" } else { "offline" },
                 "load": n.load,
                 "commands": ["shell"],
@@ -1776,6 +1777,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 

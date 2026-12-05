@@ -269,6 +269,73 @@ Write-Output ("key {0}" -f $Key)
     }
 }
 
+/// 列出已装软件（按需执行，启动时不跑：Windows 查注册表很慢）。
+async fn list_software(tx: mpsc::UnboundedSender<String>, cid: String) {
+    let t0 = Instant::now();
+    let mut command = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell");
+        c.args([
+            "-NoProfile",
+            "-Command",
+            "Get-ItemProperty HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\* | Where-Object { $_.DisplayName } | Sort-Object DisplayName | Select-Object -First 120 | ForEach-Object { $_.DisplayName + '  ' + $_.DisplayVersion }",
+        ]);
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.arg("-c")
+            .arg("(dpkg-query -W -f='${Package} ${Version}\\n' 2>/dev/null || rpm -qa 2>/dev/null) | sort | head -150");
+        c
+    };
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::piped());
+
+    match command.output().await {
+        Ok(o) => {
+            let mut n = 0;
+            for l in String::from_utf8_lossy(&o.stdout).lines() {
+                if l.trim().is_empty() {
+                    continue;
+                }
+                n += 1;
+                if n <= 150 {
+                    let _ = tx.send(line(&Envelope::new("step.stdout", &cid, json!({ "line": l }))));
+                }
+            }
+            if n == 0 {
+                let _ = tx.send(line(&Envelope::new(
+                    "step.stdout",
+                    &cid,
+                    json!({ "line": "没查到已装软件（dpkg/rpm 都没有？）" }),
+                )));
+            } else {
+                let _ = tx.send(line(&Envelope::new(
+                    "step.stdout",
+                    &cid,
+                    json!({ "line": format!("共 {n} 条（最多显示 150 条）") }),
+                )));
+            }
+            let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+            let _ = tx.send(line(&Envelope::new(
+                "step.result",
+                &cid,
+                json!({ "exit_code": 0, "duration_s": dur, "artifacts": [] }),
+            )));
+        }
+        Err(e) => {
+            let _ = tx.send(line(&Envelope::new(
+                "step.stdout",
+                &cid,
+                json!({ "line": format!("列软件失败：{e}") }),
+            )));
+            let _ = tx.send(line(&Envelope::new(
+                "step.result",
+                &cid,
+                json!({ "exit_code": -1, "duration_s": 0.0, "artifacts": [] }),
+            )));
+        }
+    }
+}
+
 /// 列出有可见窗口的进程（Windows）/ wmctrl 列表（Linux）。
 async fn list_windows(tx: mpsc::UnboundedSender<String>, cid: String) {
     let t0 = Instant::now();
@@ -424,9 +491,9 @@ impl Agent {
             "os": self.os,
             "arch": self.arch,
             "tags": self.tags,
-            "software": {},
+            "software": probe_software(),
             "cpu": 0,
-            "commands": ["shell"],
+            "commands": ["shell", "screenshot", "windows", "click", "type", "sw"],
         });
         let hello = match &self.code {
             Some(code) => Envelope::new(
@@ -562,6 +629,10 @@ async fn exec(
         list_windows(tx, cid).await;
         return;
     }
+    if cmd.trim().eq_ignore_ascii_case("sw") || cmd.trim() == "软件" {
+        list_software(tx, cid).await;
+        return;
+    }
     {
         let c = cmd.trim();
         let lower = c.to_lowercase();
@@ -632,6 +703,52 @@ async fn exec(
 }
 
 
+/// 从命令输出里抠版本号。
+///
+/// 各家输出五花八门：`Python 3.12.3`、`v22.1.0`、`git version 2.43.0`、
+/// `Docker version 27.0.3, build ...`。统一抠出第一段像版本号的数字。
+fn parse_version(raw: &str) -> Option<String> {
+    for token in raw.split_whitespace() {
+        let t = token.trim_start_matches('v');
+        let core = t.split(|c: char| c == ',' || c == '-').next().unwrap_or("");
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() >= 2
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Some(core.to_string());
+        }
+    }
+    None
+}
+
+/// 启动时探测几个常见运行时/工具。只跑很快的命令，找不到就跳过。
+fn probe_software() -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let probes: [(&str, [&str; 1]); 5] = [
+        ("python3", ["--version"]),
+        ("python", ["--version"]),
+        ("node", ["-v"]),
+        ("git", ["--version"]),
+        ("docker", ["--version"]),
+    ];
+    for (bin, args) in probes {
+        if let Ok(o) = std::process::Command::new(bin).args(args).output() {
+            let text = String::from_utf8_lossy(&o.stdout).to_string()
+                + &String::from_utf8_lossy(&o.stderr);
+            if let Some(v) = parse_version(&text) {
+                out.entry(bin.to_string()).or_insert(v);
+            }
+        }
+    }
+    // python 和 python3 通常指向同一个解释器，只留一条
+    if out.contains_key("python3") {
+        out.remove("python");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +760,19 @@ mod tests {
         let _ = std::fs::create_dir_all(&p);
         p.push(name);
         p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn version_strings_are_parsed_from_noise() {
+        assert_eq!(parse_version("Python 3.12.3").unwrap(), "3.12.3");
+        assert_eq!(parse_version("v22.1.0").unwrap(), "22.1.0");
+        assert_eq!(parse_version("git version 2.43.0").unwrap(), "2.43.0");
+        assert_eq!(
+            parse_version("Docker version 27.0.3, build 7d4bcd8").unwrap(),
+            "27.0.3"
+        );
+        assert!(parse_version("command not found").is_none());
+        assert!(parse_version("").is_none());
     }
 
     #[test]
@@ -669,6 +799,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+
+
 
 
 
