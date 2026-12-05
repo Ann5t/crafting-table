@@ -453,6 +453,20 @@ $('#drawer').onclick = () => {
 $('#scrim').onclick = closeDrawer;
 $('#banner').onclick = toggleStop;
 
+/* 键盘：Esc 收起浮层，Ctrl/Cmd+K 直接跳到输入框 */
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') {
+    closePane();
+    closeDrawer();
+    return;
+  }
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'k') {
+    ev.preventDefault();
+    const box = $('#text');
+    if (box) box.focus();
+  }
+});
+
 /* 抽屉里的面板入口：点一下把右栏拉成全屏（窄屏才这么做） */
 document.querySelectorAll('.pane-btn').forEach((b) => {
   b.onclick = () => openPane(b.dataset.tab);

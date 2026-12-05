@@ -441,3 +441,12 @@ kbd{font-family:var(--mono);font-size:9.5px;color:var(--faint);border:1px solid 
   font-family:var(--mono);font-size:9px;padding:1px 6px;border-radius:3px;cursor:pointer;
 }
 .fb:hover{color:var(--dim);border-color:#3B424B}
+/* 键盘可达性：默认去掉 outline 的元素，用键盘操作时要看得见焦点 */
+button:focus-visible,
+.pane-btn:focus-visible,
+.rail button:focus-visible,
+.tab:focus-visible,
+select:focus-visible {
+  outline: 1px solid rgba(88,166,255,.55);
+  outline-offset: 1px;
+}
