@@ -88,6 +88,8 @@ pub struct Job {
     pub max_retries: u32,
     /// 派发时带的环境变量，重试时沿用
     pub env: Map<String, Value>,
+    /// 重启时被标成失败的（节点还可能补报）
+    pub lost: bool,
 }
 
 /// 重试需要带上的现场：命令、去哪台、第几次、预算、幂等键、超时、环境变量
@@ -198,6 +200,7 @@ pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Sh
             );
             // 重启后没人还在跑：running → failed，pending → cancelled
             let status = reconcile_restored(&rec.status).to_string();
+            let lost = status != rec.status && status == "failed";
             let mut lines = rec.lines.clone();
             if status != rec.status {
                 lines.push(format!(
@@ -213,6 +216,7 @@ pub async fn serve(bind: &str, store: Option<Arc<Store>>) -> std::io::Result<(Sh
                     cmd: rec.cmd,
                     node: rec.node,
                     status,
+                    lost,
                     lines,
                     artifacts: rec.artifacts,
                     outputs: Map::new(),
@@ -519,7 +523,14 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                     .and_then(|v| v.as_f64())
                     .unwrap_or_else(|| (now() - j.started * 1.0).max(0.0));
                 j.duration = Some((dur * 100.0).round() / 100.0);
+                let was_lost = j.lost;
+                j.lost = false;
                 j.status = if ok { "ok" } else { "failed" }.to_string();
+                if was_lost {
+                    j.lines.push(
+                        "（节点重启后补报了结果，状态已按实际结果更新）".to_string(),
+                    );
+                }
                 if let Some(arr) = env.payload.get("artifacts").and_then(|v| v.as_array()) {
                     j.artifacts = arr
                         .iter()
@@ -573,6 +584,7 @@ fn handle_msg(state: &Shared, node_id: &str, conn_id: u64, env: Envelope) {
                 attempt: attempt + 1,
                 max_retries: max,
                 env: env_map,
+                lost: false,
             },
         );
         println!("[hub] {new_id} 重试（{}/{}）", attempt + 1, max);
@@ -783,6 +795,7 @@ fn insert_job(s: &mut State, expr: &str, cmd: &str, node: &str, status: &str) ->
             attempt: 0,
             max_retries: 0,
             env: Map::new(),
+            lost: false,
         },
     );
     id
@@ -1102,6 +1115,7 @@ pub fn dispatch_ex(
             outputs: Map::new(),
             timeout: timeout_s,
             duration: None,
+            lost: false,
             started: now(),
             idem: nexus_retry::normalize_key(idem).unwrap_or_default(),
             attempt: 0,
