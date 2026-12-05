@@ -207,11 +207,22 @@ fn extract_cmd(t: &str) -> Option<String> {
     None
 }
 
-fn resolve(t: &str) -> String {
+fn resolve(app: &Arc<App>, t: &str) -> String {
     let l = t.to_lowercase();
+    // 先看有没有直接点名某台机器（id 或显示名），优先级最高
+    {
+        let s = app.hub.lock().expect("hub");
+        for n in s.nodes.values() {
+            let id = n.id.to_lowercase();
+            let name = n.name.to_lowercase();
+            if (!id.is_empty() && l.contains(&id)) || (!name.is_empty() && name != id && l.contains(&name)) {
+                return format!("node:{}", n.id);
+            }
+        }
+    }
     if l.contains("wsl") {
         "tag:wsl".to_string()
-    } else if l.contains("树莓") || l.contains("rpi") || l.contains("pi ") {
+    } else if l.contains("树莓") || l.contains("rpi") {
         "tag:rpi".to_string()
     } else if l.contains("手机") || l.contains("android") {
         "os=android".to_string()
@@ -369,7 +380,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
         if cmd.is_empty() {
             return ("$ 后面写命令。".to_string(), None);
         }
-        let expr = resolve(t);
+        let expr = resolve(app, t);
         return match nexus_hub::dispatch_full(&app.hub, &expr, cmd, 600.0, idem, 0) {
             Ok(id) => {
                 app.audit("dispatch", cmd, true, format!("{id} via $"));
@@ -453,7 +464,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
             Err(e) => return (format!("cron 不对：{e}"), None),
         };
         let cmd = extract_cmd(&tail).unwrap_or_else(|| "echo tick".to_string());
-        let expr = resolve(&tail);
+        let expr = resolve(app, &tail);
         let now = chrono::Local::now().naive_local();
         let next = cron.next_after(now).unwrap_or(now);
         let mut seq = app.sched_seq.lock().expect("seq");
@@ -555,7 +566,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
         None
     };
     if let Some(cmd) = gui_cmd {
-        let expr = resolve(t);
+        let expr = resolve(app, t);
         return match nexus_hub::dispatch_checked(&app.hub, &expr, &cmd) {
             Ok(ticket) => {
                 app.audit("dispatch", &cmd, !ticket.pending, format!("{} gui", ticket.id));
@@ -580,7 +591,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
         extract_cmd(t)
     };
     if let Some(cmd) = maybe_cmd {
-        let expr = resolve(t);
+        let expr = resolve(app, t);
         match nexus_hub::dispatch_checked(&app.hub, &expr, &cmd) {
             Ok(ticket) => {
                 let node = {

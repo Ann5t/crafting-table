@@ -706,6 +706,14 @@ fn ensure_running(s: &State) -> Result<(), String> {
 }
 
 fn pick_node(s: &State, expr: &str) -> Option<(String, mpsc::UnboundedSender<String>)> {
+    // node:<id>：直接点名，不走能力匹配
+    if let Some(id) = expr.strip_prefix("node:") {
+        return s
+            .nodes
+            .values()
+            .find(|n| n.id == id && n.online && !n.quarantined)
+            .map(|n| (n.id.clone(), n.tx.clone()));
+    }
     s.nodes
         .values()
         .find(|n| n.online && !n.quarantined && matches(expr, &n.caps).unwrap_or(false))
@@ -957,6 +965,7 @@ pub fn dispatch_ex(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
 
 
 

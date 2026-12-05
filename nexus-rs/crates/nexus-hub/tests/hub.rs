@@ -158,6 +158,18 @@ async fn kicked_node_is_disconnected_and_cannot_reconnect() {
 }
 
 #[tokio::test]
+async fn dispatch_by_node_id() {
+    let (hub, port) = boot().await;
+    let mut a = FakeNode::connect(port, "AAA", caps("linux", &["x"])).await;
+    let _b = FakeNode::connect(port, "BBB", caps("linux", &["x"])).await;
+
+    // 直接点名 BBB，不该派给 AAA
+    let id = nexus_hub::dispatch(&hub, "node:BBB", "uname -m").unwrap();
+    assert!(a.next().await.is_none(), "AAA 不该收到");
+    assert_eq!(hub.lock().unwrap().jobs[&id].node, "BBB");
+}
+
+#[tokio::test]
 async fn env_is_forwarded_to_the_node() {
     let (hub, port) = boot().await;
     let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
@@ -529,6 +541,7 @@ async fn closed_connection_goes_offline_immediately() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!is_online(&hub, "T1"), "连接断了就应判离线");
 }
+
 
 
 
