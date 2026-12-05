@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::{
     Json, Router,
     response::{IntoResponse, Response},
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{StatusCode, header},
     middleware,
     response::Html,
@@ -518,6 +518,8 @@ fn reply_text(app: &Arc<App>, text: &str) -> (String, Option<Value>) {
 #[derive(Deserialize)]
 struct InMsg {
     text: String,
+    #[serde(default)]
+    attachment: Option<String>,
 }
 
 async fn index() -> Html<&'static str> {
@@ -770,13 +772,27 @@ async fn cancel(State(app): State<Arc<App>>, Json(req): Json<CancelReq>) -> Json
 
 async fn message(State(app): State<Arc<App>>, Json(m): Json<InMsg>) -> Json<Value> {
     let text = m.text.trim().to_string();
-    if text.is_empty() {
+    let attach = m.attachment.unwrap_or_default().trim().to_string();
+    if text.is_empty() && attach.is_empty() {
         return Json(json!({ "reply": "说点什么。" }));
     }
-    let user_item = json!({ "kind": "msg", "role": "user", "text": text, "ts": now() });
+    let user_item = if attach.is_empty() {
+        json!({ "kind": "msg", "role": "user", "text": text, "ts": now() })
+    } else {
+        json!({ "kind": "msg", "role": "user", "text": text, "attachment": attach, "ts": now() })
+    };
     app.thread.lock().expect("thread").push(user_item.clone());
 
-    let (reply, job) = reply_text(&app, &text);
+    // 带图的消息不走"命令解析"：图到了，就当聊天处理
+    let (reply, job) = if attach.is_empty() {
+        reply_text(&app, &text)
+    } else {
+        let name = attach.rsplit('/').next().unwrap_or(&attach).to_string();
+        (
+            format!("收到图片 {name}（已存为 {attach}）。视觉理解还没接，先留着。"),
+            None,
+        )
+    };
     let bot_item = json!({ "kind": "msg", "role": "bot", "text": reply, "ts": now() });
     let job_item = job.as_ref().map(|j| json!({ "kind": "job", "id": j["id"] }));
 
@@ -910,6 +926,59 @@ async fn api_trend(
         })
         .collect();
     Json(json!({ "items": items, "text": text, "hours": hours }))
+}
+
+#[derive(Deserialize)]
+struct UploadQuery {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn uploads_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("NEXUS_UPLOADS").unwrap_or_else(|_| "uploads".to_string()))
+}
+
+async fn api_upload(
+    State(app): State<Arc<App>>,
+    axum::extract::Query(q): axum::extract::Query<UploadQuery>,
+    body: axum::body::Bytes,
+) -> Json<Value> {
+    let kind = match nexus_attach::check(&body) {
+        Ok(k) => k,
+        Err(e) => return Json(json!({ "ok": false, "error": e.0 })),
+    };
+    let stem = q.name.unwrap_or_else(|| format!("img-{}", now() as u64));
+    let name = nexus_attach::safe_name(&stem, kind.ext());
+    let dir = uploads_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Json(json!({ "ok": false, "error": "建不了上传目录" }));
+    }
+    if std::fs::write(dir.join(&name), &body).is_err() {
+        return Json(json!({ "ok": false, "error": "写文件失败" }));
+    }
+    app.audit("upload", &name, true, format!("{}B", body.len()));
+    Json(json!({
+        "ok": true, "name": name, "url": format!("/uploads/{name}"),
+        "bytes": body.len(), "mime": kind.mime(),
+    }))
+}
+
+async fn serve_upload(Path(name): Path<String>) -> Response {
+    // 只允许纯文件名：挡掉路径穿越
+    let bad = name.contains('/') || name.contains('\\') || name.contains("..");
+    if bad {
+        return (axum::http::StatusCode::BAD_REQUEST, "bad name").into_response();
+    }
+    let dir = uploads_dir();
+    match std::fs::read(dir.join(&name)) {
+        Ok(bytes) => {
+            let mime = nexus_attach::sniff(&bytes)
+                .map(|k| k.mime())
+                .unwrap_or("application/octet-stream");
+            ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => (axum::http::StatusCode::NOT_FOUND, "not found").into_response(),
+    }
 }
 
 async fn api_audit(
@@ -1435,6 +1504,11 @@ async fn main() {
         .route("/api/devices/{id}/quarantine", post(device_quarantine))
         .route("/api/metrics", get(api_metrics))
         .route("/api/search", get(api_search))
+        .route(
+            "/api/upload",
+            post(api_upload).layer(DefaultBodyLimit::max(nexus_attach::MAX_BYTES + 4096)),
+        )
+        .route("/uploads/{name}", get(serve_upload))
         .route("/api/audit", get(api_audit))
         .route("/api/trend", get(api_trend))
         .route("/api/stop", post(api_stop))
@@ -1464,6 +1538,10 @@ async fn main() {
     println!("\n  nexusd v0.4  →  http://{addr}/?token={token}\n  hub :{hub_port}  db {db}\n");
     axum::serve(listener, router).await.expect("server");
 }
+
+
+
+
 
 
 

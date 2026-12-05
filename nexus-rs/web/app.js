@@ -88,13 +88,14 @@ function emptyState() {
   thread.appendChild(d);
 }
 
-function addMsg(role, text, ts) {
+function addMsg(role, text, ts, attachment) {
   const e = $('#empty');
   if (e) e.remove();
   const d = document.createElement('div');
   d.className = `msg ${role}`;
+  const img = attachment ? `<img class="msg-img" src="${esc(attachment)}" alt="附件">` : '';
   d.innerHTML = `<div class="msg-role">${role === 'user' ? '你' : 'nexus'} · ${hhmmss(ts)}</div>
-                 <div class="msg-body">${esc(text)}</div>`;
+                 <div class="msg-body">${esc(text)}${img}</div>`;
   thread.appendChild(d);
   scrollDown();
 }
@@ -229,7 +230,7 @@ async function tick() {
     const byId = new Map(s.jobs.map(j => [j.id, j]));
     for (let i = shownThread; i < s.thread.length; i++) {
       const it = s.thread[i];
-      if (it.kind === 'msg') addMsg(it.role, it.text, it.ts);
+      if (it.kind === 'msg') addMsg(it.role, it.text, it.ts, it.attachment);
       else if (it.kind === 'job' && byId.has(it.id)) upsertJob(byId.get(it.id));
     }
     shownThread = s.thread.length;
@@ -403,6 +404,28 @@ async function send(text) {
   }
 }
 
+const attachInput = $('#attach-input');
+$('#attach').onclick = () => attachInput.click();
+attachInput.onchange = async () => {
+  const f = attachInput.files[0];
+  if (!f) return;
+  try {
+    const r = await api('/api/upload?name=' + encodeURIComponent(f.name.replace(/\\.[^.]+$/, '')), {
+      method: 'POST',
+      headers: { 'Content-Type': f.type || 'application/octet-stream' },
+      body: f,
+    });
+    const j = await r.json();
+    if (!j.ok) { addMsg('bot', '图片没传上去：' + (j.error || '未知原因')); return; }
+    await jsend('/api/message', { text: '', attachment: j.url });
+    await tick();
+  } catch (e) {
+    addMsg('bot', '上传出错：' + e.message);
+  } finally {
+    attachInput.value = '';
+  }
+};
+
 input.addEventListener('keydown', (ev) => {
   if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); send(input.value); }
 });
@@ -527,6 +550,7 @@ $('#search').addEventListener('keydown', (ev) => {
     if (q) { send('搜 ' + q); ev.target.value = ''; }
   }
 });
+
 
 
 

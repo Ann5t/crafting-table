@@ -357,3 +357,11 @@ kbd{font-family:var(--mono);font-size:9.5px;color:var(--faint);border:1px solid 
   font-family:var(--mono);font-size:10.5px;line-height:1.7;color:#8B949E;white-space:pre;overflow:auto;
 }
 .trend:empty{display:none}
+
+/* 附件 */
+.attach{
+  border:1px solid var(--line2);background:#0C0E11;color:var(--dim);
+  font-family:var(--mono);font-size:13px;line-height:1;padding:4px 8px;border-radius:4px;cursor:pointer;
+}
+.attach:hover{color:var(--text);border-color:#3B424B}
+.msg-img{max-width:320px;max-height:220px;border:1px solid var(--line);border-radius:4px;margin-top:6px;display:block}
