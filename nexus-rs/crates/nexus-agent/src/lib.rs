@@ -710,7 +710,7 @@ async fn exec(
 fn parse_version(raw: &str) -> Option<String> {
     for token in raw.split_whitespace() {
         let t = token.trim_start_matches('v');
-        let core = t.split(|c: char| c == ',' || c == '-').next().unwrap_or("");
+        let core = t.split([',', '-']).next().unwrap_or("");
         let parts: Vec<&str> = core.split('.').collect();
         if parts.len() >= 2
             && parts
@@ -799,6 +799,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
 
 
 
