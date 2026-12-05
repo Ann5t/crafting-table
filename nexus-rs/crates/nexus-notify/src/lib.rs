@@ -103,6 +103,39 @@ impl Budget {
     }
 }
 
+/// 攒下来的通知：超预算的先存着，下次简报一起说，而不是直接丢掉。
+#[derive(Debug, Default)]
+pub struct Backlog {
+    items: Vec<String>,
+    cap: usize,
+}
+
+impl Backlog {
+    pub fn new(cap: usize) -> Self {
+        Self { items: Vec::new(), cap: cap.max(1) }
+    }
+
+    pub fn push(&mut self, title: &str) {
+        if self.items.len() == self.cap {
+            self.items.remove(0);
+        }
+        self.items.push(title.to_string());
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// 取走全部（通常是在生成简报时）。
+    pub fn take(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.items)
+    }
+}
+
 /// 免打扰：22:00–07:00 之间，非失败类通知先压着。
 pub fn in_quiet_hours(hour: u32) -> bool {
     !(7..22).contains(&hour)
@@ -165,11 +198,24 @@ mod tests {
     }
 
     #[test]
+    fn backlog_keeps_the_newest_and_can_be_flushed() {
+        let mut b = Backlog::new(3);
+        for i in 0..5 {
+            b.push(&format!("n{i}"));
+        }
+        assert_eq!(b.len(), 3);
+        let all = b.take();
+        assert_eq!(all, vec!["n2", "n3", "n4"], "留下的应该是最新的三条");
+        assert!(b.is_empty(), "取走后要清空");
+    }
+
+    #[test]
     fn quiet_hours_only_let_failures_through() {
         assert!(allowed_in_quiet("任务失败"));
         assert!(allowed_in_quiet("节点离线"));
         assert!(!allowed_in_quiet("值班简报"));
     }
 }
+
 
 

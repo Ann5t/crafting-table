@@ -23,7 +23,7 @@ use nexus_script::{default_shell, render as render_script};
 use nexus_audit::{Entry, Log as AuditLog};
 use nexus_trend::{JobRow, bucketize, render as render_trend};
 use nexus_cron::Cron;
-use nexus_notify::{Budget, Deduper, Notice};
+use nexus_notify::{Backlog, Budget, Deduper, Notice};
 use base64::engine::general_purpose::STANDARD as B64;
 use nexus_hub::Shared;
 use nexus_memory::{Memory, Meta};
@@ -60,6 +60,7 @@ struct App {
     /// 待确认的自动沉淀
     pending_memory: Mutex<Option<String>>,
     budget: Mutex<Budget>,
+    backlog: Mutex<Backlog>,
     sched_seq: Mutex<u32>,
     thread: Mutex<Vec<Value>>,
     token: String,
@@ -812,9 +813,25 @@ fn brief_value(app: &App) -> Value {
     let jobs = app.store.as_ref().map(|s| s.load_jobs()).unwrap_or_default();
     let mems = app.mem.list();
     let b = nexus_duty::build(now(), &jobs, &mems);
+    let mut lines = b.lines.clone();
+    // 把超预算压下来的提醒带进简报
+    let suppressed: Vec<String> = app
+        .backlog
+        .lock()
+        .map(|mut b| b.take())
+        .unwrap_or_default();
+    if !suppressed.is_empty() {
+        let shown = suppressed.iter().take(5).cloned().collect::<Vec<_>>().join("、");
+        let more = if suppressed.len() > 5 {
+            format!(" 等 {} 条", suppressed.len())
+        } else {
+            String::new()
+        };
+        lines.push(format!("另有 {} 条被压下的提醒：{shown}{more}", suppressed.len()));
+    }
     json!({
         "title": b.title,
-        "lines": b.lines,
+        "lines": lines,
         "stats": {
             "total": b.stats.total, "ok": b.stats.ok, "failed": b.stats.failed,
             "cancelled": b.stats.cancelled, "running": b.stats.running,
@@ -1581,6 +1598,10 @@ impl App {
         let critical = nexus_notify::allowed_in_quiet(&n.title);
         let can = self.budget.lock().map(|mut b| b.can_send(n.ts)).unwrap_or(true);
         if !critical && !can {
+            // 超预算不丢：攒着，下次简报里一起说
+            if let Ok(mut b) = self.backlog.lock() {
+                b.push(&n.title);
+            }
             return;
         }
         if let Ok(mut b) = self.budget.lock() {
@@ -1639,7 +1660,9 @@ fn spawn_schedules(app: Arc<App>) {
                                 .join("\n")
                         })
                         .unwrap_or_default();
-                    app.push_notice(Notice::brief(&text, nexus_hub::now()), &format!("brief:{id}"));
+                    // 每次简报都是不同的消息：去重键带上分钟，不然同一分钟内只会推一次
+                    let key = format!("brief:{id}:{}", (nexus_hub::now() / 60.0) as u64);
+                    app.push_notice(Notice::brief(&text, nexus_hub::now()), &key);
                     app.audit("brief.push", &format!("#{id}"), true, "");
                     continue;
                 }
@@ -1808,6 +1831,7 @@ async fn main() {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(20),
         )),
+        backlog: Mutex::new(Backlog::new(50)),
         sched_seq: Mutex::new(0),
         thread: Mutex::new(restored),
         token: token.clone(),
@@ -1873,6 +1897,10 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
+
+
 
 
 
