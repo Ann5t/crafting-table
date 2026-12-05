@@ -39,6 +39,12 @@ jobs:
           grep -q "已恢复" e2e.txt
           grep -q "审计条数：4" e2e.txt
           grep -q "\[已抹除\]" memory/global.md
+
+          echo "--- 并发压测（10 个任务不应串台）---"
+          cp "$GITHUB_WORKSPACE/app/load_test.py" .
+          python3 load_test.py http://127.0.0.1:8091 nexus.token 10 | tee load.txt
+          grep -q "PASS" load.txt
+
           echo "全部断言通过"
       - uses: actions/upload-artifact@v4
         if: always()
@@ -47,3 +53,4 @@ jobs:
           path: |
             /tmp/e2e/e2e.txt
             /tmp/e2e/run.log
+            /tmp/e2e/load.txt
