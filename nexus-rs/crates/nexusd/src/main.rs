@@ -282,6 +282,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
     ) {
             Ok(id) => {
                 app.job_adapters.lock().expect("ja").insert(id.clone(), a.id.clone());
+                app.audit("dispatch.adapter", &a.id, true, id.clone());
                 return (
                     format!("好，用适配器 {} 跑了（{id}）。", a.id),
                     Some(json!({ "id": id })),
@@ -515,6 +516,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
 
     if t.contains("急停") || t.contains("全停") {
         let n = nexus_hub::stop(&app.hub);
+        app.audit("stop", "hub", true, format!("cancelled={n}"));
         return (
             format!("已急停：取消 {n} 条在跑的任务，新任务一律拒绝。说「恢复」继续。"),
             None,
@@ -523,6 +525,7 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
 
     if t.trim() == "恢复" || t.trim() == "恢复运行" {
         let was = nexus_hub::resume(&app.hub);
+        app.audit("resume", "hub", true, format!("was_stopped={was}"));
         return (
             if was { "已恢复，可以继续派任务了。" } else { "本来就没停。" }.to_string(),
             None,
@@ -1717,6 +1720,7 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
 
 
 
