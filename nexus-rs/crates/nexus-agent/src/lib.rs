@@ -814,6 +814,11 @@ impl Agent {
         let _ = tx.send(line(&hello));
         // 上次进程被落下还在跑的，接上
         reattach(tx.clone()).await;
+        // 顺手清掉 7 天前的日志（记账文件不动）
+        let n = prune_jobs(7.0 * 86400.0);
+        if n > 0 {
+            eprintln!("[agent] 清理了 {n} 个过期任务日志");
+        }
 
         // 心跳
         let hb_tx = tx.clone();
@@ -1084,6 +1089,35 @@ fn now_secs() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+/// 清理老日志：任务日志和记账文件不该无限增长。
+fn prune_jobs(max_age_secs: f64) -> usize {
+    let mut removed = 0;
+    let Ok(rd) = std::fs::read_dir(jobs_dir()) else {
+        return 0;
+    };
+    let now = now_secs();
+    for e in rd.flatten() {
+        let path = e.path();
+        let Ok(meta) = e.metadata() else { continue };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let age = now
+            - modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(now);
+        // 只动 .log / .part 一类，绝不碰还在跑的任务的 .json 记账
+        let is_json = path.extension().and_then(|x| x.to_str()) == Some("json");
+        if !is_json && age > max_age_secs {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// 进程还活着吗？（Linux 看 /proc，Windows 用 tasklist）
@@ -1735,6 +1769,25 @@ mod log_tests {
         assert_eq!(v["payload"]["line"], "hello");
         assert!(rx.try_recv().is_err(), "退出码标记不该展示给用户");
         assert_eq!(read_exit_code(&id), 7, "但重连时要能读出来");
+    }
+
+    #[test]
+    fn prune_removes_old_logs_but_keeps_journals() {
+        let id = job("prune");
+        let log = log_path(&id);
+        std::fs::write(&log, "old\n").unwrap();
+        save_journal(&id, 1, "x", 0);
+
+        // 把日志的修改时间改到 10 天前
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
+        let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        f.set_modified(old).unwrap();
+
+        let removed = prune_jobs(7.0 * 86400.0);
+        assert!(removed >= 1, "应当清掉过期日志");
+        assert!(!log.exists(), "老日志该没了");
+        assert!(journal_path(&id).exists(), "记账文件不能动");
+        let _ = std::fs::remove_file(journal_path(&id));
     }
 
     #[test]
