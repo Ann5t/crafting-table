@@ -598,6 +598,27 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
         );
     }
 
+    // 「说 xxx」→ 派一个 speak 到节点（语音播报）
+    if t == "说" || t.starts_with("说 ") || t.starts_with("说：") || t.starts_with("说:") {
+        let text = t
+            .trim_start_matches('说')
+            .trim_start_matches([' ', '：', ':'])
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            return ("要念什么？说「说 你好」。".to_string(), None);
+        }
+        let expr = resolve(app, "");
+        let cmd = format!("speak {text}");
+        return match nexus_hub::dispatch_full(&app.hub, &expr, &cmd, 60.0, "", 0) {
+            Ok(id) => {
+                app.audit("speak", &text, true, &id);
+                (format!("念了（{id}）。"), None)
+            }
+            Err(e) => (format!("没法念：{e}"), None),
+        };
+    }
+
     if let Some(rest) = t.strip_prefix("搜") {
         let q = rest.trim();
         if q.is_empty() {
@@ -1629,6 +1650,12 @@ fn spawn_alerts(app: Arc<App>) {
                         Notice::alert("任务失败", &format!("{id} 在 {node} 失败"), now()),
                         &format!("job:{id}"),
                     );
+                    // NEXUS_SPEAK_ON_FAIL=1：任务失败时让那台机器念一句
+                    if std::env::var("NEXUS_SPEAK_ON_FAIL").is_ok() {
+                        let expr = format!("node:{node}");
+                        let text = format!("speak {id} 失败了");
+                        let _ = nexus_hub::dispatch_full(&app.hub, &expr, &text, 30.0, "", 0);
+                    }
                 }
             }
             for (id, online) in nodes {

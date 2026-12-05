@@ -506,6 +506,72 @@ Write-Output ("key {0}" -f $Key)
     }
 }
 
+/// 念一句话。Windows 用 SAPI，Linux 用 espeak-ng。
+async fn speak(tx: mpsc::UnboundedSender<String>, cid: String, text: String) {
+    let t0 = Instant::now();
+    let result = if cfg!(windows) {
+        // 写脚本再执行：直接拼命令行会被引号和中文搞坏
+        let script = artifact_dir().join("speak.ps1");
+        let body = format!(
+            "Add-Type -AssemblyName System.Speech\n$v = New-Object System.Speech.Synthesis.SpeechSynthesizer\n$v.Speak({})\n",
+            ps_single_quote(&text)
+        );
+        // 必须带 UTF-8 BOM：Windows PowerShell 5.1 遇到无 BOM 的中文会按 ANSI 解，
+        // 引号被截断 → 解析直接失败（这个坑在窗口枚举脚本上踩过一次）。
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(body.as_bytes());
+        let _ = std::fs::write(&script, with_bom);
+        tokio::process::Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .output()
+            .await
+    } else {
+        tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("espeak-ng {} 2>/dev/null || espeak {}", sh_single_quote(&text), sh_single_quote(&text)))
+            .output()
+            .await
+    };
+
+    let (ok, detail) = match result {
+        Ok(o) => (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stderr).trim().to_string(),
+        ),
+        Err(e) => (false, e.to_string()),
+    };
+    if !ok {
+        let _ = tx.send(line(&Envelope::new(
+            "step.stdout",
+            &cid,
+            json!({ "line": format!("播报失败：{detail}（Windows 自带 SAPI；Linux 需要 espeak-ng）") }),
+        )));
+    } else {
+        let _ = tx.send(line(&Envelope::new(
+            "step.stdout",
+            &cid,
+            json!({ "line": format!("已播报：{text}") }),
+        )));
+    }
+    let dur = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+    let _ = tx.send(line(&Envelope::new(
+        "step.result",
+        &cid,
+        json!({ "exit_code": if ok { 0 } else { 1 }, "duration_s": dur, "artifacts": [] }),
+    )));
+}
+
+/// PowerShell 单引号字符串转义：`'` → `''`
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// shell 单引号转义：`'` → `'"'"'`
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
 /// 列出已装软件（按需执行，启动时不跑：Windows 查注册表很慢）。
 async fn list_software(tx: mpsc::UnboundedSender<String>, cid: String) {
     let t0 = Instant::now();
@@ -797,7 +863,7 @@ impl Agent {
             "tags": self.tags,
             "software": probe_software(),
             "cpu": 0,
-            "commands": ["shell", "screenshot", "windows", "click", "type", "sw"],
+            "commands": ["shell", "screenshot", "windows", "click", "type", "sw", "speak"],
         });
         let hello = match &self.code {
             Some(code) => Envelope::new(
@@ -1257,6 +1323,10 @@ async fn exec(
         list_windows(tx, cid).await;
         return;
     }
+    if let Some(text) = speak_text(&cmd) {
+        speak(tx, cid, text.to_string()).await;
+        return;
+    }
     if cmd.trim().eq_ignore_ascii_case("sw") || cmd.trim() == "软件" {
         list_software(tx, cid).await;
         return;
@@ -1368,6 +1438,22 @@ async fn exec(
 }
 
 
+/// 这条命令是不是"说出来"？返回要念的文本。
+///
+/// 支持 `speak 你好` 和 `说 你好` 两种写法。
+fn speak_text(cmd: &str) -> Option<&str> {
+    let t = cmd.trim();
+    for prefix in ["speak ", "speak:", "说 ", "说：", "说:"] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
 /// 从命令输出里抠版本号。
 ///
 /// 各家输出五花八门：`Python 3.12.3`、`v22.1.0`、`git version 2.43.0`、
@@ -1425,6 +1511,21 @@ mod tests {
         let _ = std::fs::create_dir_all(&p);
         p.push(name);
         p.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn speak_prefixes() {
+        assert_eq!(speak_text("speak 你好"), Some("你好"));
+        assert_eq!(speak_text("说 任务完成了"), Some("任务完成了"));
+        assert_eq!(speak_text("说：好了"), Some("好了"));
+        assert_eq!(speak_text("speak"), None, "没内容就不念");
+        assert_eq!(speak_text("echo hi"), None);
+    }
+
+    #[test]
+    fn quoting_is_safe() {
+        assert_eq!(ps_single_quote("it's"), "'it''s'");
+        assert_eq!(sh_single_quote("it's"), "'it'\"'\"'s'");
     }
 
     #[test]
