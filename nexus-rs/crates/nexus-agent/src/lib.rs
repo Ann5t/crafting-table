@@ -1,4 +1,4 @@
-﻿//! Agent：连上 hub、注册能力、执行被派下来的任务。
+//! Agent：连上 hub、注册能力、执行被派下来的任务。
 //!
 //! 一个 Agent 就是"一台设备"。同一个二进制在本机、WSL、树莓派上跑，
 //! 差别只有 `os` / `arch` / `tags` 三个字段。
@@ -594,6 +594,16 @@ $null = [Nex.U]::EnumWindows($cb, [System.IntPtr]::Zero)
 $sorted = $rows | Sort-Object
 $sorted | Select-Object -First $Max
 Write-Output ("total {0} visible windows" -f $sorted.Count)
+
+if ($sorted.Count -eq 0) {
+    # No windows visible: report only the facts we can trust.
+    $sid = (Get-Process -Id $PID).SessionId
+    $interactive = [System.Environment]::UserInteractive
+    $user = [System.Environment]::UserName
+    Write-Output ("session={0} interactive={1} user={2}" -f $sid, $interactive, $user)
+    Write-Output "no windows visible: this process cannot touch the user desktop"
+    Write-Output "(service account or restricted token). Run the agent in the logged-in user session."
+}
 "#;
         let _ = std::fs::write(&script, body);
         let mut c = tokio::process::Command::new("powershell");
