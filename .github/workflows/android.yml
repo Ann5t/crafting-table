@@ -15,13 +15,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      # 直接用 runner 自带的 Android SDK，不再跑 setup-android
+      # （它在新版 cmdline-tools 上找 'tools' 包会失败）
       - uses: gradle/actions/setup-gradle@v3
         with:
           gradle-version: "8.7"
       - name: Build APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          gradle assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
