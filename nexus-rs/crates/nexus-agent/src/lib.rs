@@ -527,9 +527,13 @@ async fn speak(tx: mpsc::UnboundedSender<String>, cid: String, text: String) {
             .output()
             .await
     } else {
+        // 依次尝试常见的 TTS：espeak-ng → espeak → spd-say（speech-dispatcher）
+        let q = sh_single_quote(&text);
         tokio::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("espeak-ng {} 2>/dev/null || espeak {}", sh_single_quote(&text), sh_single_quote(&text)))
+            .arg(format!(
+                "command -v espeak-ng >/dev/null && exec espeak-ng {q}; command -v espeak >/dev/null && exec espeak {q}; command -v spd-say >/dev/null && exec spd-say {q}; echo '__NO_TTS__' >&2; exit 127"
+            ))
             .output()
             .await
     };
@@ -545,7 +549,7 @@ async fn speak(tx: mpsc::UnboundedSender<String>, cid: String, text: String) {
         let _ = tx.send(line(&Envelope::new(
             "step.stdout",
             &cid,
-            json!({ "line": format!("播报失败：{detail}（Windows 自带 SAPI；Linux 需要 espeak-ng）") }),
+            json!({ "line": format!("播报失败：{detail}\n（Windows 自带 SAPI；Linux 需要 espeak-ng 或 speech-dispatcher：sudo apt install espeak-ng）") }),
         )));
     } else {
         let _ = tx.send(line(&Envelope::new(

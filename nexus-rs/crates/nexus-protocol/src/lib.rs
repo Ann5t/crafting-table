@@ -81,6 +81,9 @@ pub struct Caps {
     pub software: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub cpu: u32,
+    /// 这个节点支持的内置命令（shell / screenshot / windows / speak / sw …）
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 impl Caps {
@@ -275,6 +278,7 @@ mod tests {
             tags: vec!["dev".into(), "desk".into()],
             software: [("ansys".to_string(), "2024R2".to_string())].into_iter().collect(),
             cpu: 8,
+            commands: vec!["shell".to_string()],
         }
     }
 
@@ -285,6 +289,7 @@ mod tests {
             tags: vec!["rpi".into(), "arm".into()],
             software: Default::default(),
             cpu: 4,
+            commands: vec!["shell".to_string()],
         }
     }
 

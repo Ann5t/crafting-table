@@ -315,9 +315,9 @@ fn nodes_json(app: &App) -> Vec<Value> {
                 "arch": n.caps.arch,
                 "tags": n.caps.tags,
                 "software": n.caps.software,
+                "commands": n.caps.commands,
                 "status": if n.online { "online" } else { "offline" },
                 "load": n.load,
-                "commands": ["shell"],
             })
         })
         .collect();
@@ -596,6 +596,25 @@ fn reply_text(app: &Arc<App>, text: &str, idem: &str) -> (String, Option<Value>)
             format!("新令牌：{fresh}\\n旧令牌立刻失效，记得用新的重新打开界面。"),
             None,
         );
+    }
+
+    // 「在 <机器> 上说 xxx」→ 指定机器念
+    if t.starts_with("在 ")
+        && let Some((node_part, text)) = t[3..].split_once("上说")
+    {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return ("要念什么？说「说 你好」。".to_string(), None);
+        }
+        let expr = resolve(app, node_part);
+        let cmd = format!("speak {text}");
+        return match nexus_hub::dispatch_full(&app.hub, &expr, &cmd, 60.0, "", 0) {
+            Ok(id) => {
+                app.audit("speak", &text, true, &id);
+                (format!("念了（{id}）。"), None)
+            }
+            Err(e) => (format!("没法念：{e}"), None),
+        };
     }
 
     // 「说 xxx」→ 派一个 speak 到节点（语音播报）
