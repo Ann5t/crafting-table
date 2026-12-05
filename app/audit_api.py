@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """对着一台刚从零启动的 hub，把验收清单里 ✅ 的能力逐条打一遍。
 
 用法：python audit_api.py <base_url> <token_file> [节点id]
@@ -58,6 +58,11 @@ def say(text):
 
 
 sub = sys.argv[3] if len(sys.argv) > 3 else None
+if sub:
+    # 节点 id 大小写不敏感："ANNST-PI" 也要能找到 "annst-pi"
+    _ids = {n.get("id", ""): n.get("id", "") for n in _client.nodes()}
+    _lower = {k.lower(): v for k, v in _ids.items()}
+    sub = _lower.get(sub.lower(), sub)
 
 # 1 状态与设备
 st, s = req("/api/state")
