@@ -801,16 +801,16 @@ async fn file_chunk(State(app): State<Arc<App>>, Json(r): Json<ChunkReq>) -> Jso
         Err(_) => return Json(json!({ "ok": false, "error": "data_b64 不是合法 base64" })),
     };
     let whole = r.whole_bytes.unwrap_or(0);
-    let id = match nexus_hub::send_chunk(
-        &app.hub,
-        &r.expr,
-        &r.path,
-        r.seq,
-        r.total,
-        &r.sha256,
-        &piece,
-        whole,
-    ) {
+    let chunk = nexus_hub::Chunk {
+        expr: &r.expr,
+        path: &r.path,
+        seq: r.seq,
+        total: r.total,
+        sha: &r.sha256,
+        piece: &piece,
+        whole_bytes: whole,
+    };
+    let id = match nexus_hub::send_chunk(&app.hub, &chunk) {
         Ok(id) => id,
         Err(e) => return Json(json!({ "ok": false, "error": e })),
     };

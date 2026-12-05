@@ -891,19 +891,20 @@ pub fn push_file(state: &Shared, expr: &str, path: &str, data: &[u8]) -> Result<
 }
 
 /// 发一片：和 push_file 的切块走同一条消息，只是由调用方决定分片。
-pub fn send_chunk(
-    state: &Shared,
-    expr: &str,
-    path: &str,
-    seq: usize,
-    total: usize,
-    sha: &str,
-    piece: &[u8],
-    whole_bytes: usize,
-) -> Result<String, String> {
+pub struct Chunk<'a> {
+    pub expr: &'a str,
+    pub path: &'a str,
+    pub seq: usize,
+    pub total: usize,
+    pub sha: &'a str,
+    pub piece: &'a [u8],
+    pub whole_bytes: usize,
+}
+
+pub fn send_chunk(state: &Shared, c: &Chunk<'_>) -> Result<String, String> {
     let mut s = state.lock().expect("state");
     ensure_running(&s)?;
-    let (node_id, tx) = pick_node(&s, expr).ok_or_else(|| format!("没有节点满足：{expr}"))?;
+    let (_node_id, tx) = pick_node(&s, c.expr).ok_or_else(|| format!("没有节点满足：{}", c.expr))?;
     s.xfer_seq += 1;
     let id = format!("F-{:03}", s.xfer_seq);
     s.files.insert(
@@ -911,9 +912,9 @@ pub fn send_chunk(
         Transfer {
             id: id.clone(),
             kind: "push".to_string(),
-            name: path.to_string(),
+            name: c.path.to_string(),
             status: "pending".to_string(),
-            bytes: whole_bytes,
+            bytes: c.whole_bytes,
             data_b64: String::new(),
             error: None,
         },
@@ -922,12 +923,12 @@ pub fn send_chunk(
         "file.push",
         &id,
         json!({
-            "path": path,
-            "bytes": whole_bytes,
-            "sha256": sha,
-            "seq": seq,
-            "total": total,
-            "data_b64": B64.encode(piece),
+            "path": c.path,
+            "bytes": c.whole_bytes,
+            "sha256": c.sha,
+            "seq": c.seq,
+            "total": c.total,
+            "data_b64": B64.encode(c.piece),
         }),
     );
     let _ = tx.send(line(&env));
