@@ -1,4 +1,4 @@
-﻿//! nexusd：一个二进制，既是入口也是执行者。
+//! nexusd：一个二进制，既是入口也是执行者。
 //!
 //! 组合方式：内部起一个 hub（注册表 + 调度），再起一个指向自己的 agent（本机执行）。
 //! 远程节点（WSL / 树莓派 / 手机）连到 hub 端口就成了同一张网里的设备。
@@ -1586,6 +1586,7 @@ async fn main() {
         .route("/api/devices/{id}/quarantine", post(device_quarantine))
         .route("/api/metrics", get(api_metrics))
         .route("/api/search", get(api_search))
+        .route("/api/clientlog", post(api_clientlog))
         .route(
             "/api/upload",
             post(api_upload).layer(DefaultBodyLimit::max(nexus_attach::MAX_BYTES + 4096)),
