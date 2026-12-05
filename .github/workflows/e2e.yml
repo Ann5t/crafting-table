@@ -45,6 +45,9 @@ jobs:
           python3 load_test.py http://127.0.0.1:8091 nexus.token 10 | tee load.txt
           grep -q "PASS" load.txt
 
+          echo "--- 交付自检（清单统计/文档版本）---"
+          python3 "\/app/verify_delivery.py" 2>&1 | tail -12
+
           echo "全部断言通过"
       - uses: actions/upload-artifact@v4
         if: always()

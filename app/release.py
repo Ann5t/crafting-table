@@ -47,6 +47,17 @@ def bump(v):
         open(wpath, "w", encoding="utf-8", newline="").write(new)
         print("ok android.yml")
 
+    # 交付说明里的版本号（"之前就踩过"这类历史提及保留）
+    dpath = "docs/交付说明.md"
+    out = []
+    for line in open(dpath, encoding="utf-8").read().splitlines():
+        if "之前就踩过" in line:
+            out.append(line)
+        else:
+            out.append(re.sub(r"(?<![0-9])1\\.\\d+\\.\\d+(?![0-9])", v, line))
+    open(dpath, "w", encoding="utf-8", newline="").write("\\n".join(out) + "\\n")
+    print("ok 交付说明")
+
     # README 里的文件名
     s = open(README, encoding="utf-8").read()
     s = re.sub(r"\d+\.\d+\.\d+", v, s)
