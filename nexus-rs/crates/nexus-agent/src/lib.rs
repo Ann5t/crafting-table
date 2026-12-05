@@ -1111,10 +1111,8 @@ fn prune_jobs(max_age_secs: f64) -> usize {
                 .unwrap_or(now);
         // 只动 .log / .part 一类，绝不碰还在跑的任务的 .json 记账
         let is_json = path.extension().and_then(|x| x.to_str()) == Some("json");
-        if !is_json && age > max_age_secs {
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
+        if !is_json && age > max_age_secs && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
         }
     }
     removed
