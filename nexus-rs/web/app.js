@@ -1,4 +1,4 @@
-﻿/* 前端报错回传：手机上看不到 console，就把错误送回 hub 日志 */
+/* 前端报错回传：手机上看不到 console，就把错误送回 hub 日志 */
 window.addEventListener('error', (ev) => {
   try {
     fetch('/api/clientlog', {
@@ -312,7 +312,8 @@ async function memList() {
     (r.items || []).forEach(m => {
       const li = document.createElement('li');
       li.className = m.name === memCurrent ? 'active' : '';
-      li.innerHTML = `<span>${esc(m.title)}</span><span class="sz">${m.bytes}B</span>`;
+      const scopeTag = m.scope && m.scope !== 'global' ? ` <span class="sz">${esc(m.scope)}</span>` : '';
+      li.innerHTML = `<span>${esc(m.title)}${scopeTag}</span><span class="sz">${m.bytes}B</span>`;
       li.onclick = () => memOpen(m.name);
       li.dataset.name = m.name;
       ul.appendChild(li);
@@ -329,6 +330,7 @@ async function memOpen(name) {
     if (!r.ok) throw new Error(r.error);
     memCurrent = name;
     $('#mem-title').value = r.meta.title;
+    $('#mem-scope').value = r.meta.scope || 'global';
     $('#mem-body').value = r.body;
     $('#mem-status').textContent = name;
     document.querySelectorAll('#mem-list li').forEach(li => li.classList.toggle('active', li.dataset.name === name));
@@ -338,6 +340,7 @@ async function memOpen(name) {
 function memNew() {
   memCurrent = null;
   $('#mem-title').value = '';
+  $('#mem-scope').value = 'global';
   $('#mem-body').value = '';
   $('#mem-status').textContent = '新建';
   document.querySelectorAll('#mem-list li').forEach(li => li.classList.remove('active'));
@@ -350,7 +353,7 @@ async function memSave() {
   const r = await api('/api/memory/' + encodeURIComponent(name), {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, scope: 'global', body }),
+    body: JSON.stringify({ title, scope: ($('#mem-scope').value || 'global').trim(), body }),
   });
   const j = await r.json();
   $('#mem-status').textContent = j.ok ? '已保存' : ('失败：' + j.error);

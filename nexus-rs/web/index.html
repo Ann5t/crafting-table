@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -95,6 +95,11 @@
       <ul class="mem-list" id="mem-list"></ul>
       <div class="mem-editor" id="mem-editor">
         <input class="mem-title" id="mem-title" placeholder="标题">
+        <input class="mem-title" id="mem-scope" placeholder="scope：global 或 project:名字" list="scope-list">
+        <datalist id="scope-list">
+          <option value="global"></option>
+          <option value="project:nexus"></option>
+        </datalist>
         <textarea class="mem-body" id="mem-body" placeholder="记忆内容，markdown"></textarea>
         <div class="mem-actions">
           <button class="btn primary" id="mem-save">保存</button>
