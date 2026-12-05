@@ -450,3 +450,9 @@ select:focus-visible {
   outline: 1px solid rgba(88,166,255,.55);
   outline-offset: 1px;
 }
+
+/* 窄屏：任务输出占太多高度，压矮一点，让更多消息可见 */
+@media (max-width: 720px) {
+  .job-out { max-height: 180px; }
+  .msg-body { font-size: 13px; }
+}

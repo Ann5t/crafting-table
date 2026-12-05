@@ -54,12 +54,19 @@ let shownThread = 0; // 最后一条已渲染消息的 seq
 let lastInspect = null;
 let currentTab = 'job';
 let memCurrent = null;
+let myPending = 0; // 这个界面刚发出去、还没在列表里出现的消息数
 let stopped = false;
 
 function esc(s) {
   return String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 }
-function scrollDown() {
+/* 只有本来就在底部附近才自动跟；否则用户往上翻看历史时会被不断拽回去 */
+function nearBottom() {
+  return thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
+}
+
+function scrollDown(force) {
+  if (!force && !nearBottom()) return;
   // 平滑滚动在连续更新时会互相打断，这里直接跳到底
   const prev = thread.style.scrollBehavior;
   thread.style.scrollBehavior = 'auto';
@@ -116,7 +123,7 @@ function typewriter(el, text) {
   step();
 }
 
-function addMsg(role, text, ts, attachment, animate) {
+function addMsg(role, text, ts, attachment, animate, force) {
   const e = $('#empty');
   if (e) e.remove();
   const d = document.createElement('div');
@@ -130,7 +137,7 @@ function addMsg(role, text, ts, attachment, animate) {
     body.textContent = '';
     typewriter(body, text);
   }
-  scrollDown();
+  scrollDown(!!force);
 }
 
 /* ---------------- 任务卡 ---------------- */
@@ -297,7 +304,9 @@ async function tick() {
       grew = true;
       if (it.kind === 'msg') {
         const fresh = (Date.now() / 1000 - (it.ts || 0)) < 3;
-        addMsg(it.role, it.text, it.ts, it.attachment, fresh);
+        const mine = myPending > 0 && it.role === 'user';
+        if (mine) myPending -= 1;
+        addMsg(it.role, it.text, it.ts, it.attachment, fresh, mine);
       }
       else if (it.kind === 'job' && byId.has(it.id)) upsertJob(byId.get(it.id));
       if (seq) shownThread = seq;
@@ -526,9 +535,10 @@ async function send(text) {
   const e = $('#empty');
   if (e) e.remove();
   try {
+    myPending += 1; // 自己发的才强制滚到底
     await jsend('/api/message', { text });
     await tick();
-    scrollDown();
+    scrollDown(true);
   } catch (err) {
     addMsg('bot', '连不上 hub：' + err.message);
   }
