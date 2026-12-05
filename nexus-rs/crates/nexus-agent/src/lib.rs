@@ -1965,16 +1965,12 @@ mod reattach_tests {
     /// reattach 用的是进程级的去重表，测试之间必须串行，否则互相把任务"接"走
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn clean_dir() {
-        if let Ok(rd) = std::fs::read_dir(jobs_dir()) {
-            for e in rd.flatten() {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-
     fn fresh(name: &str) -> String {
-        let id = format!("rt-{name}");
+        let nano = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let id = format!("rt-{name}-{nano}");
         let _ = std::fs::remove_file(journal_path(&id));
         let _ = std::fs::remove_file(log_path(&id));
         id
@@ -1985,7 +1981,6 @@ mod reattach_tests {
     #[allow(clippy::await_holding_lock)]
     async fn reattach_reports_finished_jobs() {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clean_dir();
         let id = fresh("done");
         std::fs::write(log_path(&id), "boom\n__NEXUS_EXIT:3\n").unwrap();
         save_journal(&id, 999_999, "", 0);
@@ -2027,7 +2022,6 @@ mod reattach_tests {
     #[allow(clippy::await_holding_lock)]
     async fn reattach_is_idempotent() {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clean_dir();
         let id = fresh("dup");
         std::fs::write(log_path(&id), "x\n__NEXUS_EXIT:0\n").unwrap();
         save_journal(&id, 999_998, "", 0);
