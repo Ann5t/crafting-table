@@ -42,6 +42,64 @@ fn write_file(path: &str, data: &[u8]) -> std::io::Result<usize> {
     Ok(data.len())
 }
 
+/// 分片写入：第 seq 块追加到 `<path>.part`，最后一块校验后改名。
+///
+/// 重复的块会被跳过（返回 already=true），所以连接断了重传整个文件也能接着走。
+fn write_chunk(
+    path: &str,
+    seq: usize,
+    total: usize,
+    expect_sha: &str,
+    data: &[u8],
+) -> std::io::Result<(usize, bool)> {
+    let part = format!("{path}.part");
+    let idx = format!("{path}.part.idx");
+    let mut have: usize = std::fs::read_to_string(&idx)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if seq < have {
+        return Ok((have, true)); // 这块已经有了
+    }
+    if seq > have {
+        return Err(std::io::Error::other(format!(
+            "分片乱序：期望 {have}，收到 {seq}"
+        )));
+    }
+    if let Some(parent) = std::path::Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&part)?;
+    f.write_all(data)?;
+    f.flush()?;
+    have = seq + 1;
+    std::fs::write(&idx, have.to_string())?;
+
+    if have == total {
+        let all = std::fs::read(&part)?;
+        let got = nexus_protocol::sha256_hex(&all);
+        if !expect_sha.is_empty() && got != expect_sha {
+            let _ = std::fs::remove_file(&part);
+            let _ = std::fs::remove_file(&idx);
+            return Err(std::io::Error::other(format!(
+                "整文件校验不通过：{got} != {expect_sha}"
+            )));
+        }
+        if std::path::Path::new(path).exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&part, path)?;
+        let _ = std::fs::remove_file(&idx);
+    }
+    Ok((have, false))
+}
+
 fn read_file(path: &str, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let meta = std::fs::metadata(path)?;
     if meta.len() as usize > max_bytes {
@@ -599,6 +657,31 @@ impl Agent {
                         .decode(env.payload.get("data_b64").and_then(|v| v.as_str()).unwrap_or(""))
                         .unwrap_or_default();
                     let got = nexus_protocol::sha256_hex(&data);
+                    // 分片模式：带 seq/total 时按块追加
+                    if let Some(seq) = env.payload.get("seq").and_then(|v| v.as_u64()) {
+                        let total = env
+                            .payload
+                            .get("total")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1) as usize;
+                        let reply = match write_chunk(path, seq as usize, total, &want, &data) {
+                            Ok((have, dup)) => Envelope::new(
+                                "file.result",
+                                &env.corr_id,
+                                json!({
+                                    "ok": true, "name": path, "received": have,
+                                    "duplicate": dup, "done": have == total,
+                                }),
+                            ),
+                            Err(e) => Envelope::new(
+                                "file.result",
+                                &env.corr_id,
+                                json!({ "ok": false, "error": e.to_string() }),
+                            ),
+                        };
+                        let _ = tx.send(line(&reply));
+                        continue;
+                    }
                     let reply = if !want.is_empty() && want != got {
                         Envelope::new(
                             "file.result",
@@ -882,3 +965,62 @@ mod tests {
 
 
 
+
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> String {
+        let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        p.push("target");
+        p.push("chunktest");
+        let _ = std::fs::create_dir_all(&p);
+        p.push(name);
+        p.to_string_lossy().to_string()
+    }
+
+    fn clean(path: &str) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(format!("{path}.part"));
+        let _ = std::fs::remove_file(format!("{path}.part.idx"));
+    }
+
+    #[test]
+    fn chunks_are_appended_in_order() {
+        let path = tmp("a.bin");
+        clean(&path);
+        let whole = b"hello world";
+        let sha = nexus_protocol::sha256_hex(whole);
+
+        // 三块：hello / wor / ld
+        assert_eq!(write_chunk(&path, 0, 3, &sha, b"hello ").unwrap(), (1, false));
+        assert_eq!(write_chunk(&path, 1, 3, &sha, b"wor").unwrap(), (2, false));
+        // 重传场景：第 1 块又来了 → 跳过，不重复追加
+        assert_eq!(write_chunk(&path, 1, 3, &sha, b"wor").unwrap(), (2, true));
+        assert_eq!(write_chunk(&path, 2, 3, &sha, b"ld").unwrap().0, 3);
+
+        assert_eq!(std::fs::read(&path).unwrap(), whole, "最终文件应当和原文件一致");
+        assert!(!std::path::Path::new(&format!("{path}.part")).exists(), "临时文件应当收掉");
+        clean(&path);
+    }
+
+    #[test]
+    fn out_of_order_chunks_are_rejected() {
+        let path = tmp("b.bin");
+        clean(&path);
+        let err = write_chunk(&path, 2, 3, "", b"x").unwrap_err();
+        assert!(err.to_string().contains("乱序"), "{err}");
+        clean(&path);
+    }
+
+    #[test]
+    fn bad_whole_checksum_discards_the_file() {
+        let path = tmp("c.bin");
+        clean(&path);
+        let err = write_chunk(&path, 0, 1, "deadbeef", b"abc").unwrap_err();
+        assert!(err.to_string().contains("校验"), "{err}");
+        assert!(!std::path::Path::new(&path).exists(), "坏文件不该留下");
+        clean(&path);
+    }
+}

@@ -844,17 +844,29 @@ pub fn push_file(state: &Shared, expr: &str, path: &str, data: &[u8]) -> Result<
             error: None,
         },
     );
-    let env = Envelope::new(
-        "file.push",
-        &id,
-        json!({
+    // 大文件切块发：每块 256 KiB，节点按 seq 追加，
+    // 重传时已收到的块会被跳过 —— 断点续传就是这么来的。
+    const CHUNK: usize = 256 * 1024;
+    let whole_sha = sha256_hex(data);
+    let chunks: Vec<&[u8]> = if data.len() > CHUNK {
+        data.chunks(CHUNK).collect()
+    } else {
+        vec![data]
+    };
+    let total = chunks.len();
+    for (seq, piece) in chunks.iter().enumerate() {
+        let mut payload = json!({
             "path": path,
             "bytes": data.len(),
-            "sha256": sha256_hex(data),
-            "data_b64": B64.encode(data),
-        }),
-    );
-    let _ = tx.send(line(&env));
+            "sha256": whole_sha,
+            "data_b64": B64.encode(piece),
+        });
+        if total > 1 {
+            payload["seq"] = json!(seq);
+            payload["total"] = json!(total);
+        }
+        let _ = tx.send(line(&Envelope::new("file.push", &id, payload)));
+    }
     println!("[hub] 推文件 {id} → {node_id}  {path}（{}B）", data.len());
     Ok(id)
 }
@@ -981,6 +993,7 @@ pub fn dispatch_ex(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
 
 
 
