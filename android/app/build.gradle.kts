@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     id("com.android.application")
 }
 
@@ -29,6 +29,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // 允许 run-as 调试：出问题时能直接看 WebView 存了什么（个人自用，可接受）
+            isDebuggable = true
             signingConfig = signingConfigs.getByName("nexus")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
         }
@@ -39,3 +41,4 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 }
+
