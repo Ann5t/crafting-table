@@ -1199,7 +1199,15 @@ fn pid_alive(pid: u32) -> bool {
             Err(_) => false,
         }
     } else {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        // 僵尸进程在 /proc 里还在，但已经没有意义了：读 stat 的第二列看状态
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // 格式：pid (comm) state ...；comm 可能带空格，所以从右括号之后取
+        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+            return true;
+        };
+        !rest.trim_start().starts_with('Z')
     }
 }
 
@@ -1216,7 +1224,18 @@ fn read_exit_code(cid: &str) -> i32 {
 
 /// agent 重启后被抛下的任务：接着把日志读出来、等它结束、补报结果。
 async fn reattach(tx: mpsc::UnboundedSender<String>) {
+    // 每次连上都会调用；同一个任务只接一次，否则重复通知、重复结果
+    static DONE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let seen = DONE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
     for (cid, j) in load_journals() {
+        {
+            let mut s = seen.lock().expect("seen");
+            if !s.insert(cid.clone()) {
+                continue;
+            }
+        }
         let pid = j.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let offset = j.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
         if pid == 0 {
@@ -1224,8 +1243,25 @@ async fn reattach(tx: mpsc::UnboundedSender<String>) {
             continue;
         }
         if !pid_alive(pid) {
-            // 进程已经不在了：清掉残留记账（结果无从得知，别让它一直挂着）
-            let _ = std::fs::remove_file(journal_path(&cid));
+            // 进程在 agent 不在的时候就跑完了：日志和退出码都还在，补报一次
+            let tx2 = tx.clone();
+            tokio::spawn(async move {
+                let _ = tx2.send(line(&Envelope::new(
+                    "step.stdout",
+                    &cid,
+                    json!({ "line": "（agent 重启时这个任务已经跑完，补报结果）" }),
+                )));
+                // 先把剩下的日志补出来
+                let end = drain_log(&cid, &tx2, offset);
+                let _ = end;
+                let code = read_exit_code(&cid);
+                let _ = tx2.send(line(&Envelope::new(
+                    "step.result",
+                    &cid,
+                    json!({ "exit_code": code, "duration_s": 0.0, "artifacts": [] }),
+                )));
+                let _ = std::fs::remove_file(journal_path(&cid));
+            });
             continue;
         }
         let tx2 = tx.clone();
