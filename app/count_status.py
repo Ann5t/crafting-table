@@ -1,7 +1,11 @@
 # -*- coding: utf-8 -*-
 """数验收清单的 ✅/⚠️/❌ 并回写统计行。"""
 
+import io
 import re
+import sys
+
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 from collections import Counter
 
 path = "docs/验收清单.md"
