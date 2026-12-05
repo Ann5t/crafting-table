@@ -47,9 +47,8 @@ async fn main() {
         addr: hub,
         code,
     };
-    if let Err(e) = agent.run().await {
-        eprintln!("连接失败：{e}");
-        std::process::exit(1);
-    }
+    // run() 自带重连，永远不会自己结束
+    agent.run().await;
 }
+
 

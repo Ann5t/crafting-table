@@ -467,7 +467,18 @@ async fn kill_pid(pid: u32) {
 }
 
 impl Agent {
-    pub async fn run(self) -> std::io::Result<()> {
+    /// 一直连：断了就等 2 秒重连，直到进程退出。
+    pub async fn run(self) {
+        loop {
+            if let Err(e) = self.session().await {
+                eprintln!("[agent] 连接断开：{e}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            eprintln!("[agent] 重连 {}", self.addr);
+        }
+    }
+
+    async fn session(&self) -> std::io::Result<()> {
         let sock = TcpStream::connect(&self.addr).await?;
         let (r, w) = sock.into_split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -799,6 +810,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
 
 
 

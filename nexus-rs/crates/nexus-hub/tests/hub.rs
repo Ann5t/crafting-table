@@ -27,6 +27,21 @@ impl FakeNode {
         }
     }
 
+    async fn connect_opt(port: u16, id: &str, caps: Value) -> Option<Self> {
+        let mut node = Self::raw(port).await;
+        node.send(Envelope::new(
+            "node.hello",
+            "",
+            json!({ "node_id": id, "caps": caps }),
+        ))
+        .await;
+        tokio::time::timeout(Duration::from_millis(400), node.next())
+            .await
+            .ok()
+            .flatten()
+            .map(|_| node)
+    }
+
     async fn connect(port: u16, id: &str, caps: Value) -> Self {
         let mut node = Self::raw(port).await;
         node.send(Envelope::new(
@@ -112,6 +127,26 @@ async fn stop_blocks_new_jobs_and_cancels_running() {
     let id2 = nexus_hub::dispatch(&hub, "tag:wsl", "ls").unwrap();
     let env = node.next().await.expect("恢复后应收到新任务");
     assert_eq!(env.corr_id, id2);
+}
+
+#[tokio::test]
+async fn kicked_node_is_disconnected_and_cannot_reconnect() {
+    let (hub, port) = boot().await;
+    let mut node = FakeNode::connect(port, "T1", caps("linux", &["wsl"])).await;
+
+    assert!(nexus_hub::kick(&hub, "T1"));
+    // node.bye 是尽力而为：写通道可能先被拆掉，所以不断言它一定送达
+    let _ = node.next().await;
+    assert!(!hub.lock().unwrap().nodes["T1"].online, "踢下线后应标记离线");
+
+    // 重连被拒：拿不到 welcome
+    let again = FakeNode::connect_opt(port, "T1", caps("linux", &["wsl"])).await;
+    assert!(again.is_none(), "封禁期间不该拿到 welcome");
+
+    // 解除后能回来
+    assert!(nexus_hub::unrevoke(&hub, "T1"));
+    let back = FakeNode::connect_opt(port, "T1", caps("linux", &["wsl"])).await;
+    assert!(back.is_some(), "解除封禁后应能重连");
 }
 
 #[tokio::test]
@@ -486,6 +521,9 @@ async fn closed_connection_goes_offline_immediately() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!is_online(&hub, "T1"), "连接断了就应判离线");
 }
+
+
+
 
 
 

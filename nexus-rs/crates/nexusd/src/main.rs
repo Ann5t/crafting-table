@@ -140,6 +140,7 @@ fn host() -> String {
 
 fn nodes_json(app: &App) -> Vec<Value> {
     let s = app.hub.lock().expect("hub");
+    let revoked = s.revoked.clone();
     let mut v: Vec<Value> = s
         .nodes
         .values()
@@ -148,6 +149,7 @@ fn nodes_json(app: &App) -> Vec<Value> {
                 "id": n.id,
                 "name": n.name,
                 "quarantined": n.quarantined,
+                "revoked": revoked.contains(&n.id),
                 "os": n.caps.os,
                 "arch": n.caps.arch,
                 "tags": n.caps.tags,
@@ -797,6 +799,25 @@ async fn device_tags(
     let ok = nexus_hub::set_tags(&app.hub, &id, r.tags.clone());
     app.audit("device.tags", &id, ok, format!("tags={:?}", r.tags));
     Json(json!({ "ok": ok }))
+}
+
+#[derive(Deserialize)]
+struct KickReq {
+    on: bool,
+}
+
+async fn device_kick(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(r): Json<KickReq>,
+) -> Json<Value> {
+    let ok = if r.on {
+        nexus_hub::kick(&app.hub, &id)
+    } else {
+        nexus_hub::unrevoke(&app.hub, &id)
+    };
+    app.audit(if r.on { "device.kick" } else { "device.unrevoke" }, &id, ok, "");
+    Json(json!({ "ok": ok, "revoked": r.on }))
 }
 
 async fn device_quarantine(
@@ -1677,9 +1698,7 @@ async fn main() {
         code: None,
     };
     tokio::spawn(async move {
-        if let Err(e) = local.run().await {
-            eprintln!("[agent] {e}");
-        }
+        local.run().await;
     });
 
     let restored: Vec<Value> = match &store {
@@ -1736,6 +1755,7 @@ async fn main() {
         .route("/api/devices/{id}/rename", post(device_rename))
         .route("/api/devices/{id}/tags", post(device_tags))
         .route("/api/devices/{id}/quarantine", post(device_quarantine))
+        .route("/api/devices/{id}/kick", post(device_kick))
         .route("/api/metrics", get(api_metrics))
         .route("/api/search", get(api_search))
         .route("/api/jobs/{id}/script", get(api_job_script))
@@ -1777,6 +1797,9 @@ async fn main() {
     );
     axum::serve(listener, router).await.expect("server");
 }
+
+
+
 
 
 

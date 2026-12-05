@@ -1,4 +1,4 @@
-/* 前端报错回传：手机上看不到 console，就把错误送回 hub 日志 */
+﻿/* 前端报错回传：手机上看不到 console，就把错误送回 hub 日志 */
 window.addEventListener('error', (ev) => {
   try {
     fetch('/api/clientlog', {
@@ -600,11 +600,12 @@ function renderDevices(list) {
         <div class="dev-line">
           <input class="dev-name" value="${esc(n.name || n.id)}" spellcheck="false">
           <button class="dev-q">${n.quarantined ? '解除' : '隔离'}</button>
+          <button class="dev-k">${n.revoked ? '接入' : '下线'}</button>
         </div>
         <div class="dev-line">
           <input class="dev-tags" value="${esc((n.tags || []).join(','))}" spellcheck="false" placeholder="tags">
         </div>
-        <div class="dev-meta">${esc(n.id)} · ${esc(n.os)}/${esc(n.arch)} · ${n.quarantined ? '已隔离' : (ok ? '在线' : '离线')}</div>
+        <div class="dev-meta">${esc(n.id)} · ${esc(n.os)}/${esc(n.arch)} · ${n.revoked ? '已下线' : (n.quarantined ? '已隔离' : (ok ? '在线' : '离线'))}</div>
       </div>`;
     const nameEl = li.querySelector('.dev-name');
     nameEl.onchange = async () => {
@@ -621,6 +622,10 @@ function renderDevices(list) {
       await jsend(`/api/devices/${encodeURIComponent(n.id)}/quarantine`, { on: !n.quarantined });
       tick();
     };
+    li.querySelector('.dev-k').onclick = async () => {
+      await jsend(`/api/devices/${encodeURIComponent(n.id)}/kick`, { on: !n.revoked });
+      tick();
+    };
     ul.appendChild(li);
   });
 }
@@ -633,6 +638,7 @@ $('#search').addEventListener('keydown', (ev) => {
     if (q) { send('搜 ' + q); ev.target.value = ''; }
   }
 });
+
 
 
 

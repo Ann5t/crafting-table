@@ -29,6 +29,8 @@ pub struct State {
     pub files: HashMap<String, Transfer>,
     pub codes: HashMap<String, f64>,
     pub stopped: bool,
+    /// 被踢下线的节点：重连一律拒绝，直到解除
+    pub revoked: std::collections::HashSet<String>,
     pub xfer_seq: u64,
 }
 
@@ -42,6 +44,8 @@ pub struct Node {
     pub last_seen: f64,
     pub conn_id: u64,
     pub quarantined: bool,
+    /// 用来让这条连接主动断开（踢下线）
+    pub shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// 心跳丢多久算离线。
@@ -283,10 +287,19 @@ async fn handle_conn(sock: TcpStream, state: Shared) {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
-    // 写给这个节点的通道
+    // 写给这个节点的通道；被踢时也要能主动结束，否则 socket 关不掉
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let writer_shutdown = shutdown.clone();
     let mut writer = w;
     tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                _ = writer_shutdown.notified() => break,
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => break,
+                },
+            };
             if writer.write_all(msg.as_bytes()).await.is_err() {
                 break;
             }
@@ -303,6 +316,15 @@ async fn handle_conn(sock: TcpStream, state: Shared) {
         probe.conn_seq
     };
 
+    // 被踢过的节点：重连一律拒绝，直到解除
+    {
+        let s = state.lock().expect("state");
+        if s.revoked.contains(&node_id) {
+            println!("[hub] 拒绝已封禁节点重连：{node_id}");
+            return;
+        }
+    }
+
     let welcome = {
         let mut s = state.lock().expect("state");
         s.nodes.insert(
@@ -317,6 +339,7 @@ async fn handle_conn(sock: TcpStream, state: Shared) {
                 last_seen: now(),
                 conn_id,
                 quarantined: false,
+                shutdown: shutdown.clone(),
             },
         );
         if let Some(st) = &s.store {
@@ -344,7 +367,14 @@ async fn handle_conn(sock: TcpStream, state: Shared) {
         caps.os, caps.arch
     );
 
-    while let Ok(Some(raw)) = reader.next_line().await {
+    loop {
+        let raw = tokio::select! {
+            _ = shutdown.notified() => break,
+            r = reader.next_line() => match r {
+                Ok(Some(line)) => line,
+                _ => break,
+            },
+        };
         let Ok(env) = serde_json::from_str::<Envelope>(&raw) else {
             continue;
         };
@@ -562,6 +592,40 @@ pub fn set_tags(state: &Shared, id: &str, tags: Vec<String>) -> bool {
         let _ = st.upsert_device(&rec);
     }
     true
+}
+
+/// 踢下线：断连并拒绝重连，直到 `unrevoke`。返回是否成功。
+pub fn kick(state: &Shared, id: &str) -> bool {
+    let mut s = state.lock().expect("state");
+    let exists = s.nodes.contains_key(id);
+    if !exists {
+        return false;
+    }
+    s.revoked.insert(id.to_string());
+    if let Some(n) = s.nodes.get_mut(id) {
+        let _ = n.tx.send(line(&Envelope::new("node.bye", "", json!({ "reason": "kicked" }))));
+        n.shutdown.notify_waiters();
+        // 把旧发送端换掉：写任务那边 rx 会立刻拿到 None，从而关闭写半边，
+        // 节点才会真的看到 EOF 并开始重连（只标记 offline 是关不掉 socket 的）。
+        let (dead_tx, _dead_rx) = mpsc::unbounded_channel::<String>();
+        n.tx = dead_tx;
+        n.online = false;
+    }
+    s.jobs.values_mut().for_each(|j| {
+        if j.node == id && (j.status == "running" || j.status == "pending") {
+            j.status = "cancelled".to_string();
+        }
+    });
+    println!("[hub] {id} 被踢下线（拒绝重连）");
+    true
+}
+
+/// 解除封禁：允许它重新接入。
+pub fn unrevoke(state: &Shared, id: &str) -> bool {
+    let mut s = state.lock().expect("state");
+    let was = s.revoked.remove(id);
+    println!("[hub] {id} 解除封禁");
+    was
 }
 
 /// 隔离：不再接新任务，但保持连接（还能看日志、还能恢复）。
@@ -875,6 +939,13 @@ pub fn dispatch_ex(
     println!("[hub] 调度 {id} → {node_id}  [{expr}]");
     Ok(id)
 }
+
+
+
+
+
+
+
 
 
 
