@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>案头 · 个人 AI 工作中心</title>
+<style>
+:root {
+  color-scheme: light;
+  --canvas: #fff;
+  --sidebar: #f6f6f7;
+  --soft: #f3f3f4;
+  --selected: #e9e9eb;
+  --ink: #202124;
+  --muted: #626569;
+  --line: #e3e4e6;
+  --focus: #365fb3;
+  font-family: "Inter", "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--ink);
+  background: var(--canvas);
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-size: 16px; line-height: 1.65; }
+button, textarea, input { font: inherit; color: inherit; }
+button { border: 0; background: none; cursor: pointer; }
+button:focus-visible, input:focus-visible, textarea:focus-visible {
+  outline: 2px solid var(--focus); outline-offset: 3px;
+}
+button:disabled { cursor: default; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: 30px; line-height: 1.35; font-weight: 620; letter-spacing: -.035em; }
+h2 { font-size: 21px; font-weight: 610; line-height: 1.5; }
+h3 { font-size: 16px; font-weight: 600; }
+.meta, small { color: var(--muted); font-size: 14px; line-height: 1.6; }
+.shell { display: grid; grid-template-columns: 224px minmax(0,1fr) 280px; min-height: 100vh; }
+.left { background: var(--sidebar); padding: 19px 13px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 4px 10px 23px; font-size: 19px; font-weight: 640; letter-spacing: -.025em; }
+.brand .icon { width: 19px; height: 19px; }
+.side { display: grid; gap: 3px; }
+.side button, .recent button, .bottom button { display: flex; align-items: center; gap: 11px; text-align: left; }
+.side button, .recent button { width: 100%; padding: 9px 12px; min-height: 40px; font-size: 15px; border-radius: 8px; }
+.side button:hover, .recent button:hover, .quiet:hover, .plain:hover { background: var(--soft); }
+.side button[aria-current], .recent button[aria-current] { background: var(--selected); font-weight: 580; }
+.recent { margin-top: 36px; }
+.recent p { color: var(--muted); font-size: 13px; margin: 0 12px 7px; }
+.icon { display: inline-block; position: relative; flex: 0 0 auto; width: 16px; height: 16px; color: currentColor; }
+.icon::before, .icon::after { content: ""; position: absolute; }
+.icon.workspace::before, .icon.home::before { inset: 1px; border: 1.45px solid; border-radius: 3px; }
+.icon.workspace::after, .icon.home::after { top: 2px; bottom: 2px; left: 35%; border-left: 1.45px solid; }
+.icon.folder::before { inset: 5px 0 1px; border: 1.45px solid; border-radius: 2px; }
+.icon.folder::after { top: 2px; left: 0; width: 7px; height: 4px; border: 1.45px solid; border-bottom: 0; border-radius: 2px 3px 0 0; }
+.icon.archive::before { inset: 5px 2px 1px; border: 1.45px solid; border-radius: 0 0 2px 2px; }
+.icon.archive::after { inset: 2px 0 9px; border: 1.45px solid; border-radius: 2px; }
+.icon.device::before { inset: 1px 0 5px; border: 1.45px solid; border-radius: 2px; }
+.icon.device::after { bottom: 1px; width: 9px; left: 4px; border-top: 1.45px solid; }
+.icon.search-icon::before { width: 9px; height: 9px; top: 1px; left: 1px; border: 1.5px solid; border-radius: 50%; }
+.icon.search-icon::after { height: 6px; right: 3px; bottom: 0; border-left: 1.5px solid; transform: rotate(-45deg); }
+.icon.document::before { inset: 0 2px; border: 1.4px solid; border-radius: 2px; }
+.icon.document::after { top: 5px; left: 5px; width: 6px; height: 3px; border-block: 1px solid; }
+main { min-width: 0; }
+.bar { min-height: 53px; padding: 0 25px; display: flex; align-items: center; gap: 11px; }
+.bar .place { font-size: 14px; font-weight: 550; }
+.bar .divider { font-size: 14px; color: #a2a3a5; }
+.bar .sync { margin-left: auto; }
+.bar .find { display: none; }
+.view { max-width: 720px; margin: 0 auto; padding: clamp(42px,6.5vh,76px) clamp(24px,4.2vw,64px) 80px; }
+.resume { margin-top: 28px; padding-left: 18px; border-left: 2px solid #d5d6d8; }
+.context { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; color: var(--muted); }
+.resume h2 { margin: 3px 0 4px; }
+.next-step { margin-top: 8px; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 16px; }
+.action { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 14px; min-height: 40px; border-radius: 9px; font-size: 14px; font-weight: 540; }
+.primary { background: var(--ink); color: #fff; }
+.primary:hover { background: #3b3c40; }
+.quiet, .plain { color: #44464a; }
+.plain { border-radius: 8px; min-height: 36px; padding: 4px 8px; font-size: 14px; }
+.ask { margin-top: 28px; padding: 13px 13px 10px 16px; background: #fff; border: 1px solid #d6d7d9; border-radius: 17px; box-shadow: 0 2px 5px #191a1c08; }
+.ask:focus-within { border-color: #96999d; box-shadow: 0 0 0 2px #27282b0a; }
+.ask textarea { display: block; width: 100%; min-height: 52px; resize: none; border: 0; outline: 0; padding: 0 1px; line-height: 1.55; background: transparent; }
+.ask textarea::placeholder, .search::placeholder { color: var(--muted); opacity: 1; }
+.ask textarea:focus-visible { outline: none; }
+.ask footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.send { width: 35px; height: 35px; display: grid; place-items: center; border-radius: 50%; background: var(--ink); color: #fff; }
+.send:disabled { color: #686b70; background: #e8e8eb; }
+.send .arrow { position: relative; width: 15px; height: 15px; }
+.send .arrow::before { content: ""; position: absolute; left: 7px; top: 2px; height: 12px; border-left: 1.8px solid; }
+.send .arrow::after { content: ""; width: 7px; height: 7px; position: absolute; left: 3.9px; top: 2.5px; border-left: 1.8px solid; border-top: 1.8px solid; transform: rotate(45deg); }
+.progress { margin-top: 32px; }
+.progress h2 { font-size: 17px; margin-bottom: 12px; }
+.progress .meta { margin-top: 3px; }
+.source-link { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; margin: 3px 0 0 -6px; }
+.thread:empty { display: none; }
+.thread { margin-top: 24px; overflow-wrap: anywhere; }
+.bubble { margin-top: 12px; }
+.bubble.me { width: fit-content; max-width: 90%; margin-left: auto; padding: 8px 13px; border-radius: 14px; background: var(--soft); }
+.right { border: 0; border-left: 1px solid var(--line); color: var(--ink); background: var(--canvas); font: inherit; }
+.right h2 { font-size: 17px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.right .intro { margin-top: 3px; }
+.source { margin-top: 20px; }
+.source b { display: block; font-size: 14px; font-weight: 560; }
+.source p, .right section p { margin-top: 3px; color: #4e5053; font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
+.right section { margin-top: 22px; }
+.right section h3 { font-size: 15px; }
+.close { display: none; }
+.card, .timeline { margin-top: 23px; }
+.card + .card { border-top: 1px solid var(--line); padding-top: 16px; }
+.card p, .item p { margin-top: 3px; }
+.timeline { padding-left: 4px; }
+.item { position: relative; border-left: 1px solid #d6d7d9; padding: 0 0 22px 19px; }
+.item:last-child { padding-bottom: 0; }
+.item::before { content: ""; position: absolute; top: 9px; left: -4.5px; width: 8px; height: 8px; border-radius: 50%; background: #cccdd0; box-shadow: 0 0 0 3px #fff; }
+.item.current::before { background: var(--ink); }
+.back { margin: 0 0 8px -8px; }
+.search { width: 100%; padding: 10px 13px; margin-top: 19px; border: 1px solid #d5d6d8; border-radius: 10px; background: #fff; }
+.bottom, [hidden] { display: none !important; }
+@media(min-width:1180px) {
+  .shell.without-panel { grid-template-columns: 224px minmax(0,1fr); }
+  .right[open] { position: sticky; inset: 0 auto auto; width: 100%; max-width: none; height: 100dvh; max-height: 100dvh; margin: 0; padding: 20px 22px; overflow-y: auto; align-self: start; }
+}
+@media(max-width:1179px) {
+  .shell { grid-template-columns: 208px minmax(0,1fr); }
+  .right { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(380px,100%); max-width: 100%; padding: 22px; height: 100dvh; max-height: 100dvh; }
+  .right::backdrop { background: #16171940; }
+  .close, .bar .find { display: inline-flex; align-items: center; justify-content: center; }
+  .view { padding-top: 40px; }
+}
+@media(max-width:759px) {
+  body { font-size: 17px; }
+  .shell { display: block; }
+  .left, .bar .location, .bar .divider { display: none; }
+  .bar { min-height: 51px; padding: 0 16px 0 21px; gap: 9px; }
+  .bar .place { font-size: 17px; font-weight: 600; }
+  .bar .find { width: 44px; height: 44px; }
+  .view { padding: 22px 21px 98px; }
+  h1 { font-size: 28px; }
+  .resume { margin-top: 22px; padding-left: 14px; }
+  .resume h2 { font-size: 21px; }
+  .action,.source-link { min-height: 44px; }
+  .actions { margin-top: 13px; }
+  .ask { margin-top: 23px; padding: 12px 11px 9px 14px; }
+  .send { width: 44px; height: 44px; }
+  .progress { margin-top: 24px; }
+  .bottom { display: grid !important; grid-template-columns: repeat(4,1fr); position: fixed; z-index: 1; bottom: 0; width: 100%; background: #fff; border-top: 1px solid var(--line); padding: 4px 7px calc(4px + env(safe-area-inset-bottom)); }
+  .bottom button { flex-direction: column; justify-content: center; gap: 2px; min-height: 49px; color: var(--muted); font-size: 13px; text-align: center; }
+  .bottom button[aria-current] { color: var(--ink); font-weight: 610; }
+  .bottom button[aria-current] .icon { filter: drop-shadow(0 0 .3px currentColor); }
+  .right { inset: auto 0 0; width: 100%; height: auto; max-height: 82dvh; overflow-y: auto; border: 0; border-radius: 18px 18px 0 0; padding: 16px 21px 25px; }
+  .right .close { min-height: 44px; }
+}
+
+</style>
+</head>
+<body>
+<div class="shell">
+<aside class="left">
+  <div class="brand">
+<span class="icon workspace" aria-hidden="true"></span><span>案头</span>
+</div>
+<nav class="side" aria-label="主导航"><button type="button" data-go="home"><span class="icon home" aria-hidden="true"></span><span>案头</span></button><button type="button" data-go="projects"><span class="icon folder" aria-hidden="true"></span><span>项目</span></button><button type="button" data-go="archive"><span class="icon archive" aria-hidden="true"></span><span>档案</span></button><button type="button" data-go="devices"><span class="icon device" aria-hidden="true"></span><span>设备</span></button></nav><div class="recent">
+<p>最近项目</p>
+<button type="button" data-go="project"><span class="icon folder" aria-hidden="true"></span><span>毕业论文</span></button>
+</div></aside>
+<main>
+<header class="bar"><span class="location meta">工作空间</span><span class="divider" aria-hidden="true">/</span><span class="place" id="place">案头</span><span class="sync meta">已同步 08:42</span><button type="button" class="plain find" data-go="archive" aria-label="搜索档案"><span class="icon search-icon" aria-hidden="true"></span></button></header><section class="view" id="home">
+  <h1>今天从哪里继续？</h1>
+  <article class="resume">
+  <span class="context">毕业论文</span>
+  <h2>访谈材料 → 结论表</h2>
+  <p class="meta">昨晚 23:40 · 电脑</p>
+  <p class="next-step">下一步，核对第 12 份访谈。</p>
+  <div class="actions">
+    <button type="button" class="action primary" id="resume">从原处继续</button>
+    <button type="button" class="action quiet" id="askNow">换个问题</button>
+  </div>
+</article><form class="ask" id="form">
+  <textarea id="q" rows="2" aria-label="向 AI 提问" placeholder="直接问，或接着上次的事聊"></textarea>
+  <footer><small>项目归属 · 自动判断</small><button type="submit" class="send" aria-label="发送" disabled><span class="arrow" aria-hidden="true"></span></button></footer>
+</form>
+<div class="thread" id="thread" aria-live="polite"></div>
+  <section class="progress"><h2>进展</h2>
+<article><p>已把 3 份访谈整理成结论表。</p>
+<p class="meta">电脑 · 10 分钟前</p>
+<button type="button" id="evidence" class="source-link plain"><span class="icon document" aria-hidden="true"></span><span>查看 3 条依据</span></button></article></section></section>
+<section class="view" id="projects" hidden>
+  <h1>项目</h1>
+<article class="resume"><small>当前续点</small><h2>毕业论文</h2>
+<p>昨晚 23:40 · 电脑</p>
+<p>下一步：核对第 12 份访谈</p>
+<div class="actions"><button class="action primary" onclick="show('project')">打开续点</button></div></article>
+  <article class="card"><h3>读书笔记</h3>
+<p class="meta">上次停在：第三章 · 概念对照</p></article>
+</section>
+<section class="view" id="project" hidden>
+  <button class="back plain" data-go="projects">← 项目</button><h1>毕业论文</h1>
+  <div class="timeline">
+<div class="item">
+<b>昨晚 23:40 · 电脑</b><p>停在：访谈材料 → 结论表</p>
+</div>
+<div class="item current">
+<b>现在 · 手机</b><p>下一步：核对第 12 份访谈</p>
+</div>
+<div class="item">
+<b>之后</b><p>更新结论表并生成章节草稿</p>
+</div>
+</div>
+  <div class="actions">
+<button class="action primary" id="next">接着做</button><button class="action quiet" onclick="openEvidence()">查看依据 3</button>
+</div>
+</section>
+<section class="view" id="archive" hidden>
+  <h1>档案</h1>
+<input class="search" id="search" placeholder="搜索归档记录" aria-label="搜索归档记录"><div id="records">
+  <article class="card"><h3>访谈材料 01—12</h3>
+<p class="meta">毕业论文 · 昨天归档</p></article><article class="card"><h3>开题会议决定</h3>
+<p class="meta">毕业论文 · 3 月 18 日归档</p></article><article class="card"><h3>英语学习计划</h3>
+<p class="meta">学习 · 2 月 06 日归档</p></article>
+</div>
+<p class="meta" id="archive-empty" role="status" hidden>没有找到相关记录。</p></section>
+<section class="view" id="devices" hidden>
+  <h1>设备</h1>
+<article class="card"><h3>中心</h3>
+<p>在线 · 已同步 08:42</p></article><article class="card"><h3>电脑</h3>
+<p>在线 · 可执行专用软件与实测任务</p></article><article class="card"><h3>手机</h3>
+<p>刚才在线 · 关闭后任务仍可继续</p></article>
+</section>
+</main>
+<dialog class="right" id="panel" aria-labelledby="sources-heading">
+  <h2 id="sources-heading">进展依据 <button class="plain close" onclick="closeEvidence()">关闭</button>
+</h2>
+  <p class="intro meta">AI 整理结论表时引用</p>
+  <div class="source">
+<b>访谈 04 · 第 8 段</b><p>“真正困难的是把材料变成可以比较的判断。”</p>
+</div>
+  <div class="source">
+<b>访谈 07 · 第 15 段</b><p>“我会先看结论，再回到原话确认。”</p>
+</div>
+  <div class="source">
+<b>访谈 12 · 第 3 段</b><p>“这里还需要核对时间顺序。”</p>
+</div>
+  <section><h3>执行记录</h3>
+<p>电脑 · 08:32 完成<br>结果已回到“毕业论文”</p></section>
+  <section><h3>变更说明</h3>
+<p>新增 3 条结论，原始访谈可追溯。</p></section>
+</dialog>
+</div>
+<nav class="bottom" aria-label="移动导航"><button type="button" data-go="home"><span class="icon home" aria-hidden="true"></span><span>案头</span></button><button type="button" data-go="projects"><span class="icon folder" aria-hidden="true"></span><span>项目</span></button><button type="button" data-go="archive"><span class="icon archive" aria-hidden="true"></span><span>档案</span></button><button type="button" data-go="devices"><span class="icon device" aria-hidden="true"></span><span>设备</span></button></nav><script>
+const select = (selector) => document.querySelector(selector);
+const views = [...document.querySelectorAll(".view")];
+const navButtons = [...document.querySelectorAll("[data-go]")];
+const evidence = select("#panel");
+const wide = window.matchMedia("(min-width:1180px)");
+const input = select("#q");
+const form = select("#form");
+const send = form.querySelector("button[type=submit]");
+const names = {home:"案头", projects:"项目", project:"毕业论文", archive:"档案", devices:"设备"};
+let current = "home";
+
+function syncEvidence() {
+  if (evidence.open) evidence.close();
+  evidence.setAttribute("role", wide.matches ? "complementary" : "dialog");
+  if (wide.matches && (current === "home" || current === "project")) evidence.setAttribute("open", "");
+}
+function openEvidence() {
+  if (!evidence.open) {
+    if (wide.matches) evidence.setAttribute("open", "");
+    else evidence.showModal();
+  }
+  evidence.querySelector("h2").scrollIntoView({block:"nearest"});
+}
+function closeEvidence() {
+  if (!wide.matches && evidence.open) evidence.close();
+}
+function show(id) {
+  if (!(id in names)) return;
+  current = id;
+  for (const view of views) view.hidden = view.id !== id;
+  for (const button of navButtons) {
+    const tab = button.dataset.go;
+    const selected = tab === id || (id === "project" && tab === "projects");
+    if (selected) button.setAttribute("aria-current","page");
+    else button.removeAttribute("aria-current");
+  }
+  select("#place").textContent = names[id];
+  document.querySelector(".shell").classList.toggle("without-panel", id !== "home" && id !== "project");
+  syncEvidence();
+  window.scrollTo(0,0);
+}
+function updateSend() {
+  send.disabled = !input.value.trim();
+  input.style.height = "auto";
+  input.style.height = Math.min(input.scrollHeight, 148) + "px";
+}
+for (const button of navButtons) {
+  button.addEventListener("click", () => {
+    show(button.dataset.go);
+    if (button.classList.contains("find")) select("#search").focus();
+  });
+}
+select("#resume").addEventListener("click", () => show("project"));
+select("#askNow").addEventListener("click", () => input.focus());
+select("#evidence").addEventListener("click", openEvidence);
+select("#next").addEventListener("click", () => {
+  show("home");
+  input.value = "核对第 12 份访谈";
+  updateSend();
+  input.focus();
+});
+evidence.addEventListener("click", event => {
+  if (event.target !== evidence || wide.matches) return;
+  const box = evidence.getBoundingClientRect();
+  if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) closeEvidence();
+});
+evidence.addEventListener("cancel", event => { if (wide.matches) event.preventDefault(); });
+wide.addEventListener("change", syncEvidence);
+input.addEventListener("input", updateSend);
+input.addEventListener("keydown", event => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    if (input.value.trim()) form.requestSubmit();
+  }
+});
+form.addEventListener("submit", event => {
+  event.preventDefault();
+  const message = input.value.trim();
+  if (!message) return;
+  const thread = select("#thread");
+  for (const [who, words] of [["me",message],["ai","演示回答：我会先核对相关材料，再把结果写回当前项目。已归入：毕业论文"]]) {
+    const paragraph = document.createElement("p");
+    paragraph.className = "bubble " + who;
+    paragraph.textContent = words;
+    thread.append(paragraph);
+  }
+  input.value = "";
+  updateSend();
+  input.focus();
+});
+select("#search").addEventListener("input", event => {
+  const query = event.currentTarget.value.trim();
+  const records = [...document.querySelectorAll("#records article")];
+  for (const row of records) row.hidden = !row.textContent.includes(query);
+  select("#archive-empty").hidden = records.some(row => !row.hidden);
+});
+show("home");
+updateSend();
+
+</script>
+</body>
+</html>

@@ -1,0 +1,125 @@
+param(
+    [Parameter(Mandatory)][string]$SdkRoot,
+    [Parameter(Mandatory)][string]$NdkRoot,
+    [Parameter(Mandatory)][string]$JavaHome,
+    [Parameter(Mandatory)][string]$WorkDirectory,
+    [Parameter(Mandatory)][string]$Keystore,
+    [string]$KeyAlias = 'antou',
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist')
+)
+
+$ErrorActionPreference = 'Stop'
+$project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).Path
+$NdkRoot = (Resolve-Path -LiteralPath $NdkRoot).Path
+$JavaHome = (Resolve-Path -LiteralPath $JavaHome).Path
+$Keystore = (Resolve-Path -LiteralPath $Keystore).Path
+$work = (New-Item -ItemType Directory -Path $WorkDirectory -Force).FullName
+$manifest = Join-Path $PSScriptRoot 'AndroidManifest.xml'
+$manifestXml = [xml](Get-Content -Raw -LiteralPath $manifest)
+$namespace = 'http://schemas.android.com/apk/res/android'
+$minApi = $manifestXml.manifest.'uses-sdk'.GetAttribute('minSdkVersion', $namespace)
+$version = $manifestXml.manifest.GetAttribute('versionName', $namespace)
+
+if (!$env:ANTOU_ANDROID_KEYSTORE_PASSWORD) {
+    throw 'Set ANTOU_ANDROID_KEYSTORE_PASSWORD to the password for the selected keystore.'
+}
+
+function Invoke-Tool([string]$Program, [string[]]$Arguments) {
+    & $Program @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "$([IO.Path]::GetFileName($Program)) failed with exit code $LASTEXITCODE."
+    }
+}
+
+$buildTools = Join-Path $SdkRoot 'build-tools/35.0.0'
+$androidJar = Join-Path $SdkRoot 'platforms/android-35/android.jar'
+$llvm = Join-Path $NdkRoot 'toolchains/llvm/prebuilt/windows-x86_64/bin'
+$java = Join-Path $JavaHome 'bin/java.exe'
+$javac = Join-Path $JavaHome 'bin/javac.exe'
+$jar = Join-Path $JavaHome 'bin/jar.exe'
+$aapt2 = Join-Path $buildTools 'aapt2.exe'
+$d8 = Join-Path $buildTools 'lib/d8.jar'
+$apksigner = Join-Path $buildTools 'lib/apksigner.jar'
+$zipalign = Join-Path $buildTools 'zipalign.exe'
+$clang = Join-Path $llvm 'clang.exe'
+$archiver = Join-Path $llvm 'llvm-ar.exe'
+
+foreach ($tool in @($androidJar, $java, $javac, $jar, $aapt2, $d8, $apksigner, $zipalign, $clang, $archiver)) {
+    if (!(Test-Path -LiteralPath $tool -PathType Leaf)) {
+        throw "Missing Android build prerequisite $tool."
+    }
+}
+
+$target = 'aarch64-linux-android'
+$targetDirectory = Join-Path $work 'target'
+$buildEnvironment = @{
+    ANDROID_HOME = $SdkRoot
+    ANDROID_NDK = $NdkRoot
+    ANDROID_NDK_ROOT = $NdkRoot
+    JAVA_HOME = $JavaHome
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=--target=$target$minApi"
+    CC_aarch64_linux_android = $clang
+    CFLAGS_aarch64_linux_android = "--target=$target$minApi"
+    AR_aarch64_linux_android = $archiver
+}
+$previousEnvironment = @{}
+foreach ($name in $buildEnvironment.Keys) {
+    $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+    [Environment]::SetEnvironmentVariable($name, $buildEnvironment[$name])
+}
+
+Push-Location -LiteralPath $project
+try {
+    Invoke-Tool 'cargo' @('build', '--locked', '--release', '--lib', '-p', 'antou-mobile-platform',
+        '--target', $target, '--target-dir', $targetDirectory)
+} finally {
+    Pop-Location
+    foreach ($name in $previousEnvironment.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name])
+    }
+}
+
+$stage = Join-Path $work ('package-' + [guid]::NewGuid().ToString('N'))
+$classes = Join-Path $stage 'classes'
+$resources = Join-Path $stage 'res'
+$libDirectory = Join-Path $stage 'lib/arm64-v8a'
+New-Item -ItemType Directory -Path $classes, $resources, $libDirectory -Force | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'res') -Directory | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $resources -Recurse
+}
+$icons = (New-Item -ItemType Directory -Path (Join-Path $resources 'drawable-nodpi') -Force).FullName
+Copy-Item -LiteralPath (Join-Path $project 'crates/app/ui/mark.png') -Destination (Join-Path $icons 'antou_mark.png')
+Copy-Item -LiteralPath (Join-Path $targetDirectory "$target/release/libantou_mobile_platform.so") -Destination $libDirectory
+
+$sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.java' -Recurse -File | ForEach-Object FullName)
+Invoke-Tool $javac (@('--release', '8', '-Xlint:-options', '-classpath', $androidJar, '-encoding', 'UTF-8', '-d', $classes) + $sources)
+$classArchive = Join-Path $stage 'classes.jar'
+Invoke-Tool $jar @('--create', '--no-manifest', '--file', $classArchive, '-C', $classes, '.')
+Invoke-Tool $java @('-cp', $d8, 'com.android.tools.r8.D8', '--release', '--min-api', $minApi, '--lib', $androidJar, '--output', $stage, $classArchive)
+
+$flat = Join-Path $stage 'resources.zip'
+$unsigned = Join-Path $stage 'unsigned.apk'
+$aligned = Join-Path $stage 'aligned.apk'
+$signed = Join-Path $stage 'signed.apk'
+Invoke-Tool $aapt2 @('compile', '--dir', $resources, '-o', $flat)
+Invoke-Tool $aapt2 @('link', '-I', $androidJar, '--manifest', $manifest,
+    '-A', (Join-Path $PSScriptRoot 'assets'), '-o', $unsigned, $flat)
+Invoke-Tool $jar @('--update', '--no-manifest', '--no-compress', '--file', $unsigned,
+    '-C', $stage, 'classes.dex', '-C', $stage, 'lib/arm64-v8a/libantou_mobile_platform.so')
+Invoke-Tool $zipalign @('-f', '-P', '16', '4', $unsigned, $aligned)
+
+$signing = @('-jar', $apksigner, 'sign', '--ks', $Keystore, '--ks-key-alias', $KeyAlias,
+    '--ks-pass', 'env:ANTOU_ANDROID_KEYSTORE_PASSWORD', '--v4-signing-enabled', 'false')
+if ($env:ANTOU_ANDROID_KEY_PASSWORD) {
+    $signing += @('--key-pass', 'env:ANTOU_ANDROID_KEY_PASSWORD')
+}
+Invoke-Tool $java ($signing + @('--out', $signed, $aligned))
+Invoke-Tool $java @('-jar', $apksigner, 'verify', '--print-certs', $signed)
+Invoke-Tool $zipalign @('-c', '-P', '16', '4', $signed)
+
+$destination = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
+$apk = Join-Path $destination "Crafting-Table-$version-android-arm64.apk"
+Copy-Item -LiteralPath $signed -Destination $apk -Force
+Get-FileHash -LiteralPath $apk -Algorithm SHA256

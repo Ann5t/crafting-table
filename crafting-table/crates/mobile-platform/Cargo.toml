@@ -1,0 +1,16 @@
+[package]
+name = "antou-mobile-platform"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "antou_mobile_platform"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+antou-app = { path = "../app" }
+jni = "=0.22.4"
+serde_json = "1"
+slint = { version = "=1.19.1", default-features = false, features = ["backend-android-activity-06", "std", "compat-1-2"] }
+tempfile = "3"

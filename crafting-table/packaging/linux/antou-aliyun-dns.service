@@ -1,0 +1,21 @@
+[Unit]
+Description=Crafting Table support for this ECS instance's own Aliyun DNS replies
+After=network-online.target tailscaled.service
+Wants=network-online.target
+PartOf=tailscaled.service
+StartLimitIntervalSec=5min
+StartLimitBurst=10
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/antou-aliyun-dns apply
+ExecStopPost=/usr/local/libexec/antou-aliyun-dns remove
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=tailscaled.service

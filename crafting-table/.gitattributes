@@ -1,0 +1,7 @@
+packaging/linux/*.sh text eol=lf
+packaging/linux/*.service text eol=lf
+*.pdf binary
+*.docx binary
+*.otf binary
+*.png binary
+*.ico binary

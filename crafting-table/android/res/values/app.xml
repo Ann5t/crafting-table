@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Crafting Table</string>
+    <style name="AntouTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#365D4B</item>
+        <item name="android:windowBackground">#F6F4EF</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">#F6F4EF</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">#F6F4EF</item>
+    </style>
+</resources>

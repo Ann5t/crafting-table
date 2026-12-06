@@ -1,0 +1,272 @@
+mod model;
+mod net;
+mod nexus;
+mod pdf;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+struct Pairing {
+    server: String,
+    id: String,
+    token: String,
+}
+
+struct NodeClient {
+    server: String,
+    pair: Pairing,
+    http: ureq::Agent,
+}
+
+impl NodeClient {
+    fn connect(path: &Path) -> Result<Self> {
+        let pair: Pairing = serde_json::from_reader(File::open(path).context("无法读取配对文件")?)?;
+        ensure!(
+            !pair.id.is_empty() && !pair.token.is_empty(),
+            "配对文件缺少设备身份或凭据"
+        );
+        let server = net::endpoint(&pair.server)?
+            .as_str()
+            .trim_end_matches('/')
+            .to_owned();
+        Ok(Self {
+            server,
+            pair,
+            http: net::client(Duration::from_secs(45), None)?,
+        })
+    }
+
+    fn post(&self, action: &str, body: &Value) -> Result<Value> {
+        let req = self
+            .http
+            .post(&format!("{}/node/{action}", self.server))
+            .set("Authorization", &format!("Bearer {}", self.pair.token))
+            .set("X-Device", &self.pair.id);
+        let reply = net::post(req, body)?;
+        net::read_json(reply, 20 * 1024 * 1024)
+    }
+}
+
+fn private_spool(config: &Path) -> Result<(PathBuf, File)> {
+    let dir = config.with_extension("outbox");
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(&dir)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("worker.lock"))?;
+    lock.try_lock()
+        .context("此设备的执行端已在运行，或回执目录无法加锁")?;
+    Ok((dir, lock))
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn save_receipt(dir: &Path, id: Uuid, receipt: &Value) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer(&mut writer, receipt)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(format!("{id}.json")))?;
+    sync_directory(dir)
+}
+
+fn flush(remote: &NodeClient, dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let receipt: Value = serde_json::from_reader(BufReader::new(File::open(&path)?))
+            .context("待回传的回执无法读取")?;
+        remote.post("finish", &receipt)?;
+        fs::remove_file(&path)?;
+        sync_directory(dir)?;
+    }
+    Ok(())
+}
+
+fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
+    flush(remote, dir)?;
+    let job = remote.post("claim", &json!({"caps":caps}))?;
+    if job.is_null() {
+        return Ok(false);
+    }
+    let id = Uuid::parse_str(job["id"].as_str().context("任务缺少编号")?)?;
+    let lease = job["lease"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("任务缺少租约")?;
+    let identity = json!({"id":id.to_string(),"lease":lease});
+    let outcome = thread::scope(|scope| {
+        let (stop, done) = mpsc::channel::<()>();
+        let identity = &identity;
+        scope.spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                done.recv_timeout(Duration::from_secs(6))
+            {
+                let _ = remote.post("pulse", identity);
+            }
+        });
+        let result = match job["kind"].as_str() {
+            Some("pdf") => job["pdf"]
+                .as_str()
+                .context("任务缺少 PDF")
+                .and_then(pdf::convert),
+            Some("chat") => model::chat(&job, remote),
+            _ => Err(anyhow::anyhow!("节点不支持该任务类型")),
+        };
+        drop(stop);
+        result
+    });
+    let mut receipt = outcome.unwrap_or_else(|error| json!({"error":error.to_string()}));
+    receipt["id"] = identity["id"].clone();
+    receipt["lease"] = identity["lease"].clone();
+    save_receipt(dir, id, &receipt)?;
+    flush(remote, dir)?;
+    Ok(true)
+}
+
+fn capabilities() -> Vec<&'static str> {
+    let mut caps = model::capabilities();
+    if pdf::available() {
+        caps.push("pdf");
+    }
+    caps
+}
+
+const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
+    antou-worker <配对文件> [--once]\n\
+    antou-worker --capabilities\n\
+    antou-worker nexus-devices <Nexus 中心地址>\n\
+    antou-worker --version";
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [op] if op == "--capabilities" => {
+            println!("{}", serde_json::to_string(&capabilities())?);
+            return Ok(());
+        }
+        [op, url] if op == "nexus-devices" => {
+            return nexus::inventory(url.to_str().context("地址须为文本")?);
+        }
+        [op] if op == "--help" || op == "-h" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        [op] if op == "--version" || op == "-V" => {
+            println!(
+                "工作台执行端（Crafting Table Worker）{}",
+                env!("CARGO_PKG_VERSION")
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+    let once = matches!(args.as_slice(),[_,opt] if opt=="--once");
+    let config = match args.as_slice() {
+        [path] | [path, _] if args.len() == 1 || once => Path::new(path),
+        _ => bail!("{USAGE}"),
+    };
+    let remote = NodeClient::connect(config)?;
+    let (dir, _lock) = private_spool(config)?;
+    let caps = capabilities();
+    let mut previous = String::new();
+    loop {
+        let tick = cycle(&remote, &dir, &caps);
+        if once {
+            tick?;
+            return Ok(());
+        }
+        let wait = match tick {
+            Ok(busy) => {
+                previous.clear();
+                if busy {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(2)
+                }
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if message != previous {
+                    eprintln!("回传或领取暂未完成：{message}");
+                    previous = message;
+                }
+                Duration::from_secs(4)
+            }
+        };
+        thread::sleep(wait);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn credentials_are_only_sent_over_tls_or_loopback() {
+        for bad in [
+            "http://10.1.2.3",
+            "https://me:pw@host",
+            "https://host/#token",
+            "ftp://localhost",
+        ] {
+            assert!(net::endpoint(bad).is_err());
+        }
+        for good in [
+            "http://127.0.0.1:8765",
+            "http://[::1]:8765",
+            "https://center.example/path",
+        ] {
+            assert!(net::endpoint(good).is_ok());
+        }
+    }
+    #[test]
+    fn receipt_survives_restart_and_same_device_cannot_run_twice() -> Result<()> {
+        let base = tempfile::tempdir()?;
+        let config = base.path().join("node.json");
+        let (spool, lock) = private_spool(&config)?;
+        assert!(private_spool(&config).is_err());
+        let id = Uuid::from_u128(5);
+        let body = json!({"id":id.to_string(),"lease":"test","message":"完成"});
+        save_receipt(&spool, id, &body)?;
+        drop(lock);
+        let (again, _lock) = private_spool(&config)?;
+        let read: Value = serde_json::from_reader(File::open(again.join(format!("{id}.json")))?)?;
+        assert_eq!(read, body);
+        Ok(())
+    }
+}

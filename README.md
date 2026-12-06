@@ -1,4 +1,10 @@
-﻿# Nexus
+﻿# 工作台（Crafting Table）
+
+工作台让手机和电脑进入同一个个人 AI 项目。云端保存对话、资料和任务，需要特定设备时，由那台设备执行并把结果送回项目。
+
+[源码与使用说明](crafting-table/) · [0.1.2 安装包](https://github.com/Ann5t/nexus/releases/tag/crafting-table-v0.1.2) · [短 PRD](crafting-table/docs/工作台-产品定义-v0.7.docx)
+
+## Nexus 1.x
 
 一个分布式的个人执行网络：**一台机器做入口，所有设备做手脚。**
 

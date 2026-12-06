@@ -1,0 +1,275 @@
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::body::Bytes;
+use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
+use rusqlite::{Connection, Row, ToSql, Transaction, TransactionBehavior, params};
+use tempfile::NamedTempFile;
+use tokio::sync::Semaphore;
+
+use crate::{
+    auth,
+    error::{Problem, Result},
+};
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+#[derive(Clone)]
+pub(crate) struct Store {
+    inner: Arc<StoreInner>,
+}
+
+struct StoreInner {
+    database: PathBuf,
+    blobs: PathBuf,
+    pending: Arc<Semaphore>,
+}
+
+impl Store {
+    pub(crate) fn open(folder: &Path) -> Result<Self> {
+        let blobs = folder.join("blobs");
+        auth::private_dir(&blobs)?;
+        let store = Self {
+            inner: Arc::new(StoreInner {
+                database: folder.join("desk.sqlite3"),
+                blobs,
+                pending: Arc::new(Semaphore::new(8)),
+            }),
+        };
+        let mut db = store.connect()?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        let tx = write_transaction(&mut db)?;
+        tx.execute_batch(SCHEMA)?;
+        ensure_column(&tx, "jobs", "project", "TEXT")?;
+        ensure_column(&tx, "jobs", "manage_files", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "jobs", "input_sha", "TEXT")?;
+        ensure_column(&tx, "projects", "ai_write", "INTEGER NOT NULL DEFAULT 1")?;
+        tx.commit()?;
+        Ok(store)
+    }
+
+    pub(crate) fn connect(&self) -> Result<Connection> {
+        let db = Connection::open(&self.inner.database)?;
+        db.busy_timeout(Duration::from_secs(10))?;
+        Ok(db)
+    }
+
+    pub(crate) async fn run<F, R>(&self, operation: F) -> Result<R>
+    where
+        F: FnOnce(&Self, &mut Connection) -> Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        let store = self.clone();
+        let permit = self
+            .inner
+            .pending
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(Problem::internal)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let mut db = store.connect()?;
+            operation(&store, &mut db)
+        })
+        .await
+        .map_err(Problem::internal)?
+    }
+
+    pub(crate) fn pair(&self, device: &str, token: &str) -> Result<()> {
+        let device = auth::device_id(device)?;
+        let db = self.connect()?;
+        let inserted = db.execute(
+            "INSERT INTO devices(id,hash) VALUES (?1,?2) ON CONFLICT(id) DO NOTHING",
+            params![device, auth::digest(token.as_bytes())],
+        )?;
+        if inserted == 0 {
+            return Err(Problem::conflict("此设备 ID 已登记。"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke(&self, device: &str) -> Result<()> {
+        let mut db = self.connect()?;
+        let tx = write_transaction(&mut db)?;
+        if tx.execute(
+            "DELETE FROM devices WHERE id=?1",
+            [auth::device_id(device)?],
+        )? == 0
+        {
+            return Err(Problem::missing("执行设备未登记。"));
+        }
+        tx.execute(
+            "UPDATE jobs SET touched=0 WHERE target=?1 AND status='running'",
+            [device],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn blob_path(&self, sha: &str) -> Result<PathBuf> {
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Problem::internal(io::Error::other(
+                "invalid stored content digest",
+            )));
+        }
+        Ok(self.inner.blobs.join(sha))
+    }
+
+    pub(crate) fn stage(&self, content: &[u8]) -> Result<StagedBlob> {
+        let sha = auth::digest(content);
+        let mut file = NamedTempFile::new_in(&self.inner.blobs)?;
+        file.write_all(content)?;
+        file.as_file().sync_all()?;
+        Ok(StagedBlob {
+            sha,
+            length: content.len() as u64,
+            file,
+        })
+    }
+
+    pub(crate) fn publish(&self, staged: StagedBlob) -> Result<String> {
+        let path = self.blob_path(&staged.sha)?;
+        match staged.file.persist_noclobber(&path) {
+            Ok(_) => {
+                #[cfg(unix)]
+                File::open(&self.inner.blobs)?.sync_all()?;
+            }
+            Err(error)
+                if error.error.kind() == io::ErrorKind::AlreadyExists
+                    && blob_is_present(&path, staged.length)? => {}
+            Err(error) => return Err(error.error.into()),
+        }
+        Ok(staged.sha)
+    }
+
+    pub(crate) fn reclaim(&self, db: &mut Connection, sha: &str) -> Result<()> {
+        let tx = write_transaction(db)?;
+        let referenced = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM materials WHERE sha=?1 AND status<>'purged'
+            UNION ALL SELECT 1 FROM jobs WHERE input_sha=?1 OR result_sha256=?1)",
+            [sha],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !referenced {
+            match fs::remove_file(self.blob_path(sha)?) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn reclaim_purged(&self) -> Result<()> {
+        let mut db = self.connect()?;
+        let digests = select(
+            &db,
+            "SELECT DISTINCT sha FROM materials WHERE status='purged'",
+            &[],
+            |row| row.get::<_, String>(0),
+        )?;
+        for sha in digests {
+            self.reclaim(&mut db, &sha)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn blob(&self, sha: Option<&str>, old: Option<Vec<u8>>) -> Result<Option<Blob>> {
+        if let Some(content) = old {
+            return Ok(Some(Blob::Legacy(Bytes::from(content))));
+        }
+        sha.filter(|sha| !sha.is_empty())
+            .map(|sha| Ok(Blob::Disk(File::open(self.blob_path(sha)?)?)))
+            .transpose()
+    }
+}
+
+pub(crate) fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+pub(crate) fn write_transaction(db: &mut Connection) -> Result<Transaction<'_>> {
+    Ok(db.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+fn ensure_column(tx: &Transaction<'_>, table: &str, name: &str, sql_type: &str) -> Result<()> {
+    let count: u32 = tx.query_row(
+        "SELECT count(*) FROM pragma_table_info(?1) WHERE name=?2",
+        [table, name],
+        |row| row.get(0),
+    )?;
+    if count == 0 {
+        tx.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {name} {sql_type};"
+        ))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn select<T>(
+    db: &Connection,
+    query: &str,
+    parameters: &[&dyn ToSql],
+    row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
+    Ok(db
+        .prepare(query)?
+        .query_map(parameters, row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn blob_is_present(path: &Path, length: u64) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() == length => Ok(true),
+        Ok(_) => Err(Problem::internal(io::Error::other(
+            "stored content length or type differs",
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) struct StagedBlob {
+    pub(crate) sha: String,
+    pub(crate) length: u64,
+    file: NamedTempFile,
+}
+
+pub(crate) enum Blob {
+    Disk(File),
+    Legacy(Bytes),
+}
+
+impl Blob {
+    pub(crate) fn size(&self) -> Result<u64> {
+        match self {
+            Self::Disk(file) => Ok(file.metadata()?.len()),
+            Self::Legacy(bytes) => Ok(bytes.len() as u64),
+        }
+    }
+
+    pub(crate) fn encode(self) -> Result<String> {
+        use base64::Engine;
+        match self {
+            Self::Legacy(bytes) => Ok(STANDARD.encode(bytes)),
+            Self::Disk(file) => {
+                let mut writer = EncoderWriter::new(Vec::new(), &STANDARD);
+                io::copy(
+                    &mut file.take(super::validate::MAX_INPUT as u64 + 1),
+                    &mut writer,
+                )?;
+                String::from_utf8(writer.finish()?).map_err(Problem::internal)
+            }
+        }
+    }
+}

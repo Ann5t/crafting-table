@@ -1,0 +1,20 @@
+[Unit]
+Description=Crafting Table paired execution node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=antou
+Group=antou
+UMask=0077
+StateDirectory=antou
+StateDirectoryMode=0700
+EnvironmentFile=-/etc/antou/worker.env
+ExecStart=/usr/local/bin/antou-worker /var/lib/antou/node.device.json
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

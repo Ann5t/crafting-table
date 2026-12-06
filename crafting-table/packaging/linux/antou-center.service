@@ -1,0 +1,17 @@
+[Unit]
+Description=Crafting Table personal project center
+After=network.target
+
+[Service]
+User=antou
+Group=antou
+UMask=0077
+StateDirectory=antou
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/antou-center --data /var/lib/antou serve
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

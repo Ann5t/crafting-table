@@ -1,0 +1,33 @@
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, hash TEXT NOT NULL, seen REAL DEFAULT 0, caps TEXT DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, conversation TEXT NOT NULL, created REAL NOT NULL,
+    prompt TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+    context TEXT NOT NULL, filename TEXT, input BLOB, status TEXT NOT NULL DEFAULT 'queued',
+    lease TEXT, touched REAL, message TEXT DEFAULT '', actual_model TEXT DEFAULT '', provider_request TEXT DEFAULT '',
+    pages INTEGER DEFAULT 0, result BLOB, result_sha256 TEXT DEFAULT '',
+    project TEXT, manage_files INTEGER NOT NULL DEFAULT 0, input_sha TEXT
+);
+CREATE INDEX IF NOT EXISTS pending ON jobs(target,status,created);
+CREATE INDEX IF NOT EXISTS history ON jobs(conversation,created);
+CREATE TABLE IF NOT EXISTS conversation_archives (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, ai_write INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS materials (
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, original_name TEXT NOT NULL, name TEXT NOT NULL,
+    sha TEXT NOT NULL, bytes INTEGER NOT NULL, body BLOB, extracted TEXT NOT NULL,
+    actor TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS material_project ON materials(project,status,created);
+CREATE TABLE IF NOT EXISTS material_reads(job TEXT,material TEXT,name TEXT,sha TEXT,PRIMARY KEY(job,material,sha));
+CREATE TABLE IF NOT EXISTS material_writes(job TEXT,call_id TEXT,signature TEXT,receipt TEXT,PRIMARY KEY(job,call_id));
+CREATE TABLE IF NOT EXISTS project_watches (
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, phrase TEXT NOT NULL, created REAL NOT NULL,
+    UNIQUE(project,phrase)
+);
+CREATE TABLE IF NOT EXISTS dot_notices (
+    id TEXT PRIMARY KEY, watch TEXT NOT NULL, material TEXT NOT NULL, name TEXT NOT NULL,
+    sha TEXT NOT NULL, excerpt TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
+    UNIQUE(watch,sha)
+);
+INSERT OR IGNORE INTO settings VALUES ('models','{"deepseek":"","minimax":"MiniMax-M4"}');
+INSERT OR IGNORE INTO settings VALUES ('default','minimax');
