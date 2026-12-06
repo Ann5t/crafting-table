@@ -10,7 +10,7 @@
 | Android | Android 10 x86_64 模拟器覆盖安装，沿用测试登录，从应用入口冷启动并用系统选择器交办 PDF。退出应用后中心继续任务，逐页 PNG 和 ZIP 校验一致。ARM64 包沿用 0.1.2 的签名身份。 |
 | 资料、恢复与重跑 | 本机用 16 MiB、128 MiB 原件测试分块上传、传输中断、下载摘要、跨项目权限和版本冲突。检查重跑保留原参数且重复确认只创建一项任务。独立中心恢复了运行中备份的登录、资料原件和加密模型授权。 |
 | 模型 | 中心调用 DeepSeek `deepseek-flash`，另一个已授权执行端调用 MiniMax `MiniMax-M4`，都核对了回执和计费来源。Windows 官方 Codex 用 `gpt-6.2-sol` 在同一会话内续聊，并归入同一项目。 |
-| 真机与外部依赖 | 阿里云 x64 中心和执行端在隔离环境完成实际调度。Windows 的 MATLAB R2026a 本地回归获得可核验的热仿真结果。树莓派 4B 实测读回 4 个温度值，核对了 Windows 输入的 SHA-256 与版本来源。MATLAB 初始化 GPU 时崩溃，跨机自动调度也遇到 MATLAB 间歇性退出。Dot 通过资料、归档与去重回归，外部订阅试读受中心出口连接错误阻断。GitHub Actions 因账号账单或消费限额未启动。 |
+| 真机与外部依赖 | 阿里云 x64 中心和执行端在隔离环境完成实际调度。Windows 的 MATLAB R2026a 本地回归获得可核验的热仿真结果。树莓派 4B 实测读回 4 个温度值，核对了 Windows 输入的 SHA-256 与版本来源。MATLAB 初始化 GPU 时崩溃，跨机自动调度也遇到 MATLAB 间歇性退出。Dot 通过资料、归档与去重回归。阿里云中心成功读到 Rust 1.100.1 的官方订阅并生成带原文出处的线索。Windows 本地出口返回合成 DNS 地址，触发订阅的公网地址校验。GitHub Actions 因账号账单或消费限额未启动。 |
 
 使用 [project_workflows.py](tests/project_workflows.py) 复验资料版本和任务来源。附加参数 `--large-files` 增加 128 MiB 原件，`--matlab` 使用本机 MATLAB，`--codex-account` 使用本机已登录的 ChatGPT 账户。备份与还原入口见 [backup_center.py](packaging/backup_center.py)。
 
