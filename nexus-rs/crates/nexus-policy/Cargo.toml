@@ -1,6 +1,0 @@
-[package]
-name = "nexus-policy"
-description = "危险命令分级：L0 只读 / L1 可逆 / L2 破坏性 / L3 高危。"
-version.workspace = true
-edition.workspace = true
-license.workspace = true

@@ -33,6 +33,6 @@
 | 树莓派 4B | 板上只读核对为 Model B Rev 1.5、8 GB 规格，Debian 13 (trixie)、arm64、glibc 2.41；已有 pdfinfo 和 pdftoppm。 | 无界面执行端、ARM 软件和硬件实测。 |
 | 阿里云 | 用户指定的唯一云中心。实际镜像、CPU 架构、配额与可用空间以该实例为准。 | 中心服务、持久存储、云端模型或工具任务。 |
 
-Nexus 保留为设备协议、旧记录、适配器与发布回归的参考。1.1.8 发布资料记录了 Windows 和树莓派的任务回传、文件摘要、重连和安卓交互。其设备清单来自 `GET /api/state` 的 `nodes`。本次使用新执行端的 `nexus-devices` 只读接口核实，原 Nexus 1.1.8 仍在运行，能看到在线的 Windows x86_64 和 Linux aarch64 两台设备。工作台使用自己的项目数据和配对身份。旧节点要执行工作台任务时，单独配对新执行端。[Nexus 发布记录](https://github.com/Ann5t/nexus/releases)
+Nexus 保留为设备协议、旧记录、适配器与发布回归的参考。1.1.8 发布资料记录了 Windows 和树莓派的任务回传、文件摘要、重连和安卓交互。其设备清单来自 `GET /api/state` 的 `nodes`。本次使用新执行端的 `nexus-devices` 只读接口核实，原 Nexus 1.1.8 仍在运行，能看到在线的 Windows x86_64 和 Linux aarch64 两台设备。工作台使用自己的项目数据和配对身份。旧节点要执行工作台任务时，单独配对新执行端。[Nexus 发布记录](https://github.com/Ann5t/crafting-table/releases/tag/v1.1.8)
 
 界面和完整产品约定见[短 PRD](docs/工作台-产品定义-v0.7.docx)，平台职责见[技术方案](TECHNICAL-PLAN.md)。

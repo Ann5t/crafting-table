@@ -1,45 +1,18 @@
-# Rust
-nexus-rs/target/
-target/
-desktop/target/
-
-# 数据库与运行时产物
-*.db
-*.log
-app/*.log
-app/*.err
-artifacts/
-dist/
-
-# 凭据
-nexus.token
-app/.ssh/
-.ssh/
-app/.pi.pid
-
-# Python 遗留
 .venv/
 __pycache__/
-*.pyc
-lab/*.txt
+state/
+*.device.json
+*.device.outbox/
+target/
+*.outbox/
 
-# 系统
-.DS_Store
-Thumbs.db
-
-# 大文件不进仓库（发布产物走 Releases）
-*.apk
-app/nexusd-linux-x64
-app/pkg/
-app/agent.deb
-
-# 用户上传的附件
-uploads/
-
-# 本地截图与临时文件
-app/phone-shot.png
-app/nexus-prefs.xml
-app/*apk*.png
-audit-file.bin*
-memory/audit-*
-muted.txt
+# Local credentials and device data
+.env
+.env.*
+!.env.example
+owner.key
+*.dpapi
+*.jks
+*.keystore
+*.sqlite3
+*.sqlite3-*

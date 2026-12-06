@@ -1,6 +1,0 @@
-[package]
-name = "nexus-attach"
-description = "附件校验：能收什么、多大、叫什么名。纯逻辑。"
-version.workspace = true
-edition.workspace = true
-license.workspace = true

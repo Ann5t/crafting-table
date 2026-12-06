@@ -6,7 +6,7 @@
 
 2026 年 12 月 7 日，中文系统的应用入口使用「工作台」，英文入口使用「Crafting Table」。Windows 实机从新桌面图标启动，关于页显示双名与 0.1.2。手机与电脑沿用已有登录，均能查看树莓派交付的两页结果。云中心保留原项目及 ZIP，树莓派用原配对恢复心跳。[四端升级记录](DEPLOYMENT.md)
 
-Rust 工作区通过格式检查、严格 Clippy 和 10 项单元测试。Android 发布包已核对原签名、默认英文及简繁中文名称资源。Windows 安装程序在隔离环境分别通过 13 项中文、13 项英文快捷方式检查，包括保留用户自建的同名入口。[发布包校验值](https://github.com/Ann5t/nexus/releases/download/crafting-table-v0.1.2/SHA256SUMS.txt)
+Rust 工作区通过格式检查、严格 Clippy 和 10 项单元测试。Android 发布包已核对原签名、默认英文及简繁中文名称资源。Windows 安装程序在隔离环境分别通过 13 项中文、13 项英文快捷方式检查，包括保留用户自建的同名入口。[发布包校验值](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/SHA256SUMS.txt)
 
 ## 0.1.0 至 0.1.1 已测结果
 

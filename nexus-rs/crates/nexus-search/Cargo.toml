@@ -1,6 +1,0 @@
-[package]
-name = "nexus-search"
-description = "统一的检索：记忆、任务、适配器放在同一套排序规则里。"
-version.workspace = true
-edition.workspace = true
-license.workspace = true

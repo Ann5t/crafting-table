@@ -1,1 +1,0 @@
-@reboot sleep 20; cd $HOME && setsid nohup ./nexus-agentd.new --hub 100.110.180.57:9500 --id annst-pi --os linux --tags rpi,arm >$HOME/agent.log 2>&1 </dev/null

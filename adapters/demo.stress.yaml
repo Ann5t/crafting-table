@@ -1,9 +1,0 @@
-id: demo.stress
-display: 演示：从输出里提取应力
-os: []
-run:
-  cmd: echo
-  args: ['MAXIMUM STRESS = 214.6 MPa']
-  timeout_sec: 30
-parse:
-  stress_max: 'MAXIMUM STRESS\s*=\s*([0-9.]+)'

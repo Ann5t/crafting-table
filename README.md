@@ -1,182 +1,109 @@
-﻿# 工作台（Crafting Table）
+# 工作台（Crafting Table）
 
-工作台让手机和电脑进入同一个个人 AI 项目。云端保存对话、资料和任务，需要特定设备时，由那台设备执行并把结果送回项目。
+工作台的正式交互入口是 Windows 桌面软件和 Android 应用。一个自有服务端保存对话、模型配置、资料和任务。电脑或边缘设备还可运行执行端，在本机处理并回传结果。
 
-[源码与使用说明](crafting-table/) · [0.1.2 安装包](https://github.com/Ann5t/nexus/releases/tag/crafting-table-v0.1.2) · [短 PRD](crafting-table/docs/工作台-产品定义-v0.7.docx)
+**0.1.2** 使用中文名「工作台」和英文名「Crafting Table」。已有安装可以覆盖升级，继续使用同一服务端、项目和设备配对。Windows 和 Android 客户端共用 Slint 界面，使用系统文件选择器。[个人设备部署](DEPLOYMENT.md) · [产品与设计基线](PRODUCT-BASELINE.md) · [首版验收记录](TEST-PLAN.md) · [短 PRD](docs/工作台-产品定义-v0.7.docx)
 
-## Nexus 1.x
+## 安装原生应用
 
-一个分布式的个人执行网络：**一台机器做入口，所有设备做手脚。**
-
-你在浏览器（或手机）里说一句话，它自己判断该找哪台机器、把命令发过去、把结果拿回来。
-Windows 那台跑 ANSYS，树莓派那台读 GPIO，云上那台做长期任务——**你现在面对的只有一个对话框**。
-
-```
-        ┌──────────────┐
-        │   浏览器 / 手机  │
-        └──────┬───────┘
-               │ HTTP（带 token）
-        ┌──────▼───────┐
-        │    nexusd     │  ← 一个二进制：hub + 本机 agent + 前端
-        │  注册表 调度   │
-        │  记忆 策略 审计 │
-        └──┬────┬───┬──┘
-    TCP/NDJSON  │   │
-    ┌───────────▼┐ ┌▼──────────┐ ┌▼─────────┐
-    │  Windows   │ │ 树莓派 aarch64 │ │ 以后任何设备 │
-    │ ANSYS/GUI  │ │ GPIO/编译   │ │  ...      │
-    └────────────┘ └───────────┘ └──────────┘
-```
-
-## 现在能做什么
-
-| 能力 | 状态 | 怎么说 |
+| 设备 | 安装包 | 使用方式 |
 |---|---|---|
-| 跨设备派任务 | ✅ | `在树莓派上跑 uname -m` |
-| 能力匹配 | ✅ | `os=windows AND tag:rpi`（支持 `*` 通配） |
-| 任务流式输出 | ✅ | 边跑边看 stdout |
-| 取消 / 超时 | ✅ | 杀掉整棵进程树；每条任务有自己的超时 |
-| 记忆 | ✅ | `记住：xxx`，全局 markdown，可编辑 |
-| 文件传输 | ✅ | 推到设备、从设备拉回（单次 8 MB） |
-| 截图 | ✅ | `截图` → 存 PNG，可回传 |
-| 定时任务 | ✅ | `定时 0 8 * * * 在 windows 上跑 echo hi` |
-| 工程软件适配器 | ✅ | YAML 定义命令/参数/产物/解析规则 |
-| 危险命令分级 | ✅ | L0 只读 / L1 可逆 / L2 需确认 / L3 直接拦 |
-| GUI 动作 | ⚠️ | `点击 100 200`、`输入 xxx`，**每次都要确认** |
-| 审计 | ✅ | 谁在什么时候动了什么，JSONL |
-| 急停 | ✅ | 一键取消所有任务并拒绝新任务 |
-| 检索 | ✅ | `搜 应力` → 记忆 + 任务 + 适配器一起搜 |
-| 趋势 | ✅ | 最近 12 小时任务量的字符柱状图 |
-| 通知 | ✅ | Webhook，去重 + 免打扰 |
-| 定时简报 | ✅ | `定时简报 0 8 * * *`，到点推到提醒与 Webhook |
-| 幂等与重试 | ✅ | 同 key 10 分钟内只跑一次；失败按适配器预算重试 |
-| 导出脚本 | ✅ | 任务详情里「下载脚本」，出 .ps1/.sh |
-| 指标 | ✅ | `/api/metrics`，Prometheus 文本 |
-| 观看窗口标题 | ❌ | 受限令牌下读不到，见"已知限制" |
-| 视觉理解 | ❌ | 图片能存能看，但"看懂"还没接 |
+| Windows x64 | [用户级安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/Crafting-Table-Setup-0.1.2-windows-x64.exe) | 安装后从开始菜单打开「工作台」。安装程序附带可独立运行的中心和执行端。 |
+| 华为 Android 10，arm64 | [0.1.2 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/Crafting-Table-0.1.2-android-arm64.apk) | 由本人在手机上确认安装，打开「工作台」，填写与电脑相同的中心地址和管理凭据。旧版可直接覆盖安装。 |
+| 树莓派 4B，64 位系统 | [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/crafting-table-0.1.2-aarch64-unknown-linux-gnu.tar.gz) | 在中心登记设备，板上用自己的配对文件启动执行端。 |
+| 阿里云 Linux | [x86-64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/crafting-table-0.1.2-x86_64-unknown-linux-gnu.tar.gz) · [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/crafting-table-0.1.2-aarch64-unknown-linux-gnu.tar.gz) | 用 `uname -m` 确认架构，再按包内说明运行中心与云端执行端。 |
 
-## 装
+安装文件的完整性可对照 [SHA-256 清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/SHA256SUMS.txt)。本轮使用个人开发签名生成 Android 包，Windows 包为未签名的个人试用构建。
 
-三种都从 [Releases](https://github.com/Ann5t/nexus/releases) 拿。
+**先在 Windows 试用。** 打开开始菜单里的「启动本机测试中心」，保持其窗口运行。打开「工作台」，在「设置」中连接 `http://127.0.0.1:8765`，管理凭据见 `%LOCALAPPDATA%\Antou\center\owner.key`。这个中心的数据会保存在本机。首次登录后可新建项目或直接发起独立对话。
 
-**Windows**
+**试一次两页 PDF。** 在独立对话点「添加 PDF」，选择[两页样本](tests/two-pages.pdf)，提交。任务完成后可保存两张 PNG 或一个 ZIP。执行 PDF 的节点需要 Poppler 的 `pdfinfo` 和 `pdftoppm` 在 PATH 中，也可以将环境变量 `ANTOU_POPPLER_BIN` 指向其目录。在执行端运行 `antou-worker --capabilities` 可以确认是否提供 `pdf` 能力。
 
-```
-nexus-setup-1.1.8.exe   →  双击，下一步到底
-```
+**使用自己的云中心。** 解压 Linux 服务包后，运行 `sudo sh ./install-server.sh --with-worker` 安装中心和云端执行端。安装程序会保留已有项目和设备配对。在阿里云 ECS 上，如果 Tailscale 拦截了云机自己的 DNS 应答，安装程序会检测并提供一次性修复。手机和 Windows 连接同一个私网 HTTPS 地址，各执行设备使用独立配对文件。重装客户端无需重新配置云机的 DNS。[网络准备](NETWORK-SETUP.md) · [Linux 安装与配对](packaging/linux/INSTALL.md)
 
-装完开始菜单有个 "Nexus Hub"，点开会打印一个带 token 的网址。
+**选择模型。** 在「设置」里指定默认连接与模型，在对话的「任务选项」里可为一次请求指定模型和执行位置。DeepSeek、MiniMax 的密钥从实际发请求节点的 `ANTOU_DEEPSEEK_KEY`、`ANTOU_MINIMAX_KEY` 读取。节点按需设置 `ANTOU_OUTBOUND_PROXY`。PDF 转图直接使用本地工具。ChatGPT Pro 100 的 Codex 原会话接续仍需独立开发与账号验收。
 
-**Linux（amd64 / arm64）**
+项目的「资料」用于共享原件、控制 AI 的写入权限和恢复误删文件。「线索」可登记关注词，新上传且匹配的资料会留下带原文的记录，归档后可找回。「搜索」可查对话、资料和线索。设备分工和后续验收见[技术方案](TECHNICAL-PLAN.md)。
 
-```bash
-sudo dpkg -i nexus-hub_1.1.8_amd64.deb     # 当入口
-sudo dpkg -i nexus-agent_1.1.8_arm64.deb   # 当节点
-```
+## 开发与复验
 
-hub 装完自动启动：`systemctl status nexusd`，token 在 `journalctl -u nexusd` 里。
-节点需要先填 hub 地址：`echo 'HUB=127.0.0.1:9500' | sudo tee /etc/nexus/agent.conf`，然后 `sudo systemctl enable --now nexus-agent`。
-
-**安卓**
-
-```
-nexus-1.1.8.apk  →  允许"未知来源"后安装 → 填 hub 地址和 token
-```
-
-手机端是个 WebView 壳，不跑 agent——**它负责看和指挥**。
-
-手机连电脑上的 hub（USB 最省事，不用管防火墙）：
-
-```bash
-adb reverse tcp:8080 tcp:8080      # 手机 127.0.0.1:8080 → 电脑 8080
-```
-
-APP 里填 `http://127.0.0.1:8080` 和启动日志里的 token。走 Wi-Fi 就把地址换成电脑的局域网 IP。
-
-窄屏下界面是单栏：左上角 **≡** 拉出抽屉（会话 / 六个面板 / 设备列表），顶栏右侧是**急停**。
-
-## 五分钟上手
-
-1. 起 hub：`nexusd 8080`，日志里那行 `http://127.0.0.1:8080/?token=...` 用浏览器打开；
-2. 说：`跑 echo hello`。本机 agent 会执行，输出出现在卡片里；
-3. 加设备：说 `添加设备`，拿到配对码，在另一台机器上跑
-   `nexus-agentd --hub <hub地址>:<hub端口> --code <码>`；
-4. 说 `设备` 看在线情况，说 `在 <名字> 上跑 <命令>` 指定机器。
-
-## 常用命令
-
-| 你说 | 它做什么 |
-|---|---|
-| `跑 <命令>` | 本机执行 |
-| `在树莓派上跑 <命令>` | 按名字/标签找设备 |
-| `os=windows 上跑 <命令>` | 按能力表达式找 |
-| `截图` | 抓屏，存到 artifacts/ |
-| `记录一下：xxx` / `记住：xxx` | 写进记忆 |
-| `添加设备` | 出配对码 |
-| `定时 0 8 * * * 在 windows 上跑 echo hi` | 定时任务 |
-| `跑适配器 ansys.static` | 用 YAML 适配器跑 |
-| `搜 xxx` | 记忆 + 任务 + 适配器一起搜 |
-| `趋势` / `简报` / `审计` | 看历史 / 24h 摘要 / 操作记录 |
-| `点击 100 200` / `输入 xxx` | GUI 动作（L2，需确认） |
-| `急停` / `恢复` | 全局刹车 |
-| `定时简报 0 8 * * *` | 每天推一次简报 |
-| `$ <命令>` | 直接跑（手机打不了中文时用） |
-
-## 开发
-
-```bash
-cd nexus-rs
-cargo test          # 112 个测试
-cargo clippy --all-targets -- -D warnings
-```
-
-打安装包：
+Rust 代码位于 `crates/center`、`crates/worker`、`crates/app` 和 `crates/mobile-platform`。从本目录可以构建 Windows 程序并运行业务回归，Android 的构建与签名见[手机构建说明](android/README.md)。
 
 ```powershell
-.\app\dist.ps1      # Windows + Linux arm64 → dist/
+cargo build --locked --release -p antou-center -p antou-worker -p antou-app
+python tests/native_e2e.py --center target/release/antou-center.exe --worker target/release/antou-worker.exe
 ```
 
-CI（GitHub Actions）在推 `v*` 标签时自动产出全部安装包并挂到 Release。
+回归在临时目录中运行，使用真实中心、执行端和 PDF 工具。模型回执由本机测试服务提供。可额外传入 `--nexus <nexusd.exe 路径>`，在隔离数据目录验证对旧版设备清单的只读兼容。
 
-## 仓库结构
+Linux 归档以 glibc 2.28 为目标。开发环境准备好两种 Rust Linux 目标、Zig 和 cargo-zigbuild 后，从本目录运行以下命令即可重建。打包脚本使用 Python 3.11 或更高版本。
 
-```
-nexus-rs/crates/
-  nexus-protocol   信封与能力表达式（无 IO）
-  nexus-hub        注册表 + 调度 + 策略闸门
-  nexus-agent      执行、截图、GUI 动作
-  nexusd           守护进程：hub + 本机 agent + HTTP/UI
-  nexus-agentd     纯节点二进制
-  nexus-store      redb 持久化
-  nexus-memory     记忆（markdown）
-  nexus-duty       值班简报
-  nexus-policy     L0-L3 分级
-  nexus-cron       cron 解析
-  nexus-notify     通知策略
-  nexus-adapter    YAML 适配器
-  nexus-metrics    Prometheus 文本
-  nexus-search     统一检索
-  nexus-audit      审计
-  nexus-trend      按小时聚合
-  nexus-attach     附件校验
-nexus-rs/web/      前端（编进二进制）
-android/           安卓壳
-adapters/          YAML 适配器示例
-docs/              设计语言 / 协议 / 验收清单 / 交付说明
+```sh
+cargo zigbuild --locked --release -p antou-center -p antou-worker --target x86_64-unknown-linux-gnu.2.28 --target aarch64-unknown-linux-gnu.2.28
+python packaging/linux/build-archives.py --target-dir target
 ```
 
-## 已知限制（写清楚，不藏）
+<details>
+<summary>早期 Python 网页原型的运行与回归说明</summary>
 
-- **窗口标题读不到**：受限令牌（沙箱跑）下 `MainWindowTitle` 全空；正常安装的 daemon 不受影响。GUI 动作因此采用"直接发坐标"的方式。
-- **视觉理解未接**：图片能上传、能显示，但不会"看懂"。别指望它解释截图。
-- **文件单次 8 MB**：大模型文件要靠分片，还没做。
-- **通知只有 Webhook**：邮件/IM 需要自己搭接收端。
-- **没有账号体系**：一个 token 就是全部权限，适合个人用，不适合多人共享。
+## 启动 Python 参考原型
 
-## 许可
+Windows 需已安装 Python 3.12。双击本目录中的 `start-windows.cmd` 即可创建虚拟环境、安装依赖并打开浏览器。首次安装依赖需要联网。也可在本目录手动启动。
 
-私有项目，未授权。
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe server.py start --open
+```
 
-- HTTP 接口一览：[docs/API.md](docs/API.md)
+Linux 可用 `python3 -m venv .venv` 创建环境，再用 `.venv/bin/python` 执行相同的安装和启动命令。默认入口是 `http://127.0.0.1:8765`。在其他浏览器登录时使用服务端的 `state/owner.key`。对话、任务及文件保存在同目录的 `desk.sqlite3`。云端或手机接入应通过自己的 HTTPS 入口转发到服务端。
 
-- 交付结论与证据：[docs/结论.md](docs/结论.md)
+## 试一次 PDF 转图片
+
+在浏览器点 **PDF 转图片**，选 `tests/two-pages.pdf`，保留 **自动选择** 并点 **发送**。这个任务只用 PDF 工具，可以直接关闭页面。在另一个浏览器登录同一中心，从 **最近对话** 打开该任务，即可预览每页 PNG 或下载压缩包。样例第 1 页为红色，第 2 页为蓝色。
+
+## 接入执行设备
+
+在项目中的操作与独立对话使用同一套已授权的执行设备。
+
+先在服务端登记设备。下面的命令可在本机第二个终端演练。
+
+```powershell
+.\.venv\Scripts\python.exe server.py pair test-node --out test-node.device.json
+.\.venv\Scripts\python.exe runner.py test-node.device.json
+```
+
+接入另一台物理设备时，在登记命令末尾加上 `--server https://你的中心域名`。将本目录的程序和这台设备专属的配对文件复制到设备，在其 Python 环境安装同一份依赖，再运行 `runner.py`。配对文件只授予领取和回报本设备任务的权限。管理凭据由本人保管。
+
+**自动选择** 优先在中心执行，中心缺少所需工具或 AI 连接时，选择能执行且在线的设备。也可在 **执行位置** 指定设备。任务会等到该设备上线并具备所需能力。回传中断时，执行端会在本地暂存结果，恢复连接后回报。执行中失联且没有结果时，界面显示待确认。
+
+## 接入模型
+
+在实际发出模型请求的服务端或设备进程中设置相应环境变量，然后启动该进程。DeepSeek 使用 `ANTOU_DEEPSEEK_KEY`，MiniMax 使用 `ANTOU_MINIMAX_KEY`。目前分别连接 DeepSeek 官方 API 和 MiniMax 国内 API。密钥由对应进程本地读取。
+
+在任一管理客户端点 **AI 连接**，填入账号可用的模型 ID 并保存默认连接。发送前可改选执行位置或连接。选中具体连接后，可在 **本次模型 ID** 指定一次性模型，发出后恢复默认。另一台设备续聊时会收到这段对话已完成的文字上下文。结果中可查看执行设备、模型及服务商返回的请求编号。遇到额度或授权错误，任务显示原因，由你决定是否再发起。
+
+## 在项目里共享资料
+
+1. 点 **新建项目**，打开 **资料**，可一次选多份文件上传，每份上限 12 MiB。点击 **对话** 或在另一台设备进入同一项目，即可提问。项目内所有对话和分派到设备上的任务共用这个目录。
+2. 对话可按需检索和读取资料，回复下的 **查阅资料** 可打开相应原件。开发版能从可复制文字的 PDF、DOCX、TXT、Markdown、CSV 等提取正文。当前每份最多提取 18 万字符，PDF 最多取前 100 页。图片、录音、扫描 PDF 等保存原件，标为 **仅原件**。
+3. 在项目对话里可直接要求 AI “根据两份资料写一份核对笔记存回项目”。项目默认允许 AI 按你的要求新建笔记、重命名和移入回收站。关闭 **允许项目 AI 整理资料** 后，读权限保留，后续写操作立即停止。项目设置跨端同步，所选模型需支持工具调用。
+4. **移到回收站** 后，文件立即退出该项目的检索和读取范围。可恢复，也可在回收站彻底删除原件。历史对话保留已说过的话和当时查阅的资料名。
+
+Dot 的首版方案是从项目对话和资料识别未决问题，遇到新材料、任务结果或到了复查时间，再查项目内和已授权的外部来源。有新证据能填补缺口或揭示相关机会才发消息，并附上原文位置。重复线索合并，无需回复，归档后仍可找回。后台发现与主动推送仍在设计阶段。
+
+## 复验
+
+```powershell
+.\.venv\Scripts\python.exe tests/smoke.py
+```
+
+测试启动临时中心和独立设备进程，实际转换两页 PDF，检查图片顺序、像素和摘要，并验证重复提交、断线回传及中心重启。模型部分使用本机模拟服务，核对请求发自哪个进程、使用了哪个模型、上下文是否连续。增加 `--browser-python <已安装 Playwright 的 Python>` 可验证手机视口提交并关闭页面后，在全新电脑会话下载结果。可用 `--browser-exe <Edge 或 Chromium 路径>` 指定浏览器。
+
+以上 Python 原型使用 Windows 本机的独立进程和浏览器会话验收。原生版本的结果见[验收记录](TEST-PLAN.md)。
+
+</details>
+
+## 历史版本
+
+[Nexus 1.x 源码](https://github.com/Ann5t/crafting-table/tree/archive/nexus-1.x) · [Nexus 1.1.8 安装包](https://github.com/Ann5t/crafting-table/releases/tag/v1.1.8)
