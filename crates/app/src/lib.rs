@@ -3,6 +3,7 @@
 mod api;
 #[cfg(not(target_os = "android"))]
 mod desktop;
+mod drafts;
 mod platform;
 mod session;
 mod view;
@@ -10,7 +11,7 @@ mod worker;
 
 #[cfg(not(target_os = "android"))]
 pub use desktop::DesktopPlatform;
-pub use platform::{InputFile, Platform, Settings};
+pub use platform::{InputFile, LocalRecord, Platform, Settings};
 
 slint::include_modules!();
 

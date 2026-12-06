@@ -262,6 +262,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "slint",
  "slint-build",
  "tempfile",
@@ -308,9 +309,9 @@ version = "0.2.0"
 dependencies = [
  "antou-app",
  "jni 0.22.4",
- "serde_json",
  "slint",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

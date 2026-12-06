@@ -1,8 +1,8 @@
 //! JNI bridge between the shared app and Android's document and credential APIs.
 
-use antou_app::{InputFile, Platform, Settings};
+use antou_app::{InputFile, LocalRecord, Platform};
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::refs::Global;
 use jni::sys::{jint, jlong};
 use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 type Document = (String, File);
 type DocumentResult = Result<Option<Document>, String>;
@@ -118,43 +119,34 @@ impl AndroidPlatform {
 }
 
 impl Platform for AndroidPlatform {
-    fn load_settings(&self) -> Result<Option<Settings>, String> {
-        let payload: Option<String> =
-            self.call("无法读取已保存的连接设置。", |env| {
-                let value = env
-                    .call_method(
-                        &self.activity,
-                        jni_str!("loadSettings"),
-                        jni_sig!(() -> java.lang.String),
-                        &[],
-                    )?
-                    .l()?;
-                if value.is_null() {
-                    return Ok(None);
-                }
-                Ok(Some(env.cast_local::<JString>(value)?.try_to_string(env)?))
-            })?;
-        payload
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
-            .map_err(|_| "已保存的连接设置无法解析。".to_owned())
+    fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        self.call("无法读取本机保存的数据。", |env| {
+            let name = JString::from_str(env, record.name())?;
+            let value = env
+                .call_method(
+                    &self.activity,
+                    jni_str!("loadLocal"),
+                    jni_sig!((java.lang.String) -> byte[]),
+                    &[JValue::Object(&name)],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            let value = env.cast_local::<JByteArray>(value)?;
+            Ok(Some(Zeroizing::new(env.convert_byte_array(&value)?)))
+        })
     }
 
-    fn store_settings(&self, settings: Option<&Settings>) -> Result<(), String> {
-        let payload = settings
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|_| "无法编码连接设置。".to_owned())?;
-        self.call("无法保存连接设置。", |env| {
-            let payload = match payload {
-                Some(payload) => JObject::from(JString::from_str(env, payload)?),
-                None => JObject::null(),
-            };
+    fn store_local(&self, record: LocalRecord, payload: &[u8]) -> Result<(), String> {
+        self.call("无法保存本机数据。", |env| {
+            let name = JString::from_str(env, record.name())?;
+            let bytes = env.byte_array_from_slice(payload)?;
             env.call_method(
                 &self.activity,
-                jni_str!("storeSettings"),
-                jni_sig!((java.lang.String) -> void),
-                &[JValue::Object(&payload)],
+                jni_str!("storeLocal"),
+                jni_sig!((java.lang.String, byte[]) -> void),
+                &[JValue::Object(&name), JValue::Object(&bytes)],
             )?
             .v()
         })

@@ -1,6 +1,7 @@
 use crate::api::{
     Error, MaterialHistory, Models, ProjectEvent, ReferenceInput, SearchHit, State, StateUpdate,
 };
+use crate::drafts::{Attempt, Drafts, Location};
 use crate::view::{
     device_options, render, render_external_sources, render_history, render_leads,
     render_materials, render_model_connection, render_options, render_search, render_timeline,
@@ -125,10 +126,13 @@ struct Session {
     deferred: Option<(Command, Flight)>,
     next_poll: Instant,
     state: State,
+    drafts: Drafts,
+    draft_scope: Option<String>,
     cursor: Option<String>,
     project: String,
     conversation: String,
     pending_submission: Option<Submission>,
+    submit_after_draft: Option<(u64, Box<Submission>)>,
     submitted_job: Option<String>,
     draft_references: Vec<DraftReference>,
     pending_project: Option<(String, String)>,
@@ -158,17 +162,28 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     let (send, commands) = mpsc::sync_channel(1);
     let (report, events) = mpsc::sync_channel(1);
     let (progress, updates) = mpsc::sync_channel(1);
+    let wake_ui = {
+        let weak = ui.as_weak();
+        move || {
+            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_background_ready());
+        }
+    };
+    let drafts = Drafts::start(platform.clone(), wake_ui.clone())
+        .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
     std::thread::Builder::new()
         .name("antou-network".into())
         .spawn(move || {
             let mut worker = Worker::new(platform.as_ref());
             while let Ok(command) = commands.recv() {
                 let result = worker.execute(command, |message| {
-                    let _ = progress.try_send(message);
+                    if progress.try_send(message).is_ok() {
+                        wake_ui();
+                    }
                 });
                 if report.send(result).is_err() {
                     break;
                 }
+                wake_ui();
             }
         })
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
@@ -178,10 +193,13 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         deferred: None,
         next_poll: Instant::now(),
         state: State::default(),
+        drafts,
+        draft_scope: None,
         cursor: None,
         project: String::new(),
         conversation: String::new(),
         pending_submission: None,
+        submit_after_draft: None,
         submitted_job: None,
         draft_references: Vec::new(),
         pending_project: None,
@@ -200,11 +218,25 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         pending_timeline: None,
     }));
 
+    let timer = Rc::new(Timer::default());
     let weak = ui.as_weak();
     let owner = session.clone();
+    let deadline = timer.clone();
     ui.on_action(move |action, id, arg| {
         if let Some(ui) = weak.upgrade() {
-            owner.borrow_mut().action(&ui, action, id.as_str(), arg);
+            let mut session = owner.borrow_mut();
+            session.action(&ui, action, id.as_str(), arg);
+            session.arm_timer(&ui, &deadline);
+        }
+    });
+    let weak = ui.as_weak();
+    let owner = session.clone();
+    let deadline = timer.clone();
+    ui.on_draft_edited(move |text| {
+        if let Some(ui) = weak.upgrade() {
+            let mut session = owner.borrow_mut();
+            session.edit_draft(&ui, text.as_str());
+            session.arm_timer(&ui, &deadline);
         }
     });
     let weak = ui.as_weak();
@@ -235,12 +267,14 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         }
     });
 
-    let timer = Timer::default();
     let weak = ui.as_weak();
     let owner = session.clone();
-    timer.start(TimerMode::Repeated, Duration::from_millis(90), move || {
+    ui.on_background_ready(move || {
         let Some(ui) = weak.upgrade() else { return };
         let mut session = owner.borrow_mut();
+        if session.drafts.receive() {
+            session.dispatch(&ui, Command::Restore { url: None }, Flight::Start);
+        }
         if let Ok(message) = updates.try_recv() {
             notice(&ui, message, false);
         }
@@ -255,18 +289,76 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if session.active.is_none() && ui.get_connected() && Instant::now() >= session.next_poll {
+        session.drafts.flush_due();
+        session.resume_submission(&ui);
+        session.render_draft_status(&ui);
+        if session.can_poll(&ui) && Instant::now() >= session.next_poll {
             session.dispatch(&ui, Command::Refresh(None), Flight::Poll);
         }
+        session.arm_timer(&ui, &timer);
     });
 
-    session
-        .borrow_mut()
-        .dispatch(&ui, Command::Restore { url: None }, Flight::Start);
-    ui.run()
+    ui.set_busy(true);
+    let result = ui.run();
+    session.borrow_mut().drafts.finish();
+    result
 }
 
 impl Session {
+    fn can_poll(&self, ui: &MainWindow) -> bool {
+        self.active.is_none() && self.submit_after_draft.is_none() && ui.get_connected()
+    }
+
+    fn arm_timer(&self, ui: &MainWindow, timer: &Timer) {
+        let next = self.can_poll(ui).then_some(self.next_poll);
+        if let Some(due) = self.drafts.due().into_iter().chain(next).min() {
+            let weak = ui.as_weak();
+            timer.start(
+                TimerMode::SingleShot,
+                due.saturating_duration_since(Instant::now()),
+                move || {
+                    if let Some(ui) = weak.upgrade() {
+                        ui.invoke_background_ready();
+                    }
+                },
+            );
+        } else {
+            timer.stop();
+        }
+    }
+
+    fn draft_location(&self) -> Option<Location> {
+        Some(Location {
+            scope: self.draft_scope.clone()?,
+            project: self.project.clone(),
+            conversation: self.conversation.clone(),
+        })
+    }
+
+    fn edit_draft(&mut self, ui: &MainWindow, text: &str) {
+        if let Some(location) = self.draft_location() {
+            self.drafts.edit(location, text);
+        }
+        self.render_draft_status(ui);
+    }
+
+    fn reveal_draft(&self, ui: &MainWindow) {
+        let text = self
+            .draft_location()
+            .map_or("", |key| self.drafts.text(&key));
+        ui.set_draft(text.into());
+        self.render_draft_status(ui);
+    }
+
+    fn render_draft_status(&self, ui: &MainWindow) {
+        let status = if ui.get_draft().is_empty() || self.draft_scope.is_none() {
+            ""
+        } else {
+            self.drafts.status()
+        };
+        ui.set_draft_status(status.into());
+    }
+
     fn action(&mut self, ui: &MainWindow, action: Action, id: &str, arg: i32) {
         if ui.get_busy() {
             return;
@@ -286,18 +378,17 @@ impl Session {
             Action::SignOut => Command::SignOut(self.last_url.clone()),
             Action::Refresh => Command::Refresh(None),
             Action::SelectProject => {
-                self.project = id.to_owned();
                 ui.set_history_archived(false);
-                self.open_chat(ui, "");
+                self.open_chat(ui, Some(id.to_owned()), "");
                 return;
             }
             Action::NewChat => {
                 ui.set_history_archived(false);
-                self.open_chat(ui, "");
+                self.open_chat(ui, None, "");
                 return;
             }
             Action::SelectChat => {
-                self.open_chat(ui, id);
+                self.open_chat(ui, None, id);
                 return;
             }
             Action::Attach => Command::PickAttachment(AttachmentKind::Chat),
@@ -330,6 +421,21 @@ impl Session {
                 let Some(submission) = self.submission(ui) else {
                     return;
                 };
+                // Save the id before a request can reach the center and lose its reply.
+                if let Some(location) = self.draft_location()
+                    && let Some(revision) = self.drafts.mark_attempt(
+                        &location,
+                        Attempt {
+                            id: submission.id.clone(),
+                            retry_key: submission.draft.retry_key(),
+                        },
+                    )
+                {
+                    self.submit_after_draft = Some((revision, Box::new(submission)));
+                    ui.set_busy(true);
+                    notice(ui, "正在提交任务…", false);
+                    return;
+                }
                 Command::Submit(Box::new(submission))
             }
             Action::CreateProject => {
@@ -848,10 +954,17 @@ impl Session {
     fn pending(&mut self, draft: Draft) -> Submission {
         let submission = match self.pending_submission.take() {
             Some(pending) if pending.draft == draft => pending,
-            _ => Submission {
-                id: Uuid::new_v4().to_string(),
-                draft,
-            },
+            _ => {
+                let id = self
+                    .draft_location()
+                    .and_then(|location| {
+                        self.drafts
+                            .retry_id(&location, &draft.retry_key()?)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                Submission { id, draft }
+            }
         };
         self.pending_submission = Some(submission.clone());
         submission
@@ -1124,9 +1237,14 @@ impl Session {
         }))
     }
 
-    fn open_chat(&mut self, ui: &MainWindow, conversation: &str) {
-        self.conversation = conversation.to_owned();
-        self.clear_draft(ui);
+    fn open_chat(&mut self, ui: &MainWindow, project: Option<String>, conversation: &str) {
+        let project = project.unwrap_or_else(|| self.project.clone());
+        if self.project != project || self.conversation != conversation {
+            self.project = project;
+            self.conversation = conversation.to_owned();
+            self.reset_composer(ui);
+            self.reveal_draft(ui);
+        }
         ui.set_follow_latest(true);
         ui.set_nav_open(false);
         ui.set_pane(Pane::Conversation);
@@ -1187,9 +1305,8 @@ impl Session {
             }
             _ => {}
         }
-        self.project = project;
         ui.set_history_archived(matches!(kind.as_str(), "chat" | "artifact") && archived);
-        self.open_chat(ui, &conversation);
+        self.open_chat(ui, Some(project), &conversation);
         match kind.as_str() {
             "notice" => {
                 let archived = self
@@ -1222,9 +1339,8 @@ impl Session {
         revision: Option<u64>,
     ) {
         if self.project != project {
-            self.project = project;
             ui.set_history_archived(false);
-            self.open_chat(ui, "");
+            self.open_chat(ui, Some(project.to_owned()), "");
         }
         ui.set_pane(Pane::Materials);
         if self.state.supports("material_history") {
@@ -1250,9 +1366,9 @@ impl Session {
             return false;
         };
         let conversation = job.conversation.clone();
-        self.project = job.project.clone().unwrap_or_default();
+        let project = job.project.clone().unwrap_or_default();
         ui.set_history_archived(job.archived);
-        self.open_chat(ui, &conversation);
+        self.open_chat(ui, Some(project), &conversation);
         ui.set_focused_job(id.into());
         ui.set_follow_latest(false);
         ui.set_conversation_offset(0.);
@@ -1343,7 +1459,8 @@ impl Session {
             format!("{draft}\n\n{citation}")
         };
         self.pending_submission = None;
-        ui.set_draft(combined.into());
+        ui.set_draft(combined.as_str().into());
+        self.edit_draft(ui, &combined);
         ui.set_pane(Pane::Conversation);
         notice(ui, "引用已放入当前对话输入框。", false);
     }
@@ -1357,7 +1474,7 @@ impl Session {
         ));
     }
 
-    fn clear_draft(&mut self, ui: &MainWindow) {
+    fn reset_composer(&mut self, ui: &MainWindow) {
         self.pending_submission = None;
         self.draft_references.clear();
         self.render_draft_references(ui);
@@ -1370,6 +1487,17 @@ impl Session {
         ui.set_provider_choice(0);
         ui.set_manage_files(false);
         self.update_dispatch_options(ui, None);
+    }
+
+    fn resume_submission(&mut self, ui: &MainWindow) {
+        if self
+            .submit_after_draft
+            .as_ref()
+            .is_some_and(|(revision, _)| !self.drafts.awaiting(*revision))
+            && let Some((_, submission)) = self.submit_after_draft.take()
+        {
+            self.dispatch(ui, Command::Submit(submission), Flight::User);
+        }
     }
 
     fn dispatch(&mut self, ui: &MainWindow, mut command: Command, flight: Flight) {
@@ -1409,7 +1537,7 @@ impl Session {
     fn complete(&mut self, ui: &MainWindow, result: Result<Event, Error>) {
         let flight = self.active.take().unwrap_or(Flight::Poll);
         self.next_poll = Instant::now() + SYNC_INTERVAL;
-        ui.set_busy(false);
+        ui.set_busy(self.submit_after_draft.is_some());
         match result {
             Ok(Event::Link {
                 url,
@@ -1420,22 +1548,50 @@ impl Session {
                 ui.set_saved_login(saved);
                 ui.set_center_url(url.as_str().into());
                 ui.set_center_token("".into());
-                if let Some(mut state) = snapshot {
-                    self.clear_draft(ui);
-                    if !ui.get_connected() || self.last_url != url {
+                if let Some((mut state, scope)) = snapshot {
+                    self.drafts
+                        .acknowledge(&scope, |id| state.jobs.iter().any(|job| job.id == id));
+                    if self.draft_scope.as_deref() != Some(scope.as_str()) || !ui.get_connected() {
+                        let draft = self.drafts.most_recent(&scope, |location| {
+                            (location.project.is_empty()
+                                || state.projects.iter().any(|p| p.id == location.project))
+                                && (location.conversation.is_empty()
+                                    || state.jobs.iter().any(|j| {
+                                        j.conversation == location.conversation
+                                            && j.project.as_deref().unwrap_or("")
+                                                == location.project
+                                    }))
+                        });
                         let latest = state.jobs.iter().find(|job| !job.archived);
-                        self.project = latest
-                            .and_then(|job| job.project.clone())
-                            .unwrap_or_default();
-                        self.conversation =
-                            latest.map_or_else(String::new, |job| job.conversation.clone());
+                        (self.project, self.conversation) = match draft {
+                            Some(location) => (location.project, location.conversation),
+                            None => (
+                                latest
+                                    .and_then(|job| job.project.clone())
+                                    .unwrap_or_default(),
+                                latest.map_or_else(String::new, |job| job.conversation.clone()),
+                            ),
+                        };
+                        self.draft_scope = Some(scope);
+                        self.reset_composer(ui);
+                        self.reveal_draft(ui);
                         self.clear_search(ui);
                         ui.set_pane(Pane::Conversation);
                         ui.set_trash_open(false);
                         ui.set_nav_open(false);
-                        ui.set_history_archived(false);
+                        ui.set_history_archived(
+                            state
+                                .jobs
+                                .iter()
+                                .any(|job| job.conversation == self.conversation && job.archived),
+                        );
                         ui.set_follow_latest(true);
                         self.submitted_job = None;
+                    } else if !ui.get_attachment().is_empty() {
+                        // Re-authentication discards the worker's open file handle.
+                        ui.set_attachment("".into());
+                        ui.set_pdf_conversion(false);
+                        self.pending_submission = None;
                     }
                     ui.set_connected(true);
                     ui.set_reconnecting(false);
@@ -1493,8 +1649,19 @@ impl Session {
                 notice(ui, "", false);
             }
             Ok(Event::Submitted { id, conversation }) => {
-                self.conversation = conversation;
-                self.clear_draft(ui);
+                let composer = self
+                    .pending_submission
+                    .take()
+                    .is_some_and(|item| item.draft.research.is_none());
+                if composer && let Some(location) = self.draft_location() {
+                    self.drafts.edit(location, "");
+                    self.drafts.flush();
+                }
+                if composer || self.conversation != conversation {
+                    self.conversation = conversation;
+                    self.reset_composer(ui);
+                    self.reveal_draft(ui);
+                }
                 if !ui.get_focused_job().is_empty() {
                     ui.set_focused_job("".into());
                     ui.set_follow_latest(true);
@@ -1507,9 +1674,8 @@ impl Session {
             }
             Ok(Event::CreatedProject(id)) => {
                 self.pending_project = None;
-                self.project = id;
                 ui.set_history_archived(false);
-                self.open_chat(ui, "");
+                self.open_chat(ui, Some(id), "");
                 notice(ui, "项目已创建。", false);
                 self.next_poll = Instant::now();
             }
@@ -1592,8 +1758,13 @@ impl Session {
                 self.next_poll = Instant::now();
             }
             Ok(Event::AssignedConversation { id, project }) => {
+                let from = self.draft_location();
                 self.project = project;
                 self.conversation = id;
+                if let (Some(from), Some(to)) = (from, self.draft_location()) {
+                    self.drafts.move_to(from, to);
+                    self.reveal_draft(ui);
+                }
                 ui.set_pane(Pane::Conversation);
                 render(ui, &self.state, &self.project, &self.conversation);
                 notice(ui, "已归入项目，正在同步对话。", false);
@@ -1741,7 +1912,11 @@ impl Session {
         self.material_history = None;
         self.project_events.clear();
         self.pending_timeline = None;
-        self.clear_draft(ui);
+        self.draft_scope = None;
+        self.submit_after_draft = None;
+        ui.set_busy(false);
+        self.reset_composer(ui);
+        self.render_draft_status(ui);
         self.clear_search(ui);
         ui.set_connected(false);
         ui.set_reconnecting(false);

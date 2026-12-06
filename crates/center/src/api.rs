@@ -256,10 +256,15 @@ struct StateQuery {
 async fn get_state(
     State(app): State<App>,
     query: std::result::Result<Query<StateQuery>, QueryRejection>,
-) -> Result<Json<Value>> {
+) -> Result<Json<synchronization::StateResponse>> {
     let cursor = query.ok().and_then(|Query(query)| query.cursor);
     app.store
-        .run(move |store, db| synchronization::response(jobs::state(store, db)?, cursor.as_deref()))
+        .run(move |store, db| {
+            Ok(synchronization::response(
+                jobs::state(store, db)?,
+                cursor.as_deref(),
+            ))
+        })
         .await
         .map(Json)
 }

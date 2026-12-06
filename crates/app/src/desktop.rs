@@ -1,5 +1,6 @@
-use crate::{InputFile, Platform, Settings};
+use crate::{InputFile, LocalRecord, Platform};
 use std::io::Write;
+use zeroize::Zeroizing;
 
 /// Native desktop file picker and per-user credential storage.
 pub struct DesktopPlatform;
@@ -23,45 +24,31 @@ mod windows {
         OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
         OPENFILENAMEW,
     };
-    use zeroize::{Zeroize, Zeroizing};
+    use zeroize::Zeroize;
 
     impl Platform for DesktopPlatform {
-        fn load_settings(&self) -> Result<Option<Settings>, String> {
-            let stored = match fs::read(settings_path()?) {
+        fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+            let mut stored = match fs::read(local_path(record)?) {
                 Ok(value) => value,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(_) => return Err("无法读取本机连接设置。".to_owned()),
+                Err(_) => return Err("无法读取本机保存的数据。".to_owned()),
             };
-            let mut stored = stored;
-            let plain = protect(&mut stored, false)?;
-            serde_json::from_slice(&plain)
-                .map(Some)
-                .map_err(|_| "本机连接设置已损坏。".to_owned())
+            protect(&mut stored, false).map(Some)
         }
 
-        fn store_settings(&self, settings: Option<&Settings>) -> Result<(), String> {
-            let path = settings_path()?;
-            let Some(settings) = settings else {
-                return match fs::remove_file(path) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(_) => Err("无法清除本机连接设置。".to_owned()),
-                };
-            };
-            let mut plain =
-                Zeroizing::new(serde_json::to_vec(settings).map_err(|_| "无法保存本机连接设置。")?);
+        fn store_local(&self, record: LocalRecord, payload: &[u8]) -> Result<(), String> {
+            let path = local_path(record)?;
+            let mut plain = Zeroizing::new(payload.to_vec());
             let protected = protect(&mut plain, true)?;
             let parent = path.parent().ok_or("本机设置目录未找到。")?;
             fs::create_dir_all(parent).map_err(|_| "无法创建本机设置目录。")?;
             let mut pending =
-                NamedTempFile::new_in(parent).map_err(|_| "无法创建本机设置文件。")?;
+                NamedTempFile::new_in(parent).map_err(|_| "无法准备本机数据文件。")?;
             pending
                 .write_all(&protected)
                 .and_then(|_| pending.as_file().sync_all())
-                .map_err(|_| "无法写入本机连接设置。")?;
-            pending
-                .persist(path)
-                .map_err(|_| "无法更新本机连接设置。")?;
+                .map_err(|_| "无法写入本机数据。")?;
+            pending.persist(path).map_err(|_| "无法更新本机数据。")?;
             Ok(())
         }
 
@@ -94,9 +81,13 @@ mod windows {
         }
     }
 
-    fn settings_path() -> Result<PathBuf, String> {
+    fn local_path(record: LocalRecord) -> Result<PathBuf, String> {
         std::env::var_os("LOCALAPPDATA")
-            .map(|path| PathBuf::from(path).join("Antou").join("connection.dpapi"))
+            .map(|path| {
+                PathBuf::from(path)
+                    .join("Antou")
+                    .join(format!("{}.dpapi", record.name()))
+            })
             .ok_or_else(|| "Windows 本机数据目录未找到。".to_owned())
     }
 
@@ -246,12 +237,12 @@ mod windows {
 
 #[cfg(not(windows))]
 impl Platform for DesktopPlatform {
-    fn load_settings(&self) -> Result<Option<Settings>, String> {
+    fn load_local(&self, _: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         Ok(None)
     }
 
-    fn store_settings(&self, _: Option<&Settings>) -> Result<(), String> {
-        Err("此平台仅在本次运行期间保留登录。".to_owned())
+    fn store_local(&self, _: LocalRecord, _: &[u8]) -> Result<(), String> {
+        Err("此平台仅在本次运行期间保留本机数据。".to_owned())
     }
 
     fn pick_input(&self, _: bool) -> Result<Option<InputFile>, String> {

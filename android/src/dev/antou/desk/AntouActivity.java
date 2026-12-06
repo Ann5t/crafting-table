@@ -16,7 +16,6 @@ import android.webkit.MimeTypeMap;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.Key;
 import java.security.KeyStore;
@@ -160,14 +159,14 @@ public final class AntouActivity extends NativeActivity {
         return "application/octet-stream";
     }
 
-    public synchronized String loadSettings() throws GeneralSecurityException, IOException {
-        String stored = settings().getString(SETTINGS_KEY, null);
+    public synchronized byte[] loadLocal(String record) throws GeneralSecurityException, IOException {
+        String stored = settings().getString(storageKey(record), null);
         if (stored == null) {
             return null;
         }
         ByteBuffer encoded = ByteBuffer.wrap(Base64.decode(stored, Base64.NO_WRAP));
         if (encoded.remaining() < IV_LENGTH + AUTH_TAG_BITS / Byte.SIZE) {
-            throw new IOException("Stored connection settings are incomplete");
+            throw new IOException("Stored local data is incomplete");
         }
         byte[] iv = new byte[IV_LENGTH];
         encoded.get(iv);
@@ -175,13 +174,13 @@ public final class AntouActivity extends NativeActivity {
         encoded.get(encrypted);
         Cipher cipher = Cipher.getInstance(CIPHER);
         cipher.init(Cipher.DECRYPT_MODE, secretKey(false), new GCMParameterSpec(AUTH_TAG_BITS, iv));
-        return new String(cipher.doFinal(encrypted), StandardCharsets.UTF_8);
+        return cipher.doFinal(encrypted);
     }
 
-    public synchronized void storeSettings(String payload) throws GeneralSecurityException, IOException {
+    public synchronized void storeLocal(String record, byte[] payload) throws GeneralSecurityException, IOException {
         SharedPreferences.Editor settings = settings().edit();
         if (payload == null) {
-            settings.remove(SETTINGS_KEY);
+            settings.remove(storageKey(record));
         } else {
             Cipher cipher = Cipher.getInstance(CIPHER);
             cipher.init(Cipher.ENCRYPT_MODE, secretKey(true));
@@ -189,12 +188,20 @@ public final class AntouActivity extends NativeActivity {
             if (iv.length != IV_LENGTH) {
                 throw new GeneralSecurityException("Invalid IV from Android Keystore");
             }
-            byte[] encrypted = cipher.doFinal(payload.getBytes(StandardCharsets.UTF_8));
+            byte[] encrypted = cipher.doFinal(payload);
             byte[] stored = ByteBuffer.allocate(iv.length + encrypted.length).put(iv).put(encrypted).array();
-            settings.putString(SETTINGS_KEY, Base64.encodeToString(stored, Base64.NO_WRAP));
+            settings.putString(storageKey(record), Base64.encodeToString(stored, Base64.NO_WRAP));
         }
         if (!settings.commit()) {
-            throw new IOException("Could not save connection settings");
+            throw new IOException("Could not save local data");
+        }
+    }
+
+    private static String storageKey(String record) {
+        switch (record) {
+            case "connection": return SETTINGS_KEY;
+            case "drafts": return "drafts.v1";
+            default: throw new IllegalArgumentException("Unknown local record");
         }
     }
 

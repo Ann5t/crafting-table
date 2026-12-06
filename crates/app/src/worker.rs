@@ -4,6 +4,7 @@ use crate::api::{
 };
 use crate::{Platform, Settings};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -21,6 +22,26 @@ pub(crate) struct Draft {
     pub codex_session: Option<String>,
     pub research: Option<ResearchOrder>,
     pub references: Vec<ReferenceInput>,
+}
+
+impl Draft {
+    pub fn retry_key(&self) -> Option<String> {
+        if self.attachment.is_some() || self.research.is_some() || !self.references.is_empty() {
+            return None;
+        }
+        let request = serde_json::to_vec(&(
+            &self.prompt,
+            &self.project,
+            &self.conversation,
+            &self.target,
+            &self.provider,
+            &self.model,
+            self.manage_files,
+            &self.codex_session,
+        ))
+        .ok()?;
+        Some(format!("{:x}", Sha256::digest(request)))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -162,7 +183,7 @@ pub(crate) enum Event {
     Link {
         url: String,
         saved: bool,
-        snapshot: Option<State>,
+        snapshot: Option<(State, String)>,
         notice: Option<Error>,
     },
     SignedOut(Option<String>),
@@ -246,14 +267,15 @@ impl<'a> Worker<'a> {
                 let state = connection.verify()?;
                 settings.url = settings.url.trim().to_owned();
                 let url = settings.url.clone();
-                let warning = self.platform.store_settings(Some(&settings)).err();
+                let warning = self.platform.store_settings(&settings).err();
+                let scope = connection.draft_scope();
                 self.connection = Some(connection);
                 self.attachment = None;
                 Ok(Event::Link {
                     url,
                     saved: warning.is_none(),
                     notice: warning.map(Error::from),
-                    snapshot: Some(state),
+                    snapshot: Some((state, scope)),
                 })
             }
             Command::SignOut(url) => {
@@ -263,9 +285,7 @@ impl<'a> Worker<'a> {
                     url,
                     token: String::new(),
                 };
-                Ok(Event::SignedOut(
-                    self.platform.store_settings(Some(&saved)).err(),
-                ))
+                Ok(Event::SignedOut(self.platform.store_settings(&saved).err()))
             }
             command => {
                 let result = self.execute_connected(command, &progress);
@@ -300,12 +320,13 @@ impl<'a> Worker<'a> {
             }
             let connection = Connection::new(&settings)?;
             let state = connection.verify()?;
+            let scope = connection.draft_scope();
             self.connection = Some(connection);
             self.attachment = None;
             return Ok(Event::Link {
                 url,
                 saved: true,
-                snapshot: Some(state),
+                snapshot: Some((state, scope)),
                 notice: None,
             });
         }
@@ -322,11 +343,12 @@ impl<'a> Worker<'a> {
             Ok((connection, state))
         }) {
             Ok((connection, state)) => {
+                let scope = connection.draft_scope();
                 self.connection = Some(connection);
                 Ok(Event::Link {
                     url,
                     saved,
-                    snapshot: Some(state),
+                    snapshot: Some((state, scope)),
                     notice: None,
                 })
             }

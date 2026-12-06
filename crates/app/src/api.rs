@@ -7,6 +7,7 @@ use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -521,6 +522,14 @@ impl Connection {
             authorization,
             client,
         })
+    }
+
+    pub fn draft_scope(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.url.as_str());
+        hash.update([0]);
+        hash.update(self.authorization.as_bytes());
+        format!("{:x}", hash.finalize())
     }
 
     pub fn verify(&self) -> Result<State, Error> {

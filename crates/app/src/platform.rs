@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Connection profile stored using the operating system's credential protection.
 #[derive(Serialize, Deserialize)]
@@ -25,13 +25,47 @@ pub struct InputFile {
     pub read: Box<dyn Read + Send>,
 }
 
-/// File and credential operations, called on the application's worker thread.
-pub trait Platform: Send + Sync + 'static {
-    /// Load previously protected connection settings.
-    fn load_settings(&self) -> Result<Option<Settings>, String>;
+/// Records kept in the platform's protected local storage.
+#[derive(Clone, Copy)]
+pub enum LocalRecord {
+    /// Center address and owner credential.
+    Connection,
+    /// Unsent text written on this device.
+    Drafts,
+}
 
-    /// Save protected settings, or remove them if `settings` is `None`.
-    fn store_settings(&self, settings: Option<&Settings>) -> Result<(), String>;
+impl LocalRecord {
+    /// Identifier shared with platform storage implementations.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Connection => "connection",
+            Self::Drafts => "drafts",
+        }
+    }
+}
+
+/// File and credential operations, called on the application's worker threads.
+pub trait Platform: Send + Sync + 'static {
+    /// Read a protected record or return `None` when it does not exist.
+    fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
+
+    /// Replace a protected record atomically.
+    fn store_local(&self, record: LocalRecord, payload: &[u8]) -> Result<(), String>;
+
+    /// Load previously protected connection settings.
+    fn load_settings(&self) -> Result<Option<Settings>, String> {
+        self.load_local(LocalRecord::Connection)?
+            .map(|payload| serde_json::from_slice(&payload))
+            .transpose()
+            .map_err(|_| "本机连接设置已损坏。".to_owned())
+    }
+
+    /// Save the connection settings under the current system user.
+    fn store_settings(&self, settings: &Settings) -> Result<(), String> {
+        let payload =
+            Zeroizing::new(serde_json::to_vec(settings).map_err(|_| "无法编码连接设置。")?);
+        self.store_local(LocalRecord::Connection, &payload)
+    }
 
     /// Prompt for an original document, returning `None` if the user cancels.
     fn pick_input(&self, pdf_only: bool) -> Result<Option<InputFile>, String>;

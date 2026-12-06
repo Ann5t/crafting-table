@@ -524,11 +524,17 @@ component Composer inherits Rectangle {
     in property <bool> busy;
     in property <bool> compact;
     in property <bool> keyboard-open;
+    in property <bool> desktop-shortcuts;
+    in property <string> draft-status;
+    property <bool> can-send: !root.busy && (root.draft != "" || root.attachment != "");
+    property <bool> custom-dispatch: root.target > 0 || root.provider > 0 || root.override-model != "" ||
+        root.codex-session != "" || root.manage;
     in property <length> options-height-limit;
     property <bool> options;
     property <bool> manage-references;
     in property <bool> short-controls;
     callback action(Action, string, int);
+    callback draft-edited(string);
     background: #ffffff;
     border-color: Theme.line;
     border-width: 1px;
@@ -544,11 +550,24 @@ component Composer inherits Rectangle {
             enabled: !root.busy;
             placeholder-text: "问一个问题，或交代下一步";
             accessible-label: "消息";
+            edited(text) => { root.draft-edited(text); }
+            key-pressed(event) => {
+                if root.desktop-shortcuts && root.can-send && event.text == Key.Return &&
+                    event.modifiers.control && !event.modifiers.alt && !event.modifiers.shift {
+                    root.action(Action.submit, "", 0);
+                    return accept;
+                }
+                return reject;
+            }
             wrap: word-wrap;
             font-size: 1rem * (root.compact ? 17 / 14 : 1);
             min-height: root.keyboard-open ? 48px : root.compact ? 56px : 70px;
             preferred-height: root.keyboard-open ? 56px : root.compact ? 75px : 86px;
             max-height: 100px;
+        }
+        if root.draft-status != "" && !root.keyboard-open : Detail {
+            text: root.draft-status;
+            overflow: elide;
         }
         if root.attachment != "" : HorizontalLayout {
             spacing: 6px;
@@ -665,8 +684,11 @@ component Composer inherits Rectangle {
                 pressed => { root.action(Action.attach-pdf, "", 0); }
             }
             ActionButton {
-                label: root.short-controls ? (root.options ? "收起" : "选项") : (root.options ? "收起选项" : "任务选项");
-                accessible-label: root.options ? "收起任务选项" : "任务选项";
+                label: root.options ? (root.short-controls ? "收起" : "收起选项") :
+                    root.custom-dispatch ? (root.short-controls ? "已选" : "选项已设定") :
+                    (root.short-controls ? "选项" : "任务选项");
+                accessible-label: root.options ? "收起任务选项" :
+                    root.custom-dispatch ? "任务选项，已为本次设置" : "任务选项";
                 side-padding: root.compact ? 6px : 12px;
                 button-height: root.compact ? 44px : 38px;
                 selected: root.options;
@@ -674,11 +696,12 @@ component Composer inherits Rectangle {
             }
             Rectangle { horizontal-stretch: 1; }
             ActionButton {
-                label: "提交";
+                label: root.pdf-conversion ? "转换" : "发送";
+                accessible-label: root.pdf-conversion ? "将 PDF 转成图片" : "发送消息";
                 side-padding: root.compact ? 8px : 12px;
                 button-height: root.compact ? 44px : 38px;
                 primary: true;
-                enabled: !root.busy && (root.draft != "" || root.attachment != "");
+                enabled: root.can-send;
                 pressed => { root.action(Action.submit, "", 0); }
             }
         }
@@ -777,6 +800,7 @@ export component MainWindow inherits Window {
     in property <string> connection-label: "未连接中心";
     in property <string> attachment;
     in property <bool> pdf-conversion;
+    in property <string> draft-status;
     in property <[string]> draft-references;
     in property <string> notice;
     in property <bool> alert;
@@ -834,6 +858,8 @@ export component MainWindow inherits Window {
         (root.evidence.length > 0 || root.device-status.length > 1);
     property <bool> about-open;
     property <image> empty-preview;
+    callback background-ready;
+    callback draft-edited(string);
     callback action(Action, string, int);
     callback toggle-trash;
     callback toggle-archived;
@@ -1288,6 +1314,9 @@ export component MainWindow inherits Window {
                                 compact: root.compact;
                                 short-controls: root.compact && (root.content-width < 325px || 1rem > 17px);
                                 keyboard-open: root.keyboard-open;
+                                desktop-shortcuts: !root.use-window-insets;
+                                draft-status: root.draft-status;
+                                draft-edited(text) => { root.draft-edited(text); }
                                 options-height-limit: root.keyboard-open ? 65px : max(90px, root.content-height * 0.29);
                                 draft <=> root.draft;
                                 override-model <=> root.override-model;

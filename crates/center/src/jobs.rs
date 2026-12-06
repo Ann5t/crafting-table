@@ -15,6 +15,7 @@ use crate::{
     error::{Problem, Result},
     library, references, search,
     storage::{Blob, StagedBlob, Store, now, select, write_transaction},
+    synchronization::{Sections, section},
     validate::{MAX_INPUT, MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
     vault::{self, Vault},
 };
@@ -183,7 +184,7 @@ fn provenance(db: &Connection, query: &str) -> Result<HashMap<String, Vec<Source
     Ok(grouped)
 }
 
-pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
+pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
     let clock = now();
     let tx = db.transaction()?;
     let Settings { models, default } = settings(&tx)?;
@@ -262,11 +263,34 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
             retry_of:row.get(24)?,retried_as:row.get(25)?, sources,outputs,references,
         })
     })?;
-    Ok(
-        json!({"models":models,"default":default,"projects":projects,"materials":materials,"devices":device_state,
-            "jobs":jobs,"watches":watches,"notices":notices,"conversations":conversations,"connections":connections,
-            "features":["job_retry","streamed_materials","material_history","project_timeline","dot_sources","research","conversation_project","model_connections","chat_attachments","structured_references","state_cursor"]}),
-    )
+    Ok(Sections::from([
+        section("models", &models)?,
+        section("default", &default)?,
+        section("projects", &projects)?,
+        section("materials", &materials)?,
+        section("devices", &device_state)?,
+        section("jobs", &jobs)?,
+        section("watches", &watches)?,
+        section("notices", &notices)?,
+        section("conversations", &conversations)?,
+        section("connections", &connections)?,
+        section(
+            "features",
+            &[
+                "job_retry",
+                "streamed_materials",
+                "material_history",
+                "project_timeline",
+                "dot_sources",
+                "research",
+                "conversation_project",
+                "model_connections",
+                "chat_attachments",
+                "structured_references",
+                "state_cursor",
+            ],
+        )?,
+    ]))
 }
 
 pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Result<Value> {
