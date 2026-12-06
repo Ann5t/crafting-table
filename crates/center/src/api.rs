@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -7,12 +7,13 @@ use axum::{
         ConnectInfo, DefaultBodyLimit, Path, Query, Request, State,
         rejection::{JsonRejection, QueryRejection},
     },
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     fs::File,
@@ -29,10 +30,13 @@ use crate::{
     library,
     search::{self, Criteria},
     storage::{Blob, Store},
-    validate::{MAX_INPUT, MAX_RESULT},
+    validate::{MAX_INPUT, MAX_MATERIAL, MAX_RESULT},
+    vault,
 };
 
 const SMALL_JSON: usize = 128 * 1024;
+#[path = "project_routes.rs"]
+mod project_routes;
 const INPUT_JSON: usize = MAX_INPUT.div_ceil(3) * 4 + SMALL_JSON;
 const RESULT_JSON: usize = MAX_RESULT.div_ceil(3) * 4 + 2_000_000;
 
@@ -50,6 +54,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         uploads: Arc::new(Semaphore::new(4)),
     };
     let owner_routes = Router::new()
+        .merge(project_routes::routes())
         .route("/api/state", get(get_state))
         .route("/api/search", get(search_records))
         .route(
@@ -82,10 +87,24 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
             "/api/projects/{project}/materials/{material}",
             get(material_file),
         )
+        .route(
+            "/api/projects/{project}/materials/{material}/content",
+            put(upload_content).layer(middleware::from_fn_with_state(app.clone(), limit_uploads)),
+        )
         .route("/api/artifacts/{job}/{name}", get(artifact))
         .route(
             "/api/config",
             post(configure).layer(DefaultBodyLimit::max(SMALL_JSON)),
+        )
+        .route(
+            "/api/connections/{provider}",
+            post(save_connection)
+                .delete(delete_connection)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/jobs/{job}/retry",
+            post(retry_task).layer(DefaultBodyLimit::max(SMALL_JSON)),
         )
         .route(
             "/api/jobs",
@@ -103,6 +122,10 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         .route(
             "/node/pulse",
             post(pulse).layer(DefaultBodyLimit::max(SMALL_JSON)),
+        )
+        .route(
+            "/node/connection",
+            post(node_connection).layer(DefaultBodyLimit::max(1024)),
         )
         .route(
             "/node/material",
@@ -214,7 +237,41 @@ fn payload(input: JsonInput) -> Result<Value> {
 }
 
 async fn get_state(State(app): State<App>) -> Result<Json<Value>> {
-    app.store.run(|_, db| jobs::state(db)).await.map(Json)
+    app.store.run(jobs::state).await.map(Json)
+}
+
+async fn save_connection(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+    input: std::result::Result<Json<vault::Edit>, JsonRejection>,
+) -> Result<Json<vault::Status>> {
+    let Json(edit) = input.map_err(|_| Problem::bad("模型连接设置格式无效。"))?;
+    app.store
+        .run(move |store, db| vault::edit(store, db, &provider, Some(edit)))
+        .await
+        .map(Json)
+}
+
+async fn delete_connection(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+) -> Result<Json<vault::Status>> {
+    app.store
+        .run(move |store, db| vault::edit(store, db, &provider, None))
+        .await
+        .map(Json)
+}
+
+async fn node_connection(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    input: JsonInput,
+) -> Result<Json<vault::Dispatch>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |store, db| jobs::connection(store, db, &device, &body))
+        .await
+        .map(Json)
 }
 
 async fn search_records(
@@ -301,6 +358,53 @@ async fn material_action(
         .map(Json)
 }
 
+#[derive(Deserialize)]
+struct ContentUploadDetails {
+    name: String,
+    revision: Option<i64>,
+}
+
+async fn upload_content(
+    State(app): State<App>,
+    Path((project, material)): Path<(String, String)>,
+    query: std::result::Result<Query<ContentUploadDetails>, QueryRejection>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<Value>> {
+    let Query(details) = query.map_err(|_| Problem::bad("资料名称或版本无效。"))?;
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if length.is_some_and(|length| length > MAX_MATERIAL) {
+        return Err(Problem::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "原件大小超出限制。",
+        ));
+    }
+    let upload = library::ContentUpload::new(&project, &material, details.name, details.revision)?;
+    let upload = app
+        .store
+        .run(move |_, db| {
+            upload.validate_project(db)?;
+            Ok(upload)
+        })
+        .await?;
+    let staged = tokio::time::timeout(
+        Duration::from_secs(300),
+        app.store.stage_stream(body, MAX_MATERIAL),
+    )
+    .await
+    .map_err(|_| Problem::new(StatusCode::REQUEST_TIMEOUT, "原件传输超时，请重试。"))??;
+    if length.is_some_and(|length| length != staged.length) {
+        return Err(Problem::bad("原件传输不完整，请重试。"));
+    }
+    app.store
+        .run(move |store, db| upload.commit(store, db, staged))
+        .await
+        .map(Json)
+}
+
 async fn material_file(
     State(app): State<App>,
     Path((project, material)): Path<(String, String)>,
@@ -327,6 +431,18 @@ async fn configure(State(app): State<App>, input: JsonInput) -> Result<Json<Valu
     let body = payload(input)?;
     app.store
         .run(move |_, db| jobs::configure(db, &body))
+        .await
+        .map(Json)
+}
+
+async fn retry_task(
+    State(app): State<App>,
+    Path(job): Path<String>,
+    input: JsonInput,
+) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| jobs::retry(db, &job, &body))
         .await
         .map(Json)
 }

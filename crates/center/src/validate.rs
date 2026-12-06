@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::error::{Problem, Result};
 
 pub(crate) const MAX_INPUT: usize = 12 * 1024 * 1024;
+pub(crate) const MAX_MATERIAL: u64 = 256 * 1024 * 1024;
 pub(crate) const MAX_RESULT: usize = 40 * 1024 * 1024;
 
 pub(crate) fn uuid(value: &Value) -> Result<String> {

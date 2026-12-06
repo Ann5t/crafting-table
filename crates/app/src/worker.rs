@@ -1,7 +1,12 @@
-use crate::api::{Connection, Error, PreparedFile, SearchPage, State};
+use crate::api::{
+    Connection, Error, ExternalSources, MaterialHistory, ModelConnection, PreparedFile,
+    ProjectTimeline, SearchPage, State,
+};
 use crate::{Platform, Settings};
 use serde_json::json;
+use slint::{Rgba8Pixel, SharedPixelBuffer};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct Draft {
@@ -13,6 +18,14 @@ pub(crate) struct Draft {
     pub model: String,
     pub pdf: bool,
     pub manage_files: bool,
+    pub codex_session: Option<String>,
+    pub research: Option<ResearchOrder>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ResearchOrder {
+    pub operation: &'static str,
+    pub input: Option<(String, u64)>,
 }
 
 #[derive(Clone)]
@@ -27,6 +40,17 @@ pub(crate) struct SearchQuery {
     pub project: Option<String>,
 }
 
+pub(crate) enum ModelConnectionChange {
+    Save(Zeroizing<String>),
+    Clear,
+    Grant(Vec<String>),
+}
+
+pub(crate) enum ExternalSourceChange {
+    Add(String),
+    Remove(String),
+}
+
 pub(crate) enum Command {
     Restore {
         url: Option<String>,
@@ -35,12 +59,16 @@ pub(crate) enum Command {
     SignOut(String),
     Refresh,
     PickPdf,
-    Submit(Submission),
+    Submit(Box<Submission>),
     CreateProject {
         name: String,
         id: String,
     },
-    Upload(String),
+    Upload {
+        project: String,
+        previous: Option<(String, u64)>,
+        streaming: bool,
+    },
     Download {
         path: Vec<String>,
         name: String,
@@ -60,6 +88,48 @@ pub(crate) enum Command {
         provider: &'static str,
         deepseek: String,
         minimax: String,
+        codex: Option<String>,
+    },
+    ChangeModelConnection {
+        provider: &'static str,
+        change: ModelConnectionChange,
+    },
+    MaterialHistory {
+        project: String,
+        id: String,
+    },
+    DownloadReference {
+        project: String,
+        id: String,
+        sha: String,
+    },
+    ProjectTimeline {
+        project: String,
+        before: Option<f64>,
+        offset: u32,
+    },
+    RecordTimeline {
+        project: String,
+        id: String,
+        title: String,
+        detail: String,
+    },
+    PreviewPage {
+        job: String,
+        page: u16,
+    },
+    RetryJob {
+        previous: String,
+        id: String,
+    },
+    AssignConversation {
+        id: String,
+        project: String,
+    },
+    ReadExternalSources(String),
+    ChangeExternalSource {
+        project: String,
+        change: ExternalSourceChange,
     },
     CreateWatch {
         project: String,
@@ -94,6 +164,43 @@ pub(crate) enum Event {
         conversation: String,
     },
     CreatedProject(String),
+    ModelConnectionChanged {
+        provider: &'static str,
+        state: ModelConnection,
+        message: &'static str,
+    },
+    MaterialHistory {
+        project: String,
+        id: String,
+        history: MaterialHistory,
+    },
+    MaterialReplaced {
+        project: String,
+        id: String,
+    },
+    ProjectTimeline {
+        project: String,
+        offset: u32,
+        timeline: ProjectTimeline,
+    },
+    TimelineRecorded(String),
+    PagePreview {
+        page: u16,
+        image: SharedPixelBuffer<Rgba8Pixel>,
+    },
+    Retried(String),
+    AssignedConversation {
+        id: String,
+        project: String,
+    },
+    ExternalSources {
+        project: String,
+        sources: ExternalSources,
+    },
+    ExternalSourcesChanged {
+        project: String,
+        message: &'static str,
+    },
     CreatedWatch,
     Search {
         query: SearchQuery,
@@ -238,7 +345,7 @@ impl<'a> Worker<'a> {
                 let fields = &submission.draft;
                 let mut value = json!({
                     "id": submission.id,
-                    "kind": if fields.pdf { "pdf" } else { "chat" },
+                    "kind": if fields.pdf { "pdf" } else if fields.research.is_some() { "research" } else { "chat" },
                     "prompt": fields.prompt,
                     "project": fields.project,
                     "conversation": fields.conversation,
@@ -247,6 +354,16 @@ impl<'a> Worker<'a> {
                     "model": fields.model,
                     "manage_files": fields.manage_files
                 });
+                if let Some(session) = &fields.codex_session {
+                    value["session"] = json!(session);
+                }
+                if let Some(research) = &fields.research {
+                    value["operation"] = json!(research.operation);
+                    if let Some((material, revision)) = &research.input {
+                        value["material"] = json!(material);
+                        value["revision"] = json!(revision);
+                    }
+                }
                 if fields.pdf {
                     let file = self
                         .pdf
@@ -270,20 +387,40 @@ impl<'a> Worker<'a> {
                 connection.post(&["api", "projects"], &json!({"id": id, "name": name}))?;
                 Ok(Event::CreatedProject(id))
             }
-            Command::Upload(project) => {
+            Command::Upload {
+                project,
+                previous,
+                streaming,
+            } => {
                 let Some(source) = self.platform.pick_input(false)? else {
                     return Ok(Event::Cancelled);
                 };
-                let mut file = PreparedFile::new(self.platform, source, false)?;
-                let value = json!({"action": "upload", "id": Uuid::new_v4().to_string(), "name": file.name});
-                connection.post_file(
-                    self.platform,
-                    &["api", "projects", &project, "materials"],
-                    value,
-                    "data",
-                    &mut file,
-                )?;
-                Ok(Event::Changed("资料已上传。"))
+                let mut file = PreparedFile::material(self.platform, source, streaming)?;
+                let id = previous
+                    .as_ref()
+                    .map_or_else(|| Uuid::new_v4().to_string(), |(id, _)| id.clone());
+                let revision = previous.as_ref().map(|(_, revision)| *revision);
+                if streaming {
+                    connection.put_material(&project, &id, revision, file)?;
+                } else {
+                    let value = match revision {
+                        Some(revision) => {
+                            json!({"action":"replace","id":id,"revision":revision,"name":file.name})
+                        }
+                        None => json!({"action":"upload","id":id,"name":file.name}),
+                    };
+                    connection.post_file(
+                        self.platform,
+                        &["api", "projects", &project, "materials"],
+                        value,
+                        "data",
+                        &mut file,
+                    )?;
+                }
+                Ok(match previous {
+                    Some((id, _)) => Event::MaterialReplaced { project, id },
+                    None => Event::Changed("资料已上传。"),
+                })
             }
             Command::Download { path, name } => {
                 let path: Vec<_> = path.iter().map(String::as_str).collect();
@@ -321,12 +458,138 @@ impl<'a> Worker<'a> {
                 provider,
                 deepseek,
                 minimax,
+                codex,
             } => {
+                let mut models = json!({"deepseek":deepseek,"minimax":minimax});
+                if let Some(codex) = codex {
+                    models["codex"] = json!(codex);
+                }
                 connection.post(
                     &["api", "config"],
-                    &json!({"default": provider, "models": { "deepseek": deepseek, "minimax": minimax }}),
+                    &json!({"default":provider,"models":models}),
                 )?;
                 Ok(Event::Changed("模型设置已保存。"))
+            }
+            Command::ChangeModelConnection { provider, change } => {
+                let (state, message) = match change {
+                    ModelConnectionChange::Save(key) => (
+                        connection.update_model_connection(provider, Some(key.as_str()), None)?,
+                        "模型密钥已保存到中心。",
+                    ),
+                    ModelConnectionChange::Clear => (
+                        connection.remove_model_connection(provider)?,
+                        "中心保存的密钥及设备授权已清除。",
+                    ),
+                    ModelConnectionChange::Grant(devices) => (
+                        connection.update_model_connection(provider, None, Some(&devices))?,
+                        "执行设备授权已更新。",
+                    ),
+                };
+                Ok(Event::ModelConnectionChanged {
+                    provider,
+                    state,
+                    message,
+                })
+            }
+            Command::MaterialHistory { project, id } => {
+                let history =
+                    connection.get(&["api", "projects", &project, "materials", &id, "history"])?;
+                Ok(Event::MaterialHistory {
+                    project,
+                    id,
+                    history,
+                })
+            }
+            Command::DownloadReference { project, id, sha } => {
+                let history: MaterialHistory =
+                    connection.get(&["api", "projects", &project, "materials", &id, "history"])?;
+                let version = history
+                    .versions
+                    .iter()
+                    .find(|version| version.sha == sha)
+                    .ok_or("当前项目无法取回这份引用版本。")?;
+                let revision = version.revision.to_string();
+                Ok(
+                    if connection.download(
+                        self.platform,
+                        &[
+                            "api",
+                            "projects",
+                            &project,
+                            "materials",
+                            &id,
+                            "versions",
+                            &revision,
+                        ],
+                        &version.name,
+                    )? {
+                        Event::Downloaded
+                    } else {
+                        Event::Cancelled
+                    },
+                )
+            }
+            Command::ProjectTimeline {
+                project,
+                before,
+                offset,
+            } => {
+                let timeline = connection.project_timeline(&project, before, offset)?;
+                Ok(Event::ProjectTimeline {
+                    project,
+                    offset,
+                    timeline,
+                })
+            }
+            Command::RecordTimeline {
+                project,
+                id,
+                title,
+                detail,
+            } => {
+                connection.post(
+                    &["api", "projects", &project, "timeline"],
+                    &json!({"id":id,"title":title,"detail":detail}),
+                )?;
+                Ok(Event::TimelineRecorded(project))
+            }
+            Command::PreviewPage { job, page } => {
+                let image = connection.preview_png(&job, page)?;
+                Ok(Event::PagePreview { page, image })
+            }
+            Command::RetryJob { previous, id } => {
+                #[derive(serde::Deserialize)]
+                struct RetryReceipt {
+                    id: String,
+                }
+                let receipt: RetryReceipt = connection.post_response(
+                    &["api", "jobs", &previous, "retry"],
+                    &json!({"id":id,"confirmed":true}),
+                )?;
+                Ok(Event::Retried(receipt.id))
+            }
+            Command::AssignConversation { id, project } => {
+                connection.post(
+                    &["api", "conversations", &id, "project"],
+                    &json!({"project":project}),
+                )?;
+                Ok(Event::AssignedConversation { id, project })
+            }
+            Command::ReadExternalSources(project) => {
+                let sources = connection.get(&["api", "projects", &project, "sources"])?;
+                Ok(Event::ExternalSources { project, sources })
+            }
+            Command::ChangeExternalSource { project, change } => {
+                let (body, message) = match change {
+                    ExternalSourceChange::Add(url) => {
+                        (json!({"url":url}), "已添加获准的外部来源。")
+                    }
+                    ExternalSourceChange::Remove(id) => {
+                        (json!({"id":id,"remove":true}), "已移除该外部来源。")
+                    }
+                };
+                connection.post(&["api", "projects", &project, "sources"], &body)?;
+                Ok(Event::ExternalSourcesChanged { project, message })
             }
             Command::CreateWatch { project, phrase } => {
                 connection.post(

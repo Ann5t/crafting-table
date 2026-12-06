@@ -5,11 +5,17 @@ export enum Action {
     attach, clear-attachment, create-project, upload, download-material,
     rename-material, trash-material, restore-material, set-access,
     download-zip, download-page, save-models, create-watch, archive-notice,
-    archive-conversation, search, search-more, open-search-result
+    archive-conversation, search, search-more, open-search-result, cite-search-result,
+    choose-model-connection, save-model-key, clear-model-key, grant-model-device, choose-provider,
+    material-history, replace-material, download-version, download-reference, research-with-version,
+    project-timeline, more-project-timeline, record-timeline, show-leads, browse-external-sources,
+    add-external-source, remove-external-source, begin-research, choose-research-operation,
+    submit-research, assign-conversation, open-job, show-full-chat, preview-page, retry-job
 }
 
-export enum Pane { conversation, materials, tasks, leads, search }
-export enum NameDialog { closed, project, material }
+export enum Pane { conversation, materials, tasks, leads, search, versions, timeline, sources, research, assign }
+export enum NameDialog { closed, project, material, model-key }
+export enum SettingsTab { center, models }
 
 export struct Entry {
     id: string,
@@ -30,6 +36,9 @@ export struct TimelineItem {
     detail: string,
     result: string,
     receipt: string,
+    failure: string,
+    retry-allowed: bool,
+    retried-as: string,
     sources: [DocumentItem],
     page-labels: [string],
 }
@@ -40,6 +49,10 @@ export struct LeadItem {
     source: string,
     excerpt: string,
     material: string,
+    source-url: string,
+    reason: string,
+    next-step: string,
+    job-id: string,
 }
 
 export struct SearchItem {
@@ -47,6 +60,26 @@ export struct SearchItem {
     title: string,
     excerpt: string,
     category: string,
+}
+
+export struct DeviceGrant {
+    id: string,
+    label: string,
+    granted: bool,
+}
+
+export struct ActivityItem {
+    id: string,
+    conversation: string,
+    title: string,
+    detail: string,
+    label: string,
+}
+
+export struct EvidenceItem {
+    job: string,
+    index: int,
+    label: string,
 }
 
 global Theme {
@@ -79,6 +112,45 @@ component Detail inherits Label {
 component Rule inherits Rectangle {
     height: 1px;
     background: Theme.line;
+}
+
+component SecretField inherits Rectangle {
+    in-out property <string> text <=> edit.text;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    callback accepted;
+    background: #fff;
+    border-width: 1px;
+    border-color: edit.has-focus ? Theme.brand : Theme.line;
+    border-radius: 5px;
+    preferred-height: 40px;
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-value: "";
+    forward-focus: edit;
+    Label {
+        x: 12px;
+        width: root.width - 24px;
+        height: root.height;
+        text: root.placeholder;
+        color: Theme.muted;
+        visible: root.text == "";
+        overflow: elide;
+    }
+    edit := TextInput {
+        x: 12px;
+        width: root.width - 24px;
+        height: root.height;
+        vertical-alignment: center;
+        input-type: password;
+        single-line: true;
+        enabled: root.enabled;
+        color: Theme.ink;
+        accessible-role: none;
+        accepted => { root.accepted(); }
+    }
 }
 
 component ActionButton inherits Rectangle {
@@ -259,6 +331,7 @@ component Sidebar inherits Rectangle {
 component TurnCard inherits VerticalLayout {
     in property <TimelineItem> turn;
     in property <bool> busy;
+    in property <bool> compact;
     callback action(Action, string, int);
     spacing: 9px;
     alignment: start;
@@ -275,7 +348,7 @@ component TurnCard inherits VerticalLayout {
                 padding-right: 15px;
                 padding-top: 10px;
                 padding-bottom: 10px;
-                Label { text: root.turn.prompt; wrap: word-wrap; font-size: 15px; }
+                Label { text: root.turn.prompt; wrap: word-wrap; font-size: max(root.compact ? 17px : 15px, 1rem); }
             }
         }
     }
@@ -285,11 +358,37 @@ component TurnCard inherits VerticalLayout {
         Detail { text: root.turn.status; color: root.turn.status == "执行失败" ? Theme.error : Theme.muted; horizontal-stretch: 1; }
     }
     Detail { text: root.turn.detail; wrap: word-wrap; }
-    if root.turn.result != "" : Label { text: root.turn.result; wrap: word-wrap; font-size: 15px; }
+    if root.turn.result != "" : Label { text: root.turn.result; wrap: word-wrap; font-size: max(root.compact ? 17px : 15px, 1rem); }
+    if root.turn.failure != "" : Label { text: root.turn.failure; wrap: word-wrap; color: Theme.error; }
     if root.turn.receipt != "" : Detail { text: root.turn.receipt; wrap: char-wrap; }
-    if root.turn.page-labels.length > 0 : HorizontalLayout {
-        spacing: 5px;
+    if root.turn.retry-allowed : VerticalLayout {
+        spacing: 4px;
+        Detail { text: "重跑将再次提交原请求，模型调用可能再次计费。"; wrap: word-wrap; }
+        HorizontalLayout {
+            alignment: start;
+            ActionButton {
+                label: "确认重跑";
+                enabled: !root.busy;
+                pressed => { root.action(Action.retry-job, root.turn.id, 0); }
+            }
+        }
+    }
+    if root.turn.retried-as != "" : HorizontalLayout {
         alignment: start;
+        ActionButton {
+            label: "查看重跑任务";
+            enabled: !root.busy;
+            pressed => { root.action(Action.open-job, root.turn.retried-as, 0); }
+        }
+    }
+    if root.turn.page-labels.length > 0 : HorizontalLayout {
+        spacing: 3px;
+        alignment: start;
+        ActionButton {
+            label: "预览";
+            enabled: !root.busy;
+            pressed => { root.action(Action.preview-page, root.turn.id, page.current-index + 1); }
+        }
         ActionButton {
             label: "保存 ZIP";
             framed: true;
@@ -310,13 +409,13 @@ component TurnCard inherits VerticalLayout {
         }
     }
     if root.turn.sources.length > 0 : Detail { text: "查阅资料"; }
-    for source in root.turn.sources : HorizontalLayout {
+    for source[source-index] in root.turn.sources : HorizontalLayout {
         spacing: 4px;
         Detail { text: source.label; horizontal-stretch: 1; overflow: elide; }
         ActionButton {
-            label: source.id == "" ? "原版本不可用" : "保存原件";
+            label: source.id == "" ? "原版本不可用" : "保存引用版本";
             enabled: !root.busy && source.id != "";
-            pressed => { root.action(Action.download-material, source.id, 0); }
+            pressed => { root.action(Action.download-reference, root.turn.id, source-index); }
         }
     }
 }
@@ -324,6 +423,8 @@ component TurnCard inherits VerticalLayout {
 component Composer inherits Rectangle {
     in-out property <string> draft;
     in-out property <string> override-model;
+    in-out property <string> codex-session;
+    in property <bool> codex-choice;
     in-out property <int> target;
     in-out property <int> provider;
     in-out property <bool> manage;
@@ -351,6 +452,7 @@ component Composer inherits Rectangle {
             placeholder-text: "问一个问题，或交代下一步";
             accessible-label: "消息";
             wrap: word-wrap;
+            font-size: max(root.compact ? 17px : 14px, 1rem);
             min-height: 70px;
             preferred-height: 86px;
             max-height: 100px;
@@ -389,14 +491,22 @@ component Composer inherits Rectangle {
                         accessible-label: "模型连接";
                         enabled: !root.busy;
                         height: 36px;
+                        selected(value) => { root.action(Action.choose-provider, value, self.current-index); }
                     }
                 }
             }
-            if root.attachment == "" && root.provider > 0 : LineEdit {
+            if root.attachment == "" : LineEdit {
                 text <=> root.override-model;
                 enabled: !root.busy;
                 placeholder-text: "本次模型 ID（可选）";
                 accessible-label: "本次模型 ID";
+                height: 35px;
+            }
+            if root.attachment == "" && root.codex-choice : LineEdit {
+                text <=> root.codex-session;
+                enabled: !root.busy;
+                placeholder-text: "本机已绑定的 Codex 会话 UUID（可选）";
+                accessible-label: "本机 Codex 会话 UUID";
                 height: 35px;
             }
             if root.attachment == "" && root.allow-manage : CheckBox {
@@ -428,6 +538,21 @@ component Composer inherits Rectangle {
     }
 }
 
+component WorkspacePanel inherits ScrollView {
+    in property <bool> compact;
+    horizontal-scrollbar-policy: always-off;
+    HorizontalLayout {
+        alignment: center;
+        padding: root.compact ? 12px : 24px;
+        VerticalLayout {
+            alignment: start;
+            width: min(740px, root.visible-width - (root.compact ? 24px : 48px));
+            spacing: 11px;
+            @children
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: Theme.app-name;
     icon: @image-url("mark.png");
@@ -449,6 +574,7 @@ export component MainWindow inherits Window {
     in property <[Entry]> threads;
     in property <[TimelineItem]> turns;
     in property <[TimelineItem]> tasks;
+    in property <[EvidenceItem]> evidence;
     in property <[DocumentItem]> materials;
     in property <[Entry]> watches;
     in property <[LeadItem]> leads;
@@ -461,8 +587,35 @@ export component MainWindow inherits Window {
     in property <[Entry]> device-status;
     in property <[string]> target-labels: ["自动选择"];
     in property <[string]> provider-labels: ["默认连接", "DeepSeek API", "MiniMax API"];
+    in property <[string]> model-settings-labels: ["DeepSeek API", "MiniMax API"];
+    in property <[DeviceGrant]> model-devices;
+    in property <bool> model-managed;
+    in property <bool> model-configured;
+    in property <bool> codex-choice;
+    in property <string> model-status;
+    in property <bool> version-history-available;
+    in property <bool> timeline-available;
+    in property <bool> sources-available;
+    in property <bool> research-available;
+    in property <bool> assign-available;
+    in property <[DocumentItem]> versions;
+    in property <[ActivityItem]> material-activities;
+    in property <[ActivityItem]> project-events;
+    in property <bool> timeline-has-more;
+    in property <[DocumentItem]> external-sources;
+    in property <[string]> project-labels;
+    in property <[string]> operation-labels;
+    in property <[string]> research-target-labels: ["自动选择"];
+    in property <[string]> research-material-labels;
+    in property <string> research-description;
+    in property <string> material-name;
+    in property <bool> material-active;
+    in property <bool> research-needs-input;
+    in property <bool> research-can-run;
     in property <string> selected-project;
     in property <string> selected-thread;
+    in property <string> focused-job;
+    in property <string> focused-version-sha;
     in property <string> project-name: "独立对话";
     in property <string> conversation-name;
     in property <string> connection-label: "未连接中心";
@@ -477,8 +630,12 @@ export component MainWindow inherits Window {
     in-out property <string> center-token;
     in-out property <string> default-deepseek;
     in-out property <string> default-minimax;
+    in-out property <string> default-codex;
     in-out property <int> default-provider: 0;
     in-out property <bool> settings-open: true;
+    in-out property <SettingsTab> settings-tab: SettingsTab.center;
+    in-out property <int> model-connection-choice;
+    in-out property <string> model-key;
     in-out property <bool> nav-open;
     in-out property <bool> trash-open;
     in-out property <bool> archived-open;
@@ -492,12 +649,28 @@ export component MainWindow inherits Window {
     in-out property <string> rename-id;
     in-out property <string> draft;
     in-out property <string> override-model;
+    in-out property <string> codex-session;
+    in-out property <int> assign-choice;
+    in-out property <int> operation-choice;
+    in-out property <int> research-target-choice;
+    in-out property <int> research-material-choice;
+    in-out property <string> research-note;
+    in-out property <string> external-source-url;
+    in-out property <bool> timeline-note-open;
+    in-out property <string> timeline-note-title;
+    in-out property <string> timeline-note-detail;
+    in-out property <bool> preview-open;
+    in-out property <image> preview-image;
+    in property <string> preview-title;
+    in property <string> focused-notice;
+    property <bool> lead-from-search: root.focused-notice != "";
     in-out property <int> target-choice;
     in-out property <int> provider-choice;
     in-out property <bool> manage-files;
     property <bool> compact: root.content-width < 770px;
-    property <bool> show-devices: root.content-width >= 1120px && root.device-status.length > 1 && root.turns.length > 0;
+    property <bool> show-devices: root.content-width >= 1120px && root.turns.length > 0 && (root.device-status.length > 1 || root.evidence.length > 0);
     property <bool> about-open;
+    property <image> empty-preview;
     callback action(Action, string, int);
     callback toggle-trash;
     callback toggle-archived;
@@ -513,7 +686,21 @@ export component MainWindow inherits Window {
             root.action(Action.create-project, "", 0);
         } else if root.name-dialog == NameDialog.material {
             root.action(Action.rename-material, root.rename-id, 0);
+        } else if root.name-dialog == NameDialog.model-key {
+            root.action(Action.clear-model-key, "", 0);
         }
+    }
+
+    changed settings-open => {
+        if !root.settings-open { root.model-key = ""; }
+    }
+
+    changed settings-tab => {
+        if root.settings-tab != SettingsTab.models { root.model-key = ""; }
+    }
+
+    changed preview-open => {
+        if !root.preview-open { root.preview-image = root.empty-preview; }
     }
 
     HorizontalLayout {
@@ -553,7 +740,7 @@ export component MainWindow inherits Window {
                     pressed => { root.nav-open = !root.nav-open; }
                 }
                 if !root.compact : Label {
-                    text: root.settings-open ? "连接设置" : root.project-name;
+                    text: root.settings-open ? "设置" : root.project-name;
                     font-weight: 600;
                     overflow: elide;
                 }
@@ -602,6 +789,23 @@ export component MainWindow inherits Window {
                         alignment: start;
                         width: min(510px, settings-scroll.visible-width - (root.compact ? 30px : 68px));
                         spacing: 13px;
+                        if root.connected : HorizontalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            ActionButton {
+                                label: "中心连接";
+                                selected: root.settings-tab == SettingsTab.center;
+                                pressed => { root.settings-tab = SettingsTab.center; }
+                            }
+                            ActionButton {
+                                label: "模型连接";
+                                selected: root.settings-tab == SettingsTab.models;
+                                pressed => { root.settings-tab = SettingsTab.models; }
+                            }
+                        }
+                        if !root.connected || root.settings-tab == SettingsTab.center : VerticalLayout {
+                        alignment: start;
+                        spacing: 10px;
                         Label { text: "连接" + Theme.app-name + "中心"; font-size: 28px; font-weight: 650; wrap: word-wrap; }
                         Detail { text: "使用同一个中心，在各设备上继续项目和对话。"; wrap: word-wrap; }
                         Rectangle { height: 5px; }
@@ -614,11 +818,10 @@ export component MainWindow inherits Window {
                             height: 40px;
                         }
                         Label { text: "管理凭据"; font-weight: 600; }
-                        LineEdit {
+                        SecretField {
                             text <=> root.center-token;
-                            accessible-label: "管理凭据";
-                            placeholder-text: root.saved-login ? "已保存，留空可重连" : "输入中心提供的管理凭据";
-                            input-type: password;
+                            label: "管理凭据";
+                            placeholder: root.saved-login ? "已保存，留空可重连" : "输入中心提供的管理凭据";
                             enabled: !root.busy;
                             height: 40px;
                             accepted => { if !root.busy { root.action(Action.connect, "", 0); } }
@@ -639,30 +842,90 @@ export component MainWindow inherits Window {
                                 pressed => { root.action(Action.sign-out, "", 0); }
                             }
                         }
-                        if root.connected : Rule {}
-                        if root.connected : Label { text: "模型设置"; font-size: 18px; font-weight: 650; }
-                        if root.connected : VerticalLayout {
+                        }
+                        if root.connected && root.settings-tab == SettingsTab.models : VerticalLayout {
                             alignment: start;
-                            spacing: 7px;
-                            Detail { text: "默认模型连接"; }
+                            spacing: 9px;
+                            Label { text: "模型连接"; font-size: 22px; font-weight: 650; }
                             ComboBox {
-                                model: ["DeepSeek API", "MiniMax API"];
-                                current-index <=> root.default-provider;
-                                accessible-label: "默认模型连接";
+                                model: root.model-settings-labels;
+                                current-index <=> root.model-connection-choice;
+                                accessible-label: "配置的模型连接";
                                 enabled: !root.busy;
                                 height: 38px;
+                                selected(value) => {
+                                    root.model-key = "";
+                                    root.action(Action.choose-model-connection, value, self.current-index);
+                                }
                             }
-                            LineEdit {
+                            Detail { text: root.model-status; wrap: word-wrap; }
+                            if root.model-managed && root.model-connection-choice < 2 : VerticalLayout {
+                                alignment: start;
+                                spacing: 7px;
+                                SecretField {
+                                    text <=> root.model-key;
+                                    label: "模型 API 密钥";
+                                    placeholder: root.model-configured ? "输入新密钥以替换" : "输入模型 API 密钥";
+                                    enabled: !root.busy;
+                                    accepted => { if !root.busy && root.model-key != "" { root.action(Action.save-model-key, "", 0); } }
+                                }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 5px;
+                                    ActionButton {
+                                        label: root.model-configured ? "替换密钥" : "保存密钥";
+                                        primary: true;
+                                        enabled: !root.busy && root.model-key != "";
+                                        pressed => { root.action(Action.save-model-key, "", 0); }
+                                    }
+                                    if root.model-configured : ActionButton {
+                                        label: "清除密钥";
+                                        enabled: !root.busy;
+                                        pressed => {
+                                            root.model-key = "";
+                                            root.name-dialog = NameDialog.model-key;
+                                        }
+                                    }
+                                }
+                                if root.model-configured : Label { text: "允许使用中心密钥的设备"; font-weight: 600; }
+                                for device in root.model-devices : CheckBox {
+                                    text: device.label;
+                                    checked: device.granted;
+                                    enabled: !root.busy;
+                                    toggled => {
+                                        root.action(Action.grant-model-device, device.id, self.checked ? 1 : 0);
+                                        self.checked = device.granted;
+                                    }
+                                }
+                            }
+                            Rule {}
+                            Label { text: "模型与默认连接"; font-weight: 650; }
+                            if root.model-connection-choice == 0 : LineEdit {
                                 text <=> root.default-deepseek;
                                 placeholder-text: "DeepSeek 模型 ID";
                                 accessible-label: "DeepSeek 模型 ID";
                                 enabled: !root.busy;
                                 height: 38px;
                             }
-                            LineEdit {
+                            if root.model-connection-choice == 1 : LineEdit {
                                 text <=> root.default-minimax;
                                 placeholder-text: "MiniMax 模型 ID";
                                 accessible-label: "MiniMax 模型 ID";
+                                enabled: !root.busy;
+                                height: 38px;
+                            }
+                            if root.model-connection-choice == 2 : LineEdit {
+                                text <=> root.default-codex;
+                                placeholder-text: "Codex 模型 ID，可留空使用设备设置";
+                                accessible-label: "Codex 模型 ID";
+                                enabled: !root.busy;
+                                height: 38px;
+                            }
+                            Detail { text: "默认模型连接"; }
+                            ComboBox {
+                                model: root.model-settings-labels;
+                                current-index <=> root.default-provider;
+                                accessible-label: "默认模型连接";
                                 enabled: !root.busy;
                                 height: 38px;
                             }
@@ -703,23 +966,23 @@ export component MainWindow inherits Window {
                     spacing: 4px;
                     ActionButton {
                         label: "对话";
-                        selected: root.pane == Pane.conversation;
+                        selected: root.pane == Pane.conversation || root.pane == Pane.assign;
                         pressed => { root.pane = Pane.conversation; }
                     }
                     if root.selected-project != "" : ActionButton {
                         label: "资料";
-                        selected: root.pane == Pane.materials;
+                        selected: root.pane == Pane.materials || root.pane == Pane.versions;
                         pressed => { root.pane = Pane.materials; }
                     }
                     ActionButton {
                         label: "任务";
-                        selected: root.pane == Pane.tasks;
+                        selected: root.pane == Pane.tasks || root.pane == Pane.timeline || root.pane == Pane.research;
                         pressed => { root.pane = Pane.tasks; }
                     }
                     if root.dot-available && root.selected-project != "" : ActionButton {
                         label: "线索";
-                        selected: root.pane == Pane.leads;
-                        pressed => { root.pane = Pane.leads; }
+                        selected: root.pane == Pane.leads || root.pane == Pane.sources;
+                        pressed => { root.action(Action.show-leads, "", 0); }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     if root.compact && root.content-width >= 390px && root.history-available : Label {
@@ -780,17 +1043,27 @@ export component MainWindow inherits Window {
                                             horizontal-stretch: 1;
                                             overflow: elide;
                                         }
-                                        if root.history-available : ActionButton {
+                                        if root.focused-job != "" : ActionButton {
+                                            label: "查看完整对话";
+                                            pressed => { root.action(Action.show-full-chat, "", 0); }
+                                        }
+                                        if root.history-available && root.focused-job == "" : ActionButton {
                                             label: root.selected-thread-archived ? "恢复对话" : "归档对话";
                                             enabled: !root.busy;
                                             pressed => {
                                                 root.action(Action.archive-conversation, root.selected-thread, root.selected-thread-archived ? 0 : 1);
                                             }
                                         }
+                                        if root.assign-available && root.focused-job == "" && root.selected-project == "" && root.projects.length > 0 : ActionButton {
+                                            label: "归入项目";
+                                            enabled: !root.busy;
+                                            pressed => { root.assign-choice = 0; root.pane = Pane.assign; }
+                                        }
                                     }
                                     for record in root.turns : TurnCard {
                                         turn: record;
                                         busy: root.busy;
+                                        compact: root.compact;
                                         action(op, id, arg) => { root.action(op, id, arg); }
                                     }
                                 }
@@ -806,6 +1079,8 @@ export component MainWindow inherits Window {
                                 compact: root.compact;
                                 draft <=> root.draft;
                                 override-model <=> root.override-model;
+                                codex-session <=> root.codex-session;
+                                codex-choice: root.codex-choice;
                                 target <=> root.target-choice;
                                 provider <=> root.provider-choice;
                                 manage <=> root.manage-files;
@@ -826,8 +1101,19 @@ export component MainWindow inherits Window {
                             alignment: start;
                             padding: 16px;
                             spacing: 6px;
-                            Label { text: "执行位置"; font-weight: 650; height: 28px; }
-                            for entry in root.device-status : Detail { text: entry.label; overflow: elide; height: 24px; }
+                            if root.evidence.length > 0 : Label { text: "对话依据"; font-weight: 650; height: 28px; }
+                            for evidence in root.evidence : ActionButton {
+                                label: evidence.label;
+                                align-left: true;
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.download-reference, evidence.job, evidence.index); }
+                            }
+                            if root.device-status.length > 1 : Label { text: "执行位置"; font-weight: 650; height: 28px; }
+                            if root.device-status.length > 1 : VerticalLayout {
+                                alignment: start;
+                                spacing: 6px;
+                                for entry in root.device-status : Detail { text: entry.label; overflow: elide; height: 24px; }
+                            }
                         }
                     }
                 }
@@ -877,7 +1163,15 @@ export component MainWindow inherits Window {
                             for document in root.materials : VerticalLayout {
                                 alignment: start;
                                 spacing: 3px;
-                                Label { text: document.label; font-weight: 600; wrap: word-wrap; }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    Label { text: document.label; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; }
+                                    if root.version-history-available : ActionButton {
+                                        label: "版本与来源";
+                                        enabled: !root.busy;
+                                        pressed => { root.action(Action.material-history, document.id, 0); }
+                                    }
+                                }
                                 Detail { text: document.detail; wrap: word-wrap; }
                                 HorizontalLayout {
                                     alignment: start;
@@ -922,7 +1216,21 @@ export component MainWindow inherits Window {
                             alignment: start;
                             width: min(740px, task-scroll.visible-width - (root.compact ? 24px : 48px));
                             spacing: 11px;
-                            Label { text: "任务记录"; font-size: 20px; font-weight: 650; }
+                            HorizontalLayout {
+                                spacing: 4px;
+                                Label { text: "任务记录"; font-size: 20px; font-weight: 650; horizontal-stretch: 1; }
+                                if root.timeline-available && root.selected-project != "" : ActionButton {
+                                    label: "项目动态";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.project-timeline, "", 0); }
+                                }
+                                if root.research-available && root.selected-project != "" : ActionButton {
+                                    label: "科研任务";
+                                    framed: true;
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.begin-research, "", 0); }
+                                }
+                            }
                             if root.device-status.length > 0 : VerticalLayout {
                                 alignment: start;
                                 spacing: 5px;
@@ -935,6 +1243,7 @@ export component MainWindow inherits Window {
                                 spacing: 5px;
                                 Label { text: task.prompt; wrap: word-wrap; font-weight: 600; }
                                 Detail { text: task.status + " · " + task.detail; wrap: word-wrap; }
+                                if task.failure != "" : Detail { text: task.failure; wrap: word-wrap; color: Theme.error; }
                                 HorizontalLayout {
                                     alignment: start;
                                     ActionButton {
@@ -960,17 +1269,26 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 4px;
                                 Label {
-                                    text: root.archived-open ? "已归档线索" : "项目线索";
+                                    text: root.lead-from-search ? "找到的线索" : root.archived-open ? "已归档线索" : "项目线索";
                                     font-weight: 650;
                                     font-size: 20px;
                                     horizontal-stretch: 1;
                                 }
-                                ActionButton {
+                                if root.sources-available && !root.lead-from-search : ActionButton {
+                                    label: "外部来源";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.browse-external-sources, "", 0); }
+                                }
+                                if !root.lead-from-search : ActionButton {
                                     label: root.archived-open ? "返回线索" : "查看归档";
                                     pressed => { root.toggle-archived(); }
                                 }
+                                if root.lead-from-search : ActionButton {
+                                    label: "返回线索";
+                                    pressed => { root.action(Action.show-leads, "", 0); }
+                                }
                             }
-                            if !root.archived-open : VerticalLayout {
+                            if !root.archived-open && !root.lead-from-search : VerticalLayout {
                                 alignment: start;
                                 spacing: 7px;
                                 Detail { text: "关注项目资料中的词组，新上传的匹配内容会附原文显示在这里。"; wrap: word-wrap; }
@@ -1006,13 +1324,25 @@ export component MainWindow inherits Window {
                                 Label { text: lead.source; font-weight: 650; wrap: word-wrap; }
                                 Detail { text: "匹配关注词「" + lead.phrase + "」"; wrap: word-wrap; }
                                 Label { text: lead.excerpt; wrap: word-wrap; }
+                                if lead.reason != "" : Detail { text: lead.reason; wrap: word-wrap; }
+                                if lead.next-step != "" : Detail { text: "可继续 " + lead.next-step; wrap: word-wrap; }
+                                if lead.source-url != "" : Detail { text: lead.source-url; wrap: char-wrap; }
                                 HorizontalLayout {
                                     alignment: start;
                                     spacing: 4px;
-                                    ActionButton {
+                                    if lead.source-url == "" && lead.job-id == "" : ActionButton {
                                         label: lead.material == "" ? "原版本不可用" : "保存原件";
                                         enabled: !root.busy && lead.material != "";
                                         pressed => { root.action(Action.download-material, lead.material, 0); }
+                                    }
+                                    if lead.source-url != "" : ActionButton {
+                                        label: "打开原文";
+                                        pressed => { Platform.open-url(lead.source-url); }
+                                    }
+                                    if lead.job-id != "" : ActionButton {
+                                        label: "查看任务原文";
+                                        enabled: !root.busy;
+                                        pressed => { root.action(Action.open-job, lead.job-id, 0); }
                                     }
                                     ActionButton {
                                         label: root.archived-open ? "恢复线索" : "归档";
@@ -1074,6 +1404,11 @@ export component MainWindow inherits Window {
                                         enabled: !root.busy;
                                         pressed => { root.action(Action.open-search-result, item.key, 0); }
                                     }
+                                    if item.excerpt != "" : ActionButton {
+                                        label: "引用到对话";
+                                        enabled: !root.busy;
+                                        pressed => { root.action(Action.cite-search-result, item.key, 0); }
+                                    }
                                 }
                                 Rule {}
                             }
@@ -1084,6 +1419,290 @@ export component MainWindow inherits Window {
                                 pressed => { root.action(Action.search-more, "", 0); }
                             }
                         }
+                    }
+                }
+                if root.pane == Pane.versions : WorkspacePanel {
+                    compact: root.compact;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Label { text: "版本与来源"; font-size: 20px; font-weight: 650; horizontal-stretch: 1; }
+                        ActionButton { label: "返回资料"; pressed => { root.pane = Pane.materials; } }
+                        if root.material-active : ActionButton {
+                            label: "上传新版本";
+                            primary: true;
+                            enabled: !root.busy;
+                            pressed => { root.action(Action.replace-material, "", 0); }
+                        }
+                    }
+                    Label { text: root.material-name; wrap: word-wrap; font-weight: 650; }
+                    if root.versions.length == 0 : Detail { text: "没有可读的资料版本。"; }
+                    for version in root.versions : VerticalLayout {
+                        alignment: start;
+                        spacing: 5px;
+                        Label { text: version.label; font-weight: 600; wrap: word-wrap; }
+                        Detail { text: version.detail; wrap: char-wrap; }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 5px;
+                            ActionButton {
+                                label: "保存该版本";
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.download-version, version.id, 0); }
+                            }
+                            if root.research-available : ActionButton {
+                                label: "用于科研任务";
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.research-with-version, version.id, 0); }
+                            }
+                        }
+                        Rule {}
+                    }
+                    Label { text: "来源与去向"; font-weight: 650; }
+                    if root.material-activities.length == 0 : Detail { text: "没有回存的生成或查阅记录。"; }
+                    for record in root.material-activities : VerticalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        Detail { text: record.label; wrap: word-wrap; }
+                        Label { text: record.title; wrap: word-wrap; }
+                        if record.detail != "" : Detail { text: record.detail; wrap: char-wrap; }
+                        if record.conversation != "" : HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
+                                label: "打开对话";
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.open-job, record.id, 0); }
+                            }
+                        }
+                        Rule {}
+                    }
+                }
+                if root.pane == Pane.timeline : WorkspacePanel {
+                    compact: root.compact;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Label { text: "项目动态"; font-size: 20px; font-weight: 650; horizontal-stretch: 1; }
+                        ActionButton {
+                            label: root.timeline-note-open ? "收起记录" : "记下一步";
+                            enabled: !root.busy;
+                            pressed => { root.timeline-note-open = !root.timeline-note-open; }
+                        }
+                        ActionButton { label: "返回任务"; pressed => { root.pane = Pane.tasks; } }
+                    }
+                    if root.timeline-note-open : VerticalLayout {
+                        alignment: start;
+                        spacing: 7px;
+                        LineEdit {
+                            text <=> root.timeline-note-title;
+                            placeholder-text: "决定或下一步的标题";
+                            accessible-label: "项目记录标题";
+                            height: 40px;
+                            enabled: !root.busy;
+                        }
+                        TextEdit {
+                            text <=> root.timeline-note-detail;
+                            placeholder-text: "记录决定、依据或下一步";
+                            accessible-label: "项目记录正文";
+                            wrap: word-wrap;
+                            font-size: max(root.compact ? 17px : 14px, 1rem);
+                            height: 90px;
+                            enabled: !root.busy;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
+                                label: "保存项目记录";
+                                primary: true;
+                                enabled: !root.busy && root.timeline-note-title != "" && root.timeline-note-detail != "";
+                                pressed => { root.action(Action.record-timeline, "", 0); }
+                            }
+                        }
+                        Rule {}
+                    }
+                    if root.project-events.length == 0 : Detail { text: "这个项目还没有动态。"; }
+                    for record in root.project-events : VerticalLayout {
+                        alignment: start;
+                        spacing: 5px;
+                        Detail { text: record.label; }
+                        Label { text: record.title; font-weight: 600; wrap: word-wrap; }
+                        if record.detail != "" : Label { text: record.detail; wrap: word-wrap; font-size: max(root.compact ? 17px : 14px, 1rem); }
+                        if record.conversation != "" : HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
+                                label: "打开对话";
+                                enabled: !root.busy;
+                                    pressed => { root.action(Action.open-job, record.id, 0); }
+                            }
+                        }
+                        Rule {}
+                    }
+                    if root.timeline-has-more : ActionButton {
+                        label: "更多动态";
+                        framed: true;
+                        enabled: !root.busy;
+                        pressed => { root.action(Action.more-project-timeline, "", 0); }
+                    }
+                }
+                if root.pane == Pane.sources : WorkspacePanel {
+                    compact: root.compact;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Label { text: "外部来源"; font-size: 20px; font-weight: 650; horizontal-stretch: 1; }
+                        ActionButton { label: "返回线索"; pressed => { root.pane = Pane.leads; } }
+                    }
+                    Detail { text: "中心使用这些获准的网址查找项目的新线索。"; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 5px;
+                        LineEdit {
+                            text <=> root.external-source-url;
+                            placeholder-text: "https://资料网址";
+                            accessible-label: "资料网址";
+                            enabled: !root.busy;
+                            horizontal-stretch: 1;
+                            height: 40px;
+                        }
+                        ActionButton {
+                            label: "添加";
+                            primary: true;
+                            enabled: !root.busy && root.external-source-url != "";
+                            pressed => { root.action(Action.add-external-source, "", 0); }
+                        }
+                    }
+                    if root.external-sources.length == 0 : Detail { text: "还没有获准的外部来源。"; }
+                    for source in root.external-sources : VerticalLayout {
+                        alignment: start;
+                        spacing: 5px;
+                        Label { text: source.label; wrap: char-wrap; }
+                        Detail { text: source.detail; wrap: word-wrap; }
+                        HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
+                                label: "移除来源";
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.remove-external-source, source.id, 0); }
+                            }
+                        }
+                        Rule {}
+                    }
+                }
+                if root.pane == Pane.research : WorkspacePanel {
+                    compact: root.compact;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Label { text: "交办科研任务"; font-size: 20px; font-weight: 650; horizontal-stretch: 1; }
+                        ActionButton { label: "返回任务"; pressed => { root.pane = Pane.tasks; } }
+                    }
+                    ComboBox {
+                        model: root.operation-labels;
+                        current-index <=> root.operation-choice;
+                        accessible-label: "科研任务类型";
+                        height: 39px;
+                        enabled: !root.busy;
+                        selected(value) => { root.action(Action.choose-research-operation, value, self.current-index); }
+                    }
+                    Detail { text: root.research-description; wrap: word-wrap; }
+                    Label { text: "执行设备"; font-weight: 600; }
+                    ComboBox {
+                        model: root.research-target-labels;
+                        current-index <=> root.research-target-choice;
+                        accessible-label: "科研执行设备";
+                        height: 39px;
+                        enabled: !root.busy;
+                    }
+                    if !root.research-can-run : Detail { text: "请等待具有这项能力的执行设备上线。"; wrap: word-wrap; }
+                    if root.research-needs-input : Label { text: "项目资料版本"; font-weight: 600; }
+                    if root.research-needs-input : ComboBox {
+                        model: root.research-material-labels;
+                        current-index <=> root.research-material-choice;
+                        accessible-label: "科研输入资料版本";
+                        enabled: !root.busy;
+                        height: 39px;
+                    }
+                    TextEdit {
+                        text <=> root.research-note;
+                        placeholder-text: "补充此次任务的目的或记录（可选）";
+                        accessible-label: "科研任务说明";
+                        wrap: word-wrap;
+                        font-size: max(root.compact ? 17px : 14px, 1rem);
+                        enabled: !root.busy;
+                        height: 91px;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        ActionButton {
+                            label: "提交科研任务";
+                            primary: true;
+                            enabled: !root.busy && root.research-can-run && (!root.research-needs-input || root.research-material-choice > 0);
+                            pressed => { root.action(Action.submit-research, "", 0); }
+                        }
+                    }
+                }
+                if root.pane == Pane.assign : WorkspacePanel {
+                    compact: root.compact;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Label { text: "归入项目"; font-size: 20px; font-weight: 650; horizontal-stretch: 1; }
+                        ActionButton { label: "返回对话"; pressed => { root.pane = Pane.conversation; } }
+                    }
+                    Detail { text: "给这段对话选择项目。提交后可在该项目继续。"; wrap: word-wrap; }
+                    ComboBox {
+                        model: root.project-labels;
+                        current-index <=> root.assign-choice;
+                        accessible-label: "目标项目";
+                        enabled: !root.busy;
+                        height: 39px;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        ActionButton {
+                            label: "确认归入";
+                            primary: true;
+                            enabled: !root.busy && root.project-labels.length > 0;
+                            pressed => { root.action(Action.assign-conversation, "", 0); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.preview-open : Rectangle {
+        x: root.content-insets.left;
+        y: root.content-insets.top;
+        width: root.content-width;
+        height: root.content-height;
+        background: #24272270;
+        TouchArea { clicked => { root.preview-open = false; } }
+        HorizontalLayout {
+            alignment: center;
+            cross-axis-alignment: center;
+            padding: 12px;
+            Rectangle {
+                width: min(760px, root.content-width - 24px);
+                height: min(680px, root.content-height - 24px);
+                background: Theme.canvas;
+                border-radius: 12px;
+                border-color: Theme.line;
+                border-width: 1px;
+                TouchArea {}
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        cross-axis-alignment: center;
+                        Label { text: root.preview-title; font-size: 19px; font-weight: 650; horizontal-stretch: 1; }
+                        ActionButton {
+                            label: "关闭";
+                            pressed => { root.preview-open = false; }
+                        }
+                    }
+                    Image {
+                        source: root.preview-image;
+                        image-fit: contain;
+                        min-width: 0px;
+                        min-height: 0px;
+                        vertical-stretch: 1;
+                        accessible-role: image;
+                        accessible-label: root.preview-title;
                     }
                 }
             }
@@ -1099,10 +1718,11 @@ export component MainWindow inherits Window {
         TouchArea { clicked => {} }
         HorizontalLayout {
             alignment: center;
+            cross-axis-alignment: center;
             padding: 14px;
             Rectangle {
                 width: min(420px, root.content-width - 28px);
-                height: 177px;
+                height: root.name-dialog == NameDialog.model-key ? 184px : 177px;
                 background: Theme.canvas;
                 border-radius: 13px;
                 border-color: Theme.line;
@@ -1111,11 +1731,16 @@ export component MainWindow inherits Window {
                     padding: 16px;
                     spacing: 8px;
                     Label {
-                        text: root.name-dialog == NameDialog.project ? "新建项目" : "重命名资料";
+                        text: root.name-dialog == NameDialog.project ? "新建项目" :
+                            root.name-dialog == NameDialog.model-key ? "清除模型密钥" : "重命名资料";
                         font-size: 19px;
                         font-weight: 650;
                     }
-                    LineEdit {
+                    if root.name-dialog == NameDialog.model-key : Label {
+                        text: "中心将清除本连接保存的密钥和设备授权。";
+                        wrap: word-wrap;
+                    }
+                    if root.name-dialog != NameDialog.model-key : LineEdit {
                         text <=> root.item-name;
                         accessible-label: "名称";
                         placeholder-text: "输入名称";
@@ -1132,9 +1757,9 @@ export component MainWindow inherits Window {
                             pressed => { root.name-dialog = NameDialog.closed; }
                         }
                         ActionButton {
-                            label: "保存";
+                            label: root.name-dialog == NameDialog.model-key ? "清除" : "保存";
                             primary: true;
-                            enabled: !root.busy && root.item-name != "";
+                            enabled: !root.busy && (root.name-dialog == NameDialog.model-key || root.item-name != "");
                             pressed => { root.confirm-name(); }
                         }
                     }

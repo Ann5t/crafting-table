@@ -1,12 +1,16 @@
 mod api;
 mod auth;
+mod discovery;
 mod dot;
 mod error;
 mod jobs;
 mod library;
+mod project_history;
+mod research;
 mod search;
 mod storage;
 mod validate;
+mod vault;
 
 #[cfg(test)]
 mod tests;
@@ -141,6 +145,7 @@ async fn main() -> Result<()> {
                 eprintln!("部分已清除资料的原件暂无法清理。");
             }
             let key_path = folder.join("owner.key");
+            discovery::start(store.clone());
             let owner = auth::owner_hash(&key_path)?;
             let listener = tokio::net::TcpListener::bind((bind, port))
                 .await

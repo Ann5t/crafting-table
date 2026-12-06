@@ -1,9 +1,15 @@
-use crate::api::{Job, Material, SearchHit, State};
-use crate::{DocumentItem, Entry, LeadItem, MainWindow, SearchItem, TimelineItem};
+use crate::api::{
+    Device, ExternalSources, Job, Material, MaterialHistory, ProjectEvent, SearchHit, State,
+};
+use crate::{
+    ActivityItem, DeviceGrant, DocumentItem, Entry, LeadItem, MainWindow, SearchItem, TimelineItem,
+};
+use reqwest::Url;
 use slint::{ModelRc, VecModel};
 use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn rows<T: Clone + 'static>(values: Vec<T>) -> ModelRc<T> {
+pub(crate) fn rows<T: Clone + 'static>(values: Vec<T>) -> ModelRc<T> {
     std::rc::Rc::new(VecModel::from(values)).into()
 }
 
@@ -14,6 +20,18 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
         .find(|project| project.id == project_id);
     ui.set_selected_project(project_id.into());
     ui.set_selected_thread(conversation.into());
+    ui.set_version_history_available(state.supports("material_history"));
+    ui.set_timeline_available(state.supports("project_timeline"));
+    ui.set_sources_available(state.supports("dot_sources"));
+    ui.set_research_available(state.supports("research"));
+    ui.set_assign_available(state.supports("conversation_project"));
+    ui.set_project_labels(rows(
+        state
+            .projects
+            .iter()
+            .map(|item| item.name.as_str().into())
+            .collect(),
+    ));
     let stored = state.conversations.as_deref().unwrap_or_default();
     ui.set_history_available(state.conversations.is_some());
     ui.set_selected_thread_archived(
@@ -83,10 +101,14 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
         .filter(|material| material.status == "active" && material.project == project_id)
         .map(|material| (material.id.as_str(), material))
         .collect();
+    let focused_job = ui.get_focused_job();
     ui.set_turns(rows(
         jobs.iter()
             .rev()
-            .filter(|job| job.conversation == conversation)
+            .filter(|job| {
+                job.conversation == conversation
+                    && (focused_job.is_empty() || focused_job == job.id.as_str())
+            })
             .map(|job| turn(state, job, &available))
             .collect(),
     ));
@@ -131,14 +153,19 @@ pub(crate) fn render_leads(ui: &MainWindow, state: &State, project_id: &str) {
             .collect(),
     ));
     let archived = ui.get_archived_open();
+    let focus = ui.get_focused_notice();
     let notices = state.notices.as_deref().unwrap_or_default();
     ui.set_leads(rows(
         notices
             .iter()
-            .filter(|notice| notice.project == project_id && notice.archived == archived)
+            .filter(|notice| {
+                notice.project == project_id
+                    && notice.archived == archived
+                    && (focus.is_empty() || focus == notice.id.as_str())
+            })
             .map(|notice| {
                 let available = state.materials.iter().any(|material| {
-                    material.id == notice.material
+                    notice.material.as_deref() == Some(material.id.as_str())
                         && material.project == project_id
                         && material.sha == notice.sha
                         && material.status == "active"
@@ -146,10 +173,31 @@ pub(crate) fn render_leads(ui: &MainWindow, state: &State, project_id: &str) {
                 LeadItem {
                     id: notice.id.as_str().into(),
                     phrase: notice.phrase.as_str().into(),
-                    source: notice.name.as_str().into(),
+                    source: if notice.name.is_empty() {
+                        match notice.source_kind.as_deref() {
+                            Some("result") => "任务结果",
+                            Some("feed") => "外部来源",
+                            _ => "项目资料",
+                        }
+                        .into()
+                    } else {
+                        notice.name.as_str().into()
+                    },
                     excerpt: notice.excerpt.as_str().into(),
+                    source_url: safe_source_url(notice.source_url.as_deref().unwrap_or(""))
+                        .unwrap_or("")
+                        .into(),
+                    job_id: notice
+                        .source_url
+                        .as_deref()
+                        .and_then(|url| url.strip_prefix("job:"))
+                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                        .map_or_else(String::new, |id| id.to_string())
+                        .into(),
+                    reason: notice.reason.as_deref().unwrap_or("").into(),
+                    next_step: notice.next_step.as_deref().unwrap_or("").into(),
                     material: if available {
-                        notice.material.as_str().into()
+                        notice.material.as_deref().unwrap_or("").into()
                     } else {
                         "".into()
                     },
@@ -174,13 +222,14 @@ pub(crate) fn render_materials(ui: &MainWindow, state: &State, project_id: &str)
                 id: file.id.as_str().into(),
                 label: file.name.as_str().into(),
                 detail: format!(
-                    "{} · {} KB",
+                    "{} · {} KB · 第 {} 版",
                     if file.text_length > 0 {
                         "可查正文"
                     } else {
                         "仅原件"
                     },
-                    file.bytes.div_ceil(1024)
+                    file.bytes.div_ceil(1024),
+                    file.revision
                 )
                 .into(),
             })
@@ -188,28 +237,222 @@ pub(crate) fn render_materials(ui: &MainWindow, state: &State, project_id: &str)
     ));
 }
 
-pub(crate) fn render_options(ui: &MainWindow, state: &State) {
-    let mut targets = vec!["自动选择".into()];
-    targets.extend(state.devices.iter().map(|device| {
-        if device.online {
-            device_name(&device.id).into()
-        } else {
-            format!("{}（离线）", device_name(&device.id)).into()
-        }
-    }));
-    ui.set_target_labels(rows(targets));
-
+pub(crate) fn render_options(ui: &MainWindow, state: &State, targets: &[String]) {
+    ui.set_target_labels(device_options(state, targets));
     let default = provider_name(&state.default);
     let default = if default.is_empty() {
         "默认连接".into()
     } else {
         format!("默认 · {default}").into()
     };
-    ui.set_provider_labels(rows(vec![
-        default,
-        "DeepSeek API".into(),
-        "MiniMax API".into(),
-    ]));
+    let mut choices = vec![default, "DeepSeek API".into(), "MiniMax API".into()];
+    if state.has_codex() {
+        choices.push("Codex".into());
+    }
+    ui.set_provider_labels(rows(choices));
+}
+
+pub(crate) fn device_options(state: &State, targets: &[String]) -> ModelRc<slint::SharedString> {
+    let mut labels = vec!["自动选择".into()];
+    labels.extend(
+        targets
+            .iter()
+            .filter_map(|id| state.devices.iter().find(|node| node.id == *id))
+            .map(|node| device_label(node).into()),
+    );
+    rows(labels)
+}
+
+fn device_label(device: &Device) -> String {
+    if device.online {
+        device_name(&device.id).to_owned()
+    } else {
+        format!("{}（离线）", device_name(&device.id))
+    }
+}
+
+pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: &str) {
+    let mut choices = vec!["DeepSeek API".into(), "MiniMax API".into()];
+    if state.has_codex() {
+        choices.push("Codex".into());
+    }
+    ui.set_model_settings_labels(rows(choices));
+    let connection = state
+        .connections
+        .as_ref()
+        .and_then(|items| items.get(provider));
+    let configured = connection.is_some_and(|connection| connection.configured);
+    ui.set_model_managed(connection.is_some());
+    ui.set_model_configured(configured);
+    let status = if provider == "codex" {
+        let online = state
+            .devices
+            .iter()
+            .filter(|device| device.online && device.supports("codex"))
+            .count();
+        if online == 0 {
+            "等待已登录 Codex 的设备上线。".to_owned()
+        } else {
+            format!("{online} 台已登录的 Codex 执行设备在线。")
+        }
+    } else if configured {
+        "中心已配置 API 密钥。".to_owned()
+    } else if connection.is_some() {
+        "中心尚未保存此连接的 API 密钥。".to_owned()
+    } else {
+        "此中心版本使用执行节点配置的凭据。".to_owned()
+    };
+    ui.set_model_status(status.into());
+    ui.set_model_devices(rows(
+        state
+            .devices
+            .iter()
+            .filter(|_| configured)
+            .map(|device| DeviceGrant {
+                id: device.id.as_str().into(),
+                label: device_label(device).into(),
+                granted: connection.is_some_and(|item| item.devices.contains(&device.id)),
+            })
+            .collect(),
+    ));
+}
+
+pub(crate) fn render_history(ui: &MainWindow, history: &MaterialHistory) {
+    let focus = ui.get_focused_version_sha();
+    let requested = history
+        .versions
+        .iter()
+        .find(|version| focus == version.sha.as_str())
+        .map(|version| version.revision);
+    let entries = history
+        .versions
+        .iter()
+        .filter(|version| Some(version.revision) == requested)
+        .chain(
+            history
+                .versions
+                .iter()
+                .filter(|version| Some(version.revision) != requested),
+        );
+    ui.set_versions(rows(
+        entries
+            .map(|version| DocumentItem {
+                id: version.revision.to_string().into(),
+                label: format!(
+                    "{}第 {} 版 · {}",
+                    if Some(version.revision) == requested {
+                        "命中 "
+                    } else {
+                        ""
+                    },
+                    version.revision,
+                    version.name
+                )
+                .into(),
+                detail: format!(
+                    "{} · {} KB · {}\nSHA-256 {}",
+                    version.actor,
+                    version.bytes.div_ceil(1024),
+                    age(version.created),
+                    version.sha
+                )
+                .into(),
+            })
+            .collect(),
+    ));
+    ui.set_material_activities(rows(
+        history
+            .produced_by
+            .iter()
+            .map(|item| (item, "由此任务生成"))
+            .chain(history.uses.iter().map(|item| (item, "被此任务查阅")))
+            .map(|(item, label)| ActivityItem {
+                id: item.job.as_str().into(),
+                conversation: item.conversation.as_str().into(),
+                title: item.prompt.as_str().into(),
+                detail: item
+                    .sha
+                    .as_deref()
+                    .map_or_else(String::new, |sha| format!("引用 SHA-256 {sha}"))
+                    .into(),
+                label: label.into(),
+            })
+            .collect(),
+    ));
+}
+
+pub(crate) fn render_timeline(ui: &MainWindow, events: &[ProjectEvent]) {
+    ui.set_project_events(rows(
+        events
+            .iter()
+            .map(|event| {
+                let kind = match event.kind.as_str() {
+                    "job" | "task" => "任务",
+                    "question" => "提问与交办",
+                    "result" => "任务结果",
+                    "decision" => "决定与下一步",
+                    "material" | "version" => "资料",
+                    "notice" => "线索",
+                    "conversation" => "对话",
+                    _ => "记录",
+                };
+                ActivityItem {
+                    id: event.id.as_str().into(),
+                    conversation: event.conversation.as_deref().unwrap_or("").into(),
+                    title: event.title.as_str().into(),
+                    detail: event.detail.as_deref().unwrap_or("").into(),
+                    label: format!("{kind} · {}", age(event.created)).into(),
+                }
+            })
+            .collect(),
+    ));
+}
+
+pub(crate) fn render_external_sources(ui: &MainWindow, records: ExternalSources) {
+    ui.set_external_sources(rows(
+        records
+            .sources
+            .into_iter()
+            .map(|source| DocumentItem {
+                id: source.id.into(),
+                label: source.url.into(),
+                detail: if let Some(error) = source.last_error.filter(|error| !error.is_empty()) {
+                    format!("检查失败 · {}", error.chars().take(180).collect::<String>())
+                } else {
+                    source.last_checked.map_or_else(
+                        || "等待中心检查".to_owned(),
+                        |time| format!("已检查 · {}", age(time)),
+                    )
+                }
+                .into(),
+            })
+            .collect(),
+    ));
+}
+
+pub(crate) fn safe_source_url(value: &str) -> Option<&str> {
+    let url = Url::parse(value).ok()?;
+    (matches!(url.scheme(), "https" | "http")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(value)
+}
+
+fn age(created: f64) -> String {
+    if !created.is_finite() || created <= 0.0 {
+        return "时间未记录".to_owned();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |time| time.as_secs_f64());
+    let elapsed = (now - created).max(0.0) as u64;
+    match elapsed {
+        0..=59 => "刚刚".to_owned(),
+        60..=3599 => format!("{} 分钟前", elapsed / 60),
+        3600..=86399 => format!("{} 小时前", elapsed / 3600),
+        _ => format!("{} 天前", elapsed / 86400),
+    }
 }
 
 fn title(text: &str) -> String {
@@ -230,6 +473,7 @@ fn provider_name(id: &str) -> &str {
     match id {
         "deepseek" => "DeepSeek",
         "minimax" => "MiniMax",
+        "codex" => "Codex",
         _ => id,
     }
 }
@@ -244,12 +488,12 @@ fn status(state: &State, job: &Job) -> &'static str {
             else {
                 return "等待执行端上线";
             };
-            let capability = if job.kind == "pdf" {
-                "pdf"
-            } else {
-                job.provider.as_deref().unwrap_or("")
+            let capability = match job.kind.as_str() {
+                "pdf" => "pdf",
+                "research" => job.operation.as_deref().unwrap_or(""),
+                _ => job.provider.as_deref().unwrap_or(""),
             };
-            if device.caps.iter().any(|cap| cap == capability) {
+            if device.supports(capability) {
                 "等待执行"
             } else {
                 "等待执行端启用所需能力"
@@ -271,20 +515,32 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
         .filter(|value| !value.is_empty())
         .or(job.model.as_deref());
     let target = device_name(&job.target);
+    let node = job
+        .request_node
+        .as_deref()
+        .filter(|node| !node.is_empty())
+        .map(device_name);
+    let location = node.map_or_else(
+        || format!("分派给 {target}"),
+        |node| format!("执行端 {node}"),
+    );
     let detail = if job.kind == "pdf" {
-        format!("{target} · PDF 转 PNG")
+        format!("{location} · PDF 转 PNG")
+    } else if job.kind == "research" {
+        let operation = job.operation.as_deref().unwrap_or("");
+        format!("{location} · {}", crate::session::research_title(operation))
     } else if let Some(model) = model.filter(|model| !model.is_empty()) {
         if job
             .actual_model
             .as_deref()
             .is_some_and(|name| !name.is_empty())
         {
-            format!("{target} · {} · {model}", provider_name(provider))
+            format!("{location} · {} · {model}", provider_name(provider))
         } else {
-            format!("{target} · {} · 请求 {model}", provider_name(provider))
+            format!("{location} · {} · 请求 {model}", provider_name(provider))
         }
     } else {
-        target.to_string()
+        location
     };
     TimelineItem {
         id: job.id.as_str().into(),
@@ -292,21 +548,62 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
         prompt: title(&job.prompt).into(),
         status: status(state, job).into(),
         detail: detail.into(),
+        failure: failure(job).into(),
+        retry_allowed: state.supports("job_retry")
+            && matches!(job.status.as_str(), "error" | "uncertain")
+            && job.retried_as.is_none(),
+        retried_as: job.retried_as.as_deref().unwrap_or("").into(),
         ..Default::default()
     }
 }
 
 fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> TimelineItem {
     let pages = job.pages.unwrap_or(0).min(512);
+    let credential = match job.credential_source.as_deref() {
+        Some("managed") => Some("中心配置的密钥"),
+        Some("environment") => Some("设备配置的密钥"),
+        Some("local_codex") => Some("设备本机 Codex 登录"),
+        _ => None,
+    };
+    let billing = match job.billing_source.as_deref() {
+        Some("provider_api") => Some("服务商 API 计费"),
+        Some("chatgpt_subscription") => Some("ChatGPT 订阅计费"),
+        _ => None,
+    };
+    let request = job
+        .provider_request
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("模型回执 {id}"));
+    let mut receipt = [credential, billing, request.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    for (label, value) in [
+        ("Codex 会话", job.session.as_deref()),
+        ("工作目录", job.workspace.as_deref()),
+        ("工作区版本", job.workspace_revision.as_deref()),
+        ("重跑自任务", job.retry_of.as_deref()),
+    ] {
+        if let Some(value) = value.filter(|value| !value.is_empty()) {
+            if !receipt.is_empty() {
+                receipt.push('\n');
+            }
+            receipt.push_str(label);
+            receipt.push(' ');
+            receipt.push_str(value);
+        }
+    }
     TimelineItem {
         prompt: job.prompt.as_str().into(),
-        result: job.message.as_deref().unwrap_or("").into(),
-        receipt: job
-            .provider_request
+        result: job
+            .message
             .as_deref()
-            .filter(|request| !request.is_empty())
-            .map_or_else(String::new, |request| format!("模型回执 {request}"))
+            .filter(|_| job.status != "error")
+            .unwrap_or("")
             .into(),
+        receipt: receipt.into(),
         page_labels: rows(
             (1..=pages)
                 .map(|number| format!("第 {number} 页").into())
@@ -320,7 +617,7 @@ fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> Timel
                         .get(source.id.as_str())
                         .is_some_and(|material| material.sha == source.sha);
                     DocumentItem {
-                        id: if same_version {
+                        id: if same_version || state.supports("material_history") {
                             source.id.as_str().into()
                         } else {
                             "".into()
@@ -332,5 +629,27 @@ fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> Timel
                 .collect(),
         ),
         ..summary(state, job)
+    }
+}
+
+fn failure(job: &Job) -> &str {
+    if job.status != "error" {
+        return "";
+    }
+    match job.failure_code.as_deref() {
+        Some("authentication") => "模型服务拒绝了凭据。请核对模型连接的密钥或设备登录状态。",
+        Some("authorization") => "此模型或执行设备的授权无效。",
+        Some("billing") => "模型服务的余额或额度不足。原任务已保留。",
+        Some("rate_limit") => "模型服务限制了当前请求频率。",
+        Some("network") => "执行设备未能连接模型服务。",
+        Some("response") => "模型服务返回了无法读取的响应。",
+        Some("credential") => "执行设备未获得可用的模型凭据。",
+        Some("provider") => "模型服务未完成请求。",
+        _ if job.kind != "chat" => job
+            .message
+            .as_deref()
+            .filter(|message| !message.is_empty())
+            .unwrap_or("执行端未回报失败原因。"),
+        _ => "执行端未回报模型失败类型。请核对模型连接与设备状态。",
     }
 }

@@ -6,10 +6,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use axum::body::Bytes;
+use axum::{
+    body::{Body, Bytes},
+    http::StatusCode,
+};
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
+use futures_util::StreamExt;
 use rusqlite::{Connection, Row, ToSql, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -27,17 +33,24 @@ pub(crate) struct Store {
 struct StoreInner {
     database: PathBuf,
     blobs: PathBuf,
+    provider_vault: PathBuf,
     pending: Arc<Semaphore>,
 }
 
 impl Store {
     pub(crate) fn open(folder: &Path) -> Result<Self> {
+        if folder.join(".restore-pending").exists() {
+            return Err(Problem::conflict(
+                "数据目录仅部分还原，请使用完整备份还原到新目录。",
+            ));
+        }
         let blobs = folder.join("blobs");
         auth::private_dir(&blobs)?;
         let store = Self {
             inner: Arc::new(StoreInner {
                 database: folder.join("desk.sqlite3"),
                 blobs,
+                provider_vault: folder.join("provider-vault"),
                 pending: Arc::new(Semaphore::new(8)),
             }),
         };
@@ -48,7 +61,17 @@ impl Store {
         ensure_column(&tx, "jobs", "project", "TEXT")?;
         ensure_column(&tx, "jobs", "manage_files", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "jobs", "input_sha", "TEXT")?;
+        ensure_column(&tx, "jobs", "credential_source", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&tx, "jobs", "model_requested", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "jobs", "failure_code", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(
+            &tx,
+            "devices",
+            "managed_connections",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         ensure_column(&tx, "projects", "ai_write", "INTEGER NOT NULL DEFAULT 1")?;
+        tx.execute_batch(include_str!("project_history.sql"))?;
         tx.commit()?;
         Ok(store)
     }
@@ -57,6 +80,10 @@ impl Store {
         let db = Connection::open(&self.inner.database)?;
         db.busy_timeout(Duration::from_secs(10))?;
         Ok(db)
+    }
+
+    pub(crate) fn provider_vault(&self) -> &Path {
+        &self.inner.provider_vault
     }
 
     pub(crate) async fn run<F, R>(&self, operation: F) -> Result<R>
@@ -133,6 +160,38 @@ impl Store {
         })
     }
 
+    pub(crate) async fn stage_stream(&self, body: Body, limit: u64) -> Result<StagedBlob> {
+        let store = self.clone();
+        let temporary =
+            tokio::task::spawn_blocking(move || NamedTempFile::new_in(&store.inner.blobs))
+                .await
+                .map_err(Problem::internal)??;
+        let mut file = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
+        let mut stream = body.into_data_stream();
+        let mut digest = Sha256::new();
+        let mut length = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| Problem::bad("原件传输中断，请重试。"))?;
+            length += chunk.len() as u64;
+            if length > limit {
+                return Err(Problem::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "原件大小超出限制。",
+                ));
+            }
+            digest.update(&chunk);
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        Ok(StagedBlob {
+            sha: format!("{:x}", digest.finalize()),
+            length,
+            file: temporary,
+        })
+    }
+
     pub(crate) fn publish(&self, staged: StagedBlob) -> Result<String> {
         let path = self.blob_path(&staged.sha)?;
         match staged.file.persist_noclobber(&path) {
@@ -152,6 +211,7 @@ impl Store {
         let tx = write_transaction(db)?;
         let referenced = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM materials WHERE sha=?1 AND status<>'purged'
+            UNION ALL SELECT 1 FROM material_versions WHERE sha=?1
             UNION ALL SELECT 1 FROM jobs WHERE input_sha=?1 OR result_sha256=?1)",
             [sha],
             |row| row.get::<_, bool>(0),
@@ -163,6 +223,7 @@ impl Store {
                 Err(error) => return Err(error.into()),
             }
         }
+        tx.execute("DELETE FROM retired_blobs WHERE sha=?1", [sha])?;
         tx.commit()?;
         Ok(())
     }
@@ -171,7 +232,7 @@ impl Store {
         let mut db = self.connect()?;
         let digests = select(
             &db,
-            "SELECT DISTINCT sha FROM materials WHERE status='purged'",
+            "SELECT sha FROM materials WHERE status='purged' UNION SELECT sha FROM retired_blobs",
             &[],
             |row| row.get::<_, String>(0),
         )?;
@@ -243,6 +304,24 @@ pub(crate) struct StagedBlob {
     pub(crate) sha: String,
     pub(crate) length: u64,
     file: NamedTempFile,
+}
+
+impl StagedBlob {
+    pub(crate) fn read_small(&self, limit: u64) -> Result<Option<Vec<u8>>> {
+        if self.length > limit {
+            return Ok(None);
+        }
+        let mut bytes = Vec::new();
+        File::open(self.file.path())?
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != self.length {
+            return Err(Problem::internal(io::Error::other(
+                "staged file length changed",
+            )));
+        }
+        Ok(Some(bytes))
+    }
 }
 
 pub(crate) enum Blob {

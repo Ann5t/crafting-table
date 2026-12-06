@@ -27,12 +27,16 @@
 
 ## 开发与复验
 
-Rust 代码位于 `crates/center`、`crates/worker`、`crates/app` 和 `crates/mobile-platform`。从本目录可以构建 Windows 程序并运行业务回归，Android 的构建与签名见[手机构建说明](android/README.md)。
+Rust 构建使用 [rust-toolchain.toml](rust-toolchain.toml) 锁定的 1.100.1，开发机和 CI 由 rustup 读取同一份配置。Rust 代码位于 `crates/center`、`crates/worker`、`crates/app` 和 `crates/mobile-platform`。从本目录可以构建 Windows 程序并运行业务回归，Android 的构建与签名见[手机构建说明](android/README.md)。
 
 ```powershell
 cargo build --locked --release -p antou-center -p antou-worker -p antou-app
 python tests/native_e2e.py --center target/release/antou-center.exe --worker target/release/antou-worker.exe
 ```
+
+0.2.0 开发版在「设置 → 模型连接」保存 DeepSeek 和 MiniMax 的密钥，并为已登记的执行端单独授权。凭据由中心加密保存，处理当前任务的获授权执行端才可以取用。设备从自己的 ChatGPT 登录接入 Codex。要接续已有 Codex 会话，可以在原设备配置 `ANTOU_CODEX_WORKSPACE`，用 `antou-worker codex-bind <工作目录> <会话编号>` 登记，再在工作台的任务选项填入会话编号。
+
+项目资料支持保存旧版本、按 SHA-256 回查输入与产物，以及流式上传和下载最多 256 MiB 的原件。超过 12 MiB 的原件可保存、下载和追溯版本，正文提取及当前科研任务的输入仍以 12 MiB 为限。失败或结果待确认的任务可由本人确认重跑，保留与原任务的关联。
 
 回归在临时目录中运行，使用真实中心、执行端和 PDF 工具。模型回执由本机测试服务提供。可额外传入 `--nexus <nexusd.exe 路径>`，在隔离数据目录验证对旧版设备清单的只读兼容。
 

@@ -235,6 +235,23 @@ pub(crate) fn material_action(
     let action = body["action"]
         .as_str()
         .ok_or_else(|| Problem::bad("请选择资料操作。"))?;
+    if action == "replace" {
+        let name = filename(&body["name"])?;
+        let base = revision(body["revision"].as_i64())?;
+        let data = decode(&body["data"], MAX_INPUT)?;
+        let staged = store.stage(&data)?;
+        let extracted = extract_text(name, &data);
+        let tx = write_transaction(db)?;
+        let target = NewMaterial {
+            id: &id,
+            project: &project,
+            name,
+            actor: OWNER,
+        };
+        let result = replace(store, &tx, &target, base, staged, &extracted)?;
+        tx.commit()?;
+        return Ok(result);
+    }
     if action == "upload" {
         project_info(db, &project)?;
         let name = filename(&body["name"])?;
@@ -258,12 +275,72 @@ pub(crate) fn material_action(
     let tx = write_transaction(db)?;
     let (result, purged) = modify(&tx, &project, &id, action, body, OWNER)?;
     tx.commit()?;
-    if let Some(sha) = purged
-        && store.reclaim(db, &sha).is_err()
-    {
+    if purged.is_some() && store.reclaim_purged().is_err() {
         eprintln!("已清除资料记录，原件清理将于下次启动重试。");
     }
     Ok(result)
+}
+
+fn revision(value: Option<i64>) -> Result<i64> {
+    value
+        .filter(|value| *value > 0 && *value < i64::MAX)
+        .ok_or_else(|| Problem::bad("请选择要更新的资料版本。"))
+}
+
+pub(crate) struct ContentUpload {
+    project: String,
+    id: String,
+    name: String,
+    revision: Option<i64>,
+}
+
+impl ContentUpload {
+    pub(crate) fn new(project: &str, id: &str, name: String, base: Option<i64>) -> Result<Self> {
+        let value = Value::String(name);
+        Ok(Self {
+            project: identifier(project)?,
+            id: identifier(id)?,
+            name: filename(&value)?.to_owned(),
+            revision: base.map(|base| revision(Some(base))).transpose()?,
+        })
+    }
+
+    pub(crate) fn validate_project(&self, db: &Connection) -> Result<()> {
+        project_info(db, &self.project)?;
+        Ok(())
+    }
+
+    pub(crate) fn commit(
+        self,
+        store: &Store,
+        db: &mut Connection,
+        staged: StagedBlob,
+    ) -> Result<Value> {
+        let extracted = staged
+            .read_small(MAX_INPUT as u64)?
+            .map_or_else(String::new, |data| extract_text(&self.name, &data));
+        let tx = write_transaction(db)?;
+        self.validate_project(&tx)?;
+        let target = NewMaterial {
+            id: &self.id,
+            project: &self.project,
+            name: &self.name,
+            actor: OWNER,
+        };
+        let result = if let Some(base) = self.revision {
+            replace(store, &tx, &target, base, staged, &extracted)?
+        } else {
+            put(store, &tx, &target, staged, &extracted)?;
+            tx.query_row(
+                "SELECT name,sha,bytes,revision,status FROM materials WHERE id=?1 AND project=?2",
+                params![self.id, self.project],
+                |row| Ok(json!({"id":self.id,"name":row.get::<_, String>(0)?,"sha":row.get::<_, String>(1)?,
+                    "bytes":row.get::<_, i64>(2)?,"revision":row.get::<_, i64>(3)?,"status":row.get::<_, String>(4)?})),
+            )?
+        };
+        tx.commit()?;
+        Ok(result)
+    }
 }
 
 struct NewMaterial<'a> {
@@ -271,6 +348,68 @@ struct NewMaterial<'a> {
     project: &'a str,
     name: &'a str,
     actor: &'a str,
+}
+
+fn replace(
+    store: &Store,
+    db: &Connection,
+    material: &NewMaterial<'_>,
+    base: i64,
+    staged: StagedBlob,
+    extracted: &str,
+) -> Result<Value> {
+    let (rev, old_sha, old_name, old_bytes): (i64, String, String, i64) = db.query_row(
+        "SELECT revision,sha,name,bytes FROM materials WHERE project=?1 AND id=?2 AND status='active'",
+        params![material.project,material.id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+    ).optional()?.ok_or_else(|| Problem::missing("当前项目中没有这份可更新的资料。"))?;
+    if rev == base + 1 && old_sha == staged.sha && old_name == material.name {
+        return Ok(
+            json!({"id":material.id,"revision":rev,"sha":old_sha,"name":old_name,"bytes":old_bytes,"status":"active"}),
+        );
+    }
+    if rev != base {
+        return Err(Problem::conflict("资料版本已变化，请刷新后再更新。"));
+    }
+    let bytes = i64::try_from(staged.length).map_err(Problem::internal)?;
+    let sha = store.publish(staged)?;
+    db.execute("UPDATE materials SET name=?1,sha=?2,bytes=?3,body=NULL,extracted=?4,actor=?5,revision=revision+1 WHERE id=?6",
+        params![material.name,sha,bytes,extracted,material.actor,material.id])?;
+    dot::index_material(
+        db,
+        material.project,
+        material.id,
+        material.name,
+        &sha,
+        extracted,
+    )?;
+    Ok(
+        json!({"id":material.id,"name":material.name,"revision":base+1,"sha":sha,"bytes":bytes,"status":"active"}),
+    )
+}
+
+pub(crate) fn job_output(
+    store: &Store,
+    db: &Connection,
+    project: &str,
+    job: &str,
+    name: &str,
+    data: &[u8],
+    actor: &str,
+) -> Result<()> {
+    let id = Uuid::new_v4().to_string();
+    let contents = extract_text(name, data);
+    let material = NewMaterial {
+        id: &id,
+        project,
+        name,
+        actor,
+    };
+    put(store, db, &material, store.stage(data)?, &contents)?;
+    db.execute(
+        "INSERT INTO job_outputs(job,material) VALUES(?1,?2)",
+        params![job, id],
+    )?;
+    Ok(())
 }
 
 impl NewMaterial<'_> {
@@ -569,7 +708,12 @@ fn write_tool(
             name: &name,
             actor: "AI",
         };
-        put(store, db, &material, store.stage(text.as_bytes())?, text)?
+        let result = put(store, db, &material, store.stage(text.as_bytes())?, text)?;
+        db.execute(
+            "INSERT OR IGNORE INTO job_outputs(job,material) VALUES(?1,?2)",
+            params![grant.job, id],
+        )?;
+        result
     } else {
         let choice = if action == "rename_material" {
             "rename"

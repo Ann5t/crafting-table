@@ -16,10 +16,21 @@ use crate::{
     library, search,
     storage::{Blob, Store, now, select, write_transaction},
     validate::{MAX_INPUT, MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
+    vault::{self, Vault},
 };
 
 const ONLINE_FOR: f64 = 35.0;
-const PROVIDERS: [&str; 2] = ["deepseek", "minimax"];
+const PROVIDERS: [&str; 3] = ["deepseek", "minimax", "codex"];
+const FAILURE_CODES: [&str; 8] = [
+    "authentication",
+    "authorization",
+    "billing",
+    "rate_limit",
+    "provider",
+    "network",
+    "response",
+    "credential",
+];
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 #[derive(Serialize)]
@@ -38,10 +49,9 @@ fn settings(db: &Connection) -> Result<Settings> {
         [],
         |row| row.get(0),
     )?;
-    Ok(Settings {
-        models: serde_json::from_str(&models)?,
-        default,
-    })
+    let mut models: BTreeMap<String, String> = serde_json::from_str(&models)?;
+    models.entry("codex".into()).or_default();
+    Ok(Settings { models, default })
 }
 
 pub(crate) fn configure(db: &mut Connection, body: &Value) -> Result<Value> {
@@ -50,18 +60,21 @@ pub(crate) fn configure(db: &mut Connection, body: &Value) -> Result<Value> {
         .as_str()
         .filter(|provider| PROVIDERS.contains(provider))
         .ok_or_else(invalid)?;
-    let models = body["models"]
-        .as_object()
-        .filter(|models| models.len() == PROVIDERS.len())
-        .ok_or_else(invalid)?;
-    let mut values = BTreeMap::new();
-    for provider in PROVIDERS {
-        values.insert(
-            provider,
-            bounded(models.get(provider).ok_or_else(invalid)?, 120, true)?,
-        );
+    let models = body["models"].as_object().ok_or_else(invalid)?;
+    if !vault::PROVIDERS
+        .iter()
+        .all(|provider| models.contains_key(*provider))
+        || models
+            .keys()
+            .any(|name| !PROVIDERS.contains(&name.as_str()))
+    {
+        return Err(invalid());
     }
     let tx = write_transaction(db)?;
+    let mut values = settings(&tx)?.models;
+    for (provider, model) in models {
+        values.insert(provider.to_owned(), bounded(model, 120, true)?.to_owned());
+    }
     tx.execute(
         "UPDATE settings SET value=?1 WHERE key='models'",
         [serde_json::to_string(&values)?],
@@ -83,6 +96,9 @@ struct Source {
 
 #[derive(Serialize)]
 struct Job {
+    session: Option<String>,
+    workspace: Option<String>,
+    workspace_revision: Option<String>,
     id: String,
     conversation: String,
     created: f64,
@@ -101,10 +117,52 @@ struct Job {
     pages: u32,
     result_sha256: String,
     archived: bool,
+    credential_source: String,
+    billing_source: &'static str,
+    request_node: String,
+    failure_code: String,
+    retry_of: Option<String>,
+    retried_as: Option<String>,
     sources: Vec<Source>,
 }
 
-pub(crate) fn state(db: &mut Connection) -> Result<Value> {
+struct DeviceRow {
+    id: String,
+    hash: String,
+    seen: f64,
+    caps: String,
+    managed: bool,
+}
+
+impl DeviceRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            hash: row.get(1)?,
+            seen: row.get(2)?,
+            caps: row.get(3)?,
+            managed: row.get(4)?,
+        })
+    }
+
+    fn capabilities(&self, vault: &Vault) -> Result<Vec<String>> {
+        let mut caps = serde_json::from_str(&self.caps)?;
+        add_managed(&mut caps, self.managed, vault, &self.id, &self.hash);
+        Ok(caps)
+    }
+}
+
+fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault, id: &str, hash: &str) {
+    if managed {
+        for provider in vault::PROVIDERS {
+            if vault.allows(provider, id, hash) && !caps.iter().any(|cap| cap == provider) {
+                caps.push(provider.to_owned());
+            }
+        }
+    }
+}
+
+pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
     let clock = now();
     let tx = db.transaction()?;
     let Settings { models, default } = settings(&tx)?;
@@ -113,6 +171,8 @@ pub(crate) fn state(db: &mut Connection) -> Result<Value> {
     let watches = dot::watches(&tx)?;
     let notices = dot::notices(&tx)?;
     let conversations = search::conversations(&tx)?;
+    let vault = Vault::read(store.provider_vault())?;
+    let connections = vault.status(&tx)?;
     let mut sources: HashMap<String, Vec<Source>> = HashMap::new();
     let mut read_statement =
         tx.prepare("SELECT job,material,name,sha FROM material_reads ORDER BY rowid")?;
@@ -131,27 +191,26 @@ pub(crate) fn state(db: &mut Connection) -> Result<Value> {
     }
     let devices = select(
         &tx,
-        "SELECT id,seen,caps FROM devices ORDER BY id='center' DESC,id",
+        "SELECT id,hash,seen,caps,managed_connections FROM devices ORDER BY id='center' DESC,id",
         &[],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, f64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        },
+        DeviceRow::read,
     )?;
-    let mut device_state = if devices.first().is_some_and(|(id, _, _)| id == "center") {
+    let mut device_state = if devices.first().is_some_and(|device| device.id == "center") {
         Vec::with_capacity(devices.len())
     } else {
         vec![json!({"id":"center","online":false,"caps":[]})]
     };
-    for (id, seen, caps) in devices {
-        device_state.push(json!({"id":id,"online":clock - seen < ONLINE_FOR,"caps":serde_json::from_str::<Vec<String>>(&caps)?}));
+    for device in devices {
+        device_state.push(json!({"id":device.id,"online":clock - device.seen < ONLINE_FOR,"caps":device.capabilities(&vault)?}));
     }
     let jobs = select(&tx, "SELECT j.id,j.conversation,j.created,j.prompt,j.kind,j.target,j.provider,j.model,j.status,j.touched,
-            j.project,j.filename,j.message,j.actual_model,j.provider_request,j.pages,j.result_sha256,a.id IS NOT NULL
-            FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation ORDER BY j.created DESC,j.id", &[], |row| {
+            j.project,j.filename,j.message,j.actual_model,j.provider_request,j.pages,j.result_sha256,a.id IS NOT NULL,
+            j.credential_source,j.model_requested,j.failure_code,s.session,s.workspace,s.workspace_revision,
+            prior.original,next.retry
+            FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
+            LEFT JOIN session_receipts s ON s.job=j.id
+            LEFT JOIN job_retries prior ON prior.retry=j.id
+            LEFT JOIN job_retries next ON next.original=j.id ORDER BY j.created DESC,j.id", &[], |row| {
         let id = row.get(0)?;
         let touched: Option<f64> = row.get(9)?;
         let mut status: String = row.get(8)?;
@@ -159,16 +218,35 @@ pub(crate) fn state(db: &mut Connection) -> Result<Value> {
             status = "uncertain".into();
         }
         let sources = sources.remove(&id).unwrap_or_default();
+        let kind: String = row.get(4)?;
+        let provider: String = row.get(6)?;
+        let target: String = row.get(5)?;
+        let provider_request: String = row.get(14)?;
+        let mut credential_source: String = row.get(18)?;
+        let attempted = kind == "chat" && (row.get::<_, bool>(19)? || !provider_request.is_empty());
+        if attempted && credential_source.is_empty() {
+            credential_source = "environment".into();
+        }
+        let billing_source = match (attempted, provider.as_str()) {
+            (true, "codex") => "chatgpt_subscription",
+            (true, "deepseek" | "minimax") => "provider_api",
+            _ => "",
+        };
+        let request_node = if attempted { target.clone() } else { String::new() };
         Ok(Job {
-            id, conversation: row.get(1)?, created: row.get(2)?, prompt: row.get(3)?, kind: row.get(4)?,
-            target: row.get(5)?, provider: row.get(6)?, model: row.get(7)?, status, touched,
+            session:row.get(21)?,workspace:row.get(22)?,workspace_revision:row.get(23)?,
+            id, conversation: row.get(1)?, created: row.get(2)?, prompt: row.get(3)?, kind,
+            target, provider, model: row.get(7)?, status, touched,
             project: row.get(10)?, filename: row.get(11)?, message: row.get(12)?, actual_model: row.get(13)?,
-            provider_request: row.get(14)?, pages: row.get(15)?, result_sha256: row.get(16)?, archived: row.get(17)?, sources,
+            provider_request, pages: row.get(15)?, result_sha256: row.get(16)?, archived: row.get(17)?,
+            credential_source, billing_source, request_node, failure_code: row.get(20)?,
+            retry_of:row.get(24)?,retried_as:row.get(25)?, sources,
         })
     })?;
     Ok(
         json!({"models":models,"default":default,"projects":projects,"materials":materials,"devices":device_state,
-            "jobs":jobs,"watches":watches,"notices":notices,"conversations":conversations}),
+            "jobs":jobs,"watches":watches,"notices":notices,"conversations":conversations,"connections":connections,
+            "features":["job_retry","streamed_materials","material_history","project_timeline","dot_sources","research","conversation_project","model_connections"]}),
     )
 }
 
@@ -184,7 +262,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     let prompt = bounded(&body["prompt"], 12_000, false)?;
     let kind = body["kind"]
         .as_str()
-        .filter(|kind| matches!(*kind, "chat" | "pdf"))
+        .filter(|kind| matches!(*kind, "chat" | "pdf" | "research"))
         .ok_or_else(|| Problem::bad("不支持的任务类型。"))?;
     let conversation = optional_id(&body["conversation"])?.unwrap_or_else(|| id.clone());
     let mut project = optional_id(&body["project"])?;
@@ -242,7 +320,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         } else {
             preference
         };
-        if model.is_empty() {
+        if model.is_empty() && provider != "codex" {
             return Err(Problem::bad("请先设置此连接的模型名称。"));
         }
         (
@@ -253,12 +331,87 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     } else {
         (String::new(), String::new(), Vec::new())
     };
-    let capability = if kind == "pdf" { "pdf" } else { &provider };
-    let target = target(&tx, body.get("target"), capability)?;
+    let capability = match kind {
+        "pdf" => "pdf",
+        "research" => crate::research::operation(&body)?,
+        _ => &provider,
+    };
+    let previous = if provider == "codex" {
+        crate::research::previous_device(&tx, &conversation)?
+    } else {
+        None
+    };
+    if let Some(pinned) = previous.as_deref()
+        && body["target"]
+            .as_str()
+            .is_some_and(|s| s != "auto" && s != pinned)
+    {
+        return Err(Problem::conflict("这段 Codex 会话属于原执行设备。"));
+    }
+    let pinned = previous.map(Value::String);
+    let target = target(
+        store,
+        &tx,
+        pinned.as_ref().or_else(|| body.get("target")),
+        capability,
+    )?;
     let input_sha = input.map(|input| store.publish(input)).transpose()?;
     tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files)
         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
         params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage])?;
+    crate::research::attach(&tx, &id, project.as_deref(), &body, kind, &provider)?;
+    tx.commit()?;
+    Ok(json!({"id":id}))
+}
+
+pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result<Value> {
+    if body["confirmed"] != true {
+        return Err(Problem::bad("请确认重跑原任务。"));
+    }
+    let previous = identifier(previous)?;
+    let id = uuid(&body["id"])?;
+    if id == previous {
+        return Err(Problem::bad("重跑需要新的任务编号。"));
+    }
+
+    let tx = write_transaction(db)?;
+    if let Some(existing) = tx
+        .query_row(
+            "SELECT retry FROM job_retries WHERE original=?1",
+            [&previous],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(json!({"id":existing}));
+    }
+    let can_retry = tx.query_row(
+        "SELECT status='error' OR (status='running' AND coalesce(touched,0)<=?2) FROM jobs WHERE id=?1",
+        params![previous, now() - ONLINE_FOR],
+        |row| row.get::<_, bool>(0),
+    ).optional()?.ok_or_else(|| Problem::missing("未找到要重跑的任务。"))?;
+    if !can_retry {
+        return Err(Problem::conflict("任务已有结果、还在排队或仍在运行。"));
+    }
+    let inserted = tx.execute(
+        "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,
+                         context,filename,input,input_sha,project,manage_files)
+         SELECT ?1,?2,conversation,?3,prompt,kind,target,provider,model,context,filename,input,input_sha,project,manage_files
+         FROM jobs WHERE id=?4 ON CONFLICT(id) DO NOTHING",
+        params![id,format!("retry:{previous}"),now(),previous],
+    )?;
+    if inserted == 0 {
+        return Err(Problem::conflict("重跑编号已被其他任务使用。"));
+    }
+    tx.execute(
+        "INSERT INTO research_jobs(job,operation,material,revision,session)
+         SELECT ?1,operation,material,revision,session FROM research_jobs WHERE job=?2",
+        params![id, previous],
+    )?;
+    tx.execute(
+        "INSERT INTO job_retries(original,retry) VALUES(?1,?2)",
+        params![previous, id],
+    )?;
     tx.commit()?;
     Ok(json!({"id":id}))
 }
@@ -299,16 +452,32 @@ fn history(db: &Connection, conversation: &str) -> Result<Vec<Value>> {
     Ok(turns.into_iter().flatten().collect())
 }
 
-fn target(db: &Connection, choice: Option<&Value>, capability: &str) -> Result<String> {
+fn target(
+    store: &Store,
+    db: &Connection,
+    choice: Option<&Value>,
+    capability: &str,
+) -> Result<String> {
     let unavailable = || Problem::conflict("当前没有具备工具或此连接授权的可用执行端。");
     let request = match choice {
         None => "auto",
         Some(value) => value.as_str().ok_or_else(unavailable)?,
     };
     if matches!(request, "auto" | "center") {
-        return db.query_row("SELECT id FROM devices WHERE (?1='auto' OR id=?1) AND seen>?2 AND
-            EXISTS(SELECT 1 FROM json_each(caps) WHERE value=?3) ORDER BY id='center' DESC,seen DESC,id LIMIT 1",
-            params![request,now()-ONLINE_FOR,capability], |row| row.get(0)).optional()?.ok_or_else(unavailable);
+        let cutoff = now() - ONLINE_FOR;
+        let devices = select(db, "SELECT id,hash,seen,caps,managed_connections FROM devices WHERE (?1='auto' OR id=?1) AND seen>?2
+            ORDER BY id='center' DESC,seen DESC,id", &[&request, &cutoff], DeviceRow::read)?;
+        let vault = Vault::read(store.provider_vault())?;
+        for device in devices {
+            if device
+                .capabilities(&vault)?
+                .iter()
+                .any(|item| item == capability)
+            {
+                return Ok(device.id);
+            }
+        }
+        return Err(unavailable());
     }
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",
@@ -343,37 +512,52 @@ pub(crate) fn claim(
     let invalid_caps = || Problem::bad("无效的设备能力。");
     let advertised = body["caps"]
         .as_array()
-        .filter(|caps| caps.len() <= 3)
+        .filter(|caps| caps.len() <= 16)
         .ok_or_else(invalid_caps)?;
     let mut capabilities = Vec::new();
     for capability in advertised {
         let capability = capability
             .as_str()
-            .filter(|value| *value == "pdf" || PROVIDERS.contains(value))
+            .filter(|value| {
+                *value == "pdf" || PROVIDERS.contains(value) || crate::research::OPS.contains(value)
+            })
             .ok_or_else(invalid_caps)?;
-        if !capabilities.contains(&capability) {
-            capabilities.push(capability);
+        if !capabilities.iter().any(|value| value == capability) {
+            capabilities.push(capability.to_owned());
         }
     }
     let tx = write_transaction(db)?;
     device.authenticate(&tx)?;
     let clock = now();
     let caps = serde_json::to_string(&capabilities)?;
+    let managed = body["managed_connections"].as_bool().unwrap_or(false);
     tx.execute(
-        "UPDATE devices SET seen=?1,caps=?2 WHERE id=?3",
-        params![clock, caps, device.id],
+        "UPDATE devices SET seen=?1,caps=?2,managed_connections=?3 WHERE id=?4",
+        params![clock, caps, managed, device.id],
     )?;
     let active = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs WHERE target=?1 AND status='running' AND touched>?2)",
         params![device.id, clock - ONLINE_FOR],
         |row| row.get::<_, bool>(0),
     )?;
-    if active || capabilities.is_empty() {
+    if active {
         tx.commit()?;
         return Ok(Value::Null);
     }
+    let vault = if managed {
+        Vault::read(store.provider_vault())?
+    } else {
+        Vault::default()
+    };
+    add_managed(&mut capabilities, managed, &vault, &device.id, &device.hash);
+    if capabilities.is_empty() {
+        tx.commit()?;
+        return Ok(Value::Null);
+    }
+    let caps = serde_json::to_string(&capabilities)?;
     let result = tx.query_row("SELECT id,kind,prompt,provider,model,context,project,manage_files,filename,input_sha,input
-        FROM jobs WHERE target=?1 AND status='queued' AND (CASE WHEN kind='pdf' THEN 'pdf' ELSE provider END)
+        FROM jobs WHERE target=?1 AND status='queued' AND (CASE WHEN kind='pdf' THEN 'pdf'
+        WHEN kind='research' THEN (SELECT operation FROM research_jobs r WHERE r.job=jobs.id) ELSE provider END)
         IN (SELECT value FROM json_each(?2)) ORDER BY created,id LIMIT 1", params![device.id,caps], |row| {
         Ok(Claim { id: row.get(0)?, kind: row.get(1)?, prompt: row.get(2)?, provider: row.get(3)?, model: row.get(4)?,
             context: row.get(5)?, project: row.get(6)?, manage_files: row.get(7)?, filename: row.get(8)?, input_sha: row.get(9)?, input: row.get(10)? })
@@ -386,17 +570,80 @@ pub(crate) fn claim(
         .blob(job.input_sha.as_deref(), job.input)?
         .map(Blob::encode)
         .transpose()?;
+    let detail = if job.kind == "research" {
+        match crate::research::input(store, &tx, &job.id) {
+            Ok(value) => value,
+            Err(problem) if problem.status.is_client_error() => {
+                tx.execute(
+                    "UPDATE jobs SET status='error',message=?1,touched=?2 WHERE id=?3",
+                    params![problem.to_string(), clock, job.id],
+                )?;
+                tx.commit()?;
+                return Ok(Value::Null);
+            }
+            Err(problem) => return Err(problem),
+        }
+    } else {
+        Value::Null
+    };
     let context: Value = serde_json::from_str(&job.context)?;
     let lease = auth::token::<24>()?;
+    let source = match (job.kind.as_str(), job.provider.as_str()) {
+        ("chat", "codex") => "local_codex",
+        ("chat", provider) if managed && vault.allows(provider, &device.id, &device.hash) => {
+            "managed"
+        }
+        ("chat", _) => "environment",
+        _ => "",
+    };
+    let session = if job.provider == "codex" {
+        crate::research::session_for_job(&tx, &job.id)?
+    } else {
+        Value::Null
+    };
     tx.execute(
-        "UPDATE jobs SET status='running',touched=?1,lease=?2 WHERE id=?3",
-        params![clock, lease, job.id],
+        "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3 WHERE id=?4",
+        params![clock, lease, source, job.id],
     )?;
     tx.commit()?;
     let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":job.prompt,"provider":job.provider,
-        "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename});
+        "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
+        "credential_source":source});
     response["pdf"] = pdf.map_or(Value::Null, Value::String);
+    if !detail.is_null() {
+        response["research"] = detail;
+    }
+    if !session.is_null() {
+        response["session"] = session;
+    }
     Ok(response)
+}
+
+pub(crate) fn connection(
+    store: &Store,
+    db: &mut Connection,
+    device: &Device,
+    body: &Value,
+) -> Result<vault::Dispatch> {
+    let forbidden = || Problem::forbidden("当前任务无权取得此模型连接。");
+    let id = uuid(&body["id"])?;
+    let lease = bounded(&body["lease"], 128, false)?;
+    let tx = write_transaction(db)?;
+    device.authenticate(&tx)?;
+    let (provider, saved) = tx.query_row(
+        "SELECT provider,lease FROM jobs WHERE id=?1 AND target=?2 AND kind='chat' AND status='running'
+         AND credential_source='managed' AND touched>?3",
+        params![id, device.id, now()-ONLINE_FOR],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ).optional()?.ok_or_else(forbidden)?;
+    if !auth::equal(saved.as_bytes(), lease.as_bytes()) {
+        return Err(forbidden());
+    }
+    let grant = Vault::read(store.provider_vault())?
+        .dispatch(provider, &device.id, &device.hash)
+        .ok_or_else(forbidden)?;
+    tx.commit()?;
+    Ok(grant)
 }
 
 pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Result<Value> {
@@ -410,6 +657,7 @@ pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Resul
         params![clock, device.id],
     )?;
     tx.execute("UPDATE jobs SET touched=?1 WHERE id=?2 AND target=?3 AND lease=?4 AND status='running'
+        AND (credential_source<>'managed' OR touched>?5)
         AND NOT EXISTS(SELECT 1 FROM jobs AS other WHERE other.target=?3 AND other.id<>?2 AND other.status='running' AND other.touched>?5)",
         params![clock,id,device.id,lease,clock-ONLINE_FOR])?;
     tx.commit()?;
@@ -471,6 +719,14 @@ pub(crate) fn finish(
     };
     let model = optional_text(body, "actual_model", 180)?;
     let request = optional_text(body, "provider_request", 256)?;
+    let requested = job.kind == "chat"
+        && body["request_attempted"]
+            .as_bool()
+            .unwrap_or(!request.is_empty());
+    let failure = body["failure_code"]
+        .as_str()
+        .filter(|code| !error.is_empty() && FAILURE_CODES.contains(code))
+        .unwrap_or_default();
     let (pages, blob) = if error.is_empty() && job.kind == "pdf" {
         let data = decode(&body["zip"], MAX_RESULT)?;
         (validate_pages(&data)?, Some(store.stage(&data)?))
@@ -481,6 +737,9 @@ pub(crate) fn finish(
     device.authenticate(&tx)?;
     if !outcome_job(&tx, device, &id, lease)?.terminal {
         let status = if error.is_empty() { "done" } else { "error" };
+        if error.is_empty() {
+            crate::research::complete(store, &tx, &id, body)?;
+        }
         let sha = blob
             .map(|blob| store.publish(blob))
             .transpose()?
@@ -488,8 +747,10 @@ pub(crate) fn finish(
         let clock = now();
         tx.execute(
             "UPDATE jobs SET status=?1,touched=?2,message=?3,actual_model=?4,provider_request=?5,
-            pages=?6,result_sha256=?7 WHERE id=?8",
-            params![status, clock, message, model, request, pages, sha, id],
+            pages=?6,result_sha256=?7,model_requested=?8,failure_code=?9 WHERE id=?10",
+            params![
+                status, clock, message, model, request, pages, sha, requested, failure, id
+            ],
         )?;
         tx.execute(
             "UPDATE devices SET seen=?1 WHERE id=?2",

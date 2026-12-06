@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::{io::Read, time::Duration};
 use ureq::{Agent, AgentBuilder, Error, Request};
 use url::Url;
+use zeroize::Zeroizing;
 
 pub fn endpoint(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("地址格式无效"))?;
@@ -49,14 +50,25 @@ pub fn response(result: std::result::Result<ureq::Response, Error>) -> Result<ur
     }
 }
 
-pub fn read_json<T: DeserializeOwned>(response: ureq::Response, limit: usize) -> Result<T> {
-    let mut buf = Vec::new();
+fn read_body(response: ureq::Response, limit: usize, buf: &mut Vec<u8>) -> Result<()> {
     response
         .into_reader()
         .take(limit as u64 + 1)
-        .read_to_end(&mut buf)?;
+        .read_to_end(buf)?;
     ensure!(buf.len() <= limit, "服务响应超出大小限制");
+    Ok(())
+}
+
+pub fn read_json<T: DeserializeOwned>(response: ureq::Response, limit: usize) -> Result<T> {
+    let mut buf = Vec::new();
+    read_body(response, limit, &mut buf)?;
     serde_json::from_slice(&buf).context("服务响应不是预期的 JSON")
+}
+
+pub fn read_secret_json<T: DeserializeOwned>(response: ureq::Response) -> Result<T> {
+    let mut buf = Zeroizing::new(Vec::new());
+    read_body(response, 8192, &mut buf)?;
+    serde_json::from_slice(&buf).map_err(|_| anyhow::anyhow!("中心返回的模型连接无效"))
 }
 
 pub fn post(req: Request, body: &Value) -> Result<ureq::Response> {

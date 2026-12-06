@@ -54,7 +54,7 @@ fn late_outcome_survives_restart_and_commits_once() {
     let store = Store::open(folder.path()).unwrap();
     let mut db = store.connect().unwrap();
     assert_eq!(
-        jobs::state(&mut db).unwrap()["jobs"][0]["status"],
+        jobs::state(&store, &mut db).unwrap()["jobs"][0]["status"],
         "uncertain"
     );
     let outcome =
@@ -69,7 +69,7 @@ fn late_outcome_survives_restart_and_commits_once() {
     jobs::finish(&store, &mut db, &primary, &outcome).unwrap();
     let later = json!({"id":id,"lease":job["lease"],"message":"第二次结果"});
     jobs::finish(&store, &mut db, &primary, &later).unwrap();
-    let state = jobs::state(&mut db).unwrap();
+    let state = jobs::state(&store, &mut db).unwrap();
     assert_eq!(state["jobs"][0]["message"], "结果");
     assert_eq!(state["jobs"][0]["provider_request"], "fixture-receipt");
     store.revoke("worker").unwrap();
@@ -207,7 +207,7 @@ fn stored_zip_exposes_the_same_page_bytes_and_digest() {
     file.take(object.length).read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, page);
     assert_eq!(
-        jobs::state(&mut db).unwrap()["jobs"][0]["result_sha256"],
+        jobs::state(&store, &mut db).unwrap()["jobs"][0]["result_sha256"],
         digest(&archive)
     );
 }
@@ -242,7 +242,7 @@ fn project_watch_deduplicates_sources_and_preserves_archive_on_restart() {
     assert!(dot::notices(&db).unwrap().is_empty());
     upload(&mut db, &project, &first, "实测记录.md", evidence);
     upload(&mut db, &project, &record_id(), "重复资料.md", evidence);
-    let state = jobs::state(&mut db).unwrap();
+    let state = jobs::state(&store, &mut db).unwrap();
     let notices = state["notices"].as_array().unwrap();
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0]["material"], first);
@@ -256,12 +256,12 @@ fn project_watch_deduplicates_sources_and_preserves_archive_on_restart() {
     drop(db);
     let store = Store::open(folder.path()).unwrap();
     let mut db = store.connect().unwrap();
-    let state = jobs::state(&mut db).unwrap();
+    let state = jobs::state(&store, &mut db).unwrap();
     assert_eq!(state["notices"].as_array().unwrap().len(), 1);
     assert_eq!(state["notices"][0]["archived"], true);
     dot::set_archive(&db, id, &json!({"archived":false})).unwrap();
     assert_eq!(
-        jobs::state(&mut db).unwrap()["notices"][0]["archived"],
+        jobs::state(&store, &mut db).unwrap()["notices"][0]["archived"],
         false
     );
 }
@@ -309,7 +309,7 @@ fn historical_search_preserves_scope_source_and_conversation_archive() {
 
     let store = Store::open(folder.path()).unwrap();
     let mut db = store.connect().unwrap();
-    let state = jobs::state(&mut db).unwrap();
+    let state = jobs::state(&store, &mut db).unwrap();
     assert_eq!(
         state["conversations"][0],
         json!({"id":id,"project":project,"archived":true})
@@ -337,5 +337,8 @@ fn historical_search_preserves_scope_source_and_conversation_archive() {
             .all(|entry| entry["material"] == material && entry["sha"] == source_sha)
     );
     search::archive(&mut db, &id, &json!({"archived":false})).unwrap();
-    assert_eq!(jobs::state(&mut db).unwrap()["jobs"][0]["archived"], false);
+    assert_eq!(
+        jobs::state(&store, &mut db).unwrap()["jobs"][0]["archived"],
+        false
+    );
 }

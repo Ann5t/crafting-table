@@ -255,9 +255,10 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "antou-app"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
+ "png",
  "reqwest",
  "serde",
  "serde_json",
@@ -273,15 +274,17 @@ dependencies = [
 
 [[package]]
 name = "antou-center"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
  "encoding_rs",
+ "futures-util",
  "getrandom 0.4.3",
  "lopdf",
  "percent-encoding",
+ "ring",
  "roxmltree",
  "rusqlite",
  "serde",
@@ -291,14 +294,17 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "ureq",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
  "zip",
 ]
 
 [[package]]
 name = "antou-mobile-platform"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "antou-app",
  "jni 0.22.4",
@@ -309,16 +315,18 @@ dependencies = [
 
 [[package]]
 name = "antou-worker"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "ureq",
  "url",
  "uuid",
+ "zeroize",
  "zip",
 ]
 
@@ -6919,6 +6927,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

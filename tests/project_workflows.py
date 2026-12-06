@@ -1,0 +1,241 @@
+"""Exercise the shipped center/worker protocol in a disposable single-user project."""
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+from native_e2e import HIDDEN, free_port, stop, until
+
+def uid():
+    return str(uuid4())
+
+def check_streamed_materials(port, owner_key, project, other, call, sizes):
+    name = "流式样本.bin"
+    authorization = {"Authorization": "Bearer " + owner_key, "Content-Type": "application/octet-stream"}
+    chunk_size = 1024 * 1024
+
+    def upload(data, route, headers):
+        with_connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            with_connection.request("PUT", route, body=data, headers=headers, encode_chunked=True)
+            response = with_connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            with_connection.close()
+
+    for megabytes in sizes:
+        material = uid()
+        path = f"/api/projects/{project}/materials/{material}"
+        query = urlencode({"name": name})
+        route = f"{path}/content?{query}"
+        assert upload(b"unsigned", route, {})[0] == 401
+        assert upload(b"", route, dict(authorization, **{"Content-Length": str(256 * chunk_size + 1)}))[0] == 413
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            connection.putrequest("PUT", route)
+            for header, value in authorization.items():
+                connection.putheader(header, value)
+            connection.putheader("Content-Length", str(megabytes * chunk_size))
+            connection.endheaders()
+            connection.send(b"partial upload")
+        finally:
+            connection.close()
+        try:
+            call(path)
+        except HTTPError as error:
+            assert error.code == 404
+        else:
+            raise AssertionError("a partial upload was published")
+
+        chunk = bytes(range(256)) * (chunk_size // 256)
+        expected = hashlib.sha256()
+        for _ in range(megabytes):
+            expected.update(chunk)
+        status, receipt = upload((chunk for _ in range(megabytes)), route, authorization)
+        assert status == 200 and receipt["bytes"] == megabytes * chunk_size
+        assert receipt["sha"] == expected.hexdigest() and receipt["revision"] == 1
+
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            connection.request("GET", path, headers=authorization)
+            result = connection.getresponse()
+            assert result.status == 200
+            digest = hashlib.sha256()
+            for part in iter(lambda: result.read(chunk_size), b""):
+                digest.update(part)
+            assert digest.digest() == expected.digest()
+        finally:
+            connection.close()
+
+        revision_route = f"{route}&revision=1"
+        for _ in range(2):
+            status, replaced = upload(b"new version", revision_route, authorization)
+            assert status == 200 and replaced["revision"] == 2
+        assert upload(b"other revision", revision_route, authorization)[0] == 409
+        assert upload(b"wrong project", revision_route.replace(project, other, 1), authorization)[0] == 404
+        history = call(f"{path}/history")["versions"]
+        assert [item["revision"] for item in history] == [2, 1]
+        assert history[1]["sha"] == expected.hexdigest()
+
+    print("Streamed upload, interruption, retry, size, revision and download verified for", sizes, "MiB", flush=True)
+
+
+def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
+    port=free_port()
+    root_url=f"http://127.0.0.1:{port}"
+    direct=build_opener(ProxyHandler({}))
+    with tempfile.TemporaryDirectory(prefix="crafting-project-test-") as temp:
+        root=Path(temp)
+        state=root/"state"
+        computer=root/"computer.device.json"
+        disk=root/"storage"
+        disk.mkdir()
+        environment={k:v for k,v in os.environ.items() if not k.startswith("ANTOU_")}
+        environment["ANTOU_STORAGE_DIR"]=str(disk)
+        if codex:
+            workspace=root/"study"
+            workspace.mkdir()
+            environment["ANTOU_CODEX_WORKSPACE"]=str(workspace)
+        procs=[]
+        def start(*args):
+            child=subprocess.Popen(args,cwd=root,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=HIDDEN)
+            procs.append(child)
+            return child
+        def call(path,body=None,*,raw=False,owner=True):
+            token=(state/"owner.key").read_text().strip() if owner else None
+            headers={"Authorization":"Bearer "+token} if owner else {}
+            if body is not None:headers["Content-Type"]="application/json"
+            req=Request(root_url+path,headers=headers,data=None if body is None else json.dumps(body).encode())
+            with direct.open(req,timeout=8) as res:
+                data=res.read()
+                return data if raw else json.loads(data)
+        def status(id):
+            return next(x for x in call("/api/state")["jobs"] if x["id"]==id)
+        def launch_job(body,timeout=30):
+            id=uid()
+            call("/api/jobs",dict(body,id=id))
+            def done():
+                j=status(id)
+                return j if j["status"] in ("done","error") else None
+            j=until(done,seconds=timeout)
+            assert j["status"]=="done",j.get("message")
+            return j
+        def source(project,name,data):
+            id=uid()
+            call(f"/api/projects/{project}/materials",{"action":"upload","id":id,"name":name,"data":base64.b64encode(data).decode()})
+            return id
+        def outputs(j,p):
+            mats=[m for m in call("/api/state")["materials"] if m["project"]==p]
+            matches=[]
+            for m in mats:
+                history=call(f"/api/projects/{p}/materials/{m['id']}/history")
+                if any(ref["job"]==j["id"] for ref in history["produced_by"]):matches.append(m)
+            assert len(matches)==1,matches
+            return matches[0]
+        try:
+            start(center,"--data",state,"serve","--port",str(port))
+            until(lambda:call("/api/v1/health",owner=False))
+            subprocess.run([center,"--data",state,"pair","desktop","--out",computer,"--server",root_url],
+                env=environment,stdout=subprocess.DEVNULL,creationflags=HIDDEN,check=True)
+            start(worker,computer)
+            until(lambda:any(v["id"]=="desktop" and v["online"] for v in call("/api/state")["devices"]))
+            p,other=uid(),uid()
+            for id in (p,other):call("/api/projects",{"id":id,"name":"Project "+id[:5]})
+            check_streamed_materials(port, (state / "owner.key").read_text().strip(), p, other, call,
+                                     [16, 128] if large_files else [16])
+            m=source(p,"parameters.txt",b"original 1")
+            new=base64.b64encode(b"revised 2").decode()
+            action={"action":"replace","id":m,"revision":1,"name":"parameters.txt","data":new}
+            for _ in range(2):assert call(f"/api/projects/{p}/materials",action)["revision"]==2
+            history=call(f"/api/projects/{p}/materials/{m}/history")
+            assert [v["revision"] for v in history["versions"]]==[2,1]
+            assert call(f"/api/projects/{p}/materials/{m}/versions/1",raw=True)==b"original 1"
+            try:call(f"/api/projects/{other}/materials/{m}/versions/1")
+            except HTTPError as e:assert e.code==404
+            else:raise AssertionError("cross-project read")
+            base={"kind":"research","project":p,"target":"desktop","prompt":"核对项目输入"}
+            job=launch_job(dict(base,operation="storage-store",material=m,revision=1))
+            receipt=outputs(job,p)
+            restored=launch_job(dict(base,operation="storage-fetch",material=receipt["id"],revision=1))
+            artifact=outputs(restored,p)
+            assert call(f"/api/projects/{p}/materials/{artifact['id']}",raw=True)==b"original 1"
+            refs=call(f"/api/projects/{p}/materials/{m}/history")
+            assert refs["uses"][0]["job"]==job["id"] and refs["uses"][0]["sha"]==hashlib.sha256(b"original 1").hexdigest()
+            failed_id = uid()
+            call("/api/jobs", dict(base, id=failed_id, operation="storage-fetch", material=m, revision=1))
+            until(lambda: status(failed_id)["status"] == "error")
+            retry_path = f"/api/jobs/{failed_id}/retry"
+            try:
+                call(retry_path, {"id": uid(), "confirmed": False})
+            except HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError("retry did not require confirmation")
+            retry_id = uid()
+            for request_id in (retry_id, retry_id, uid()):
+                assert call(retry_path, {"id": request_id, "confirmed": True})["id"] == retry_id
+            until(lambda: status(retry_id)["status"] == "error")
+            assert status(retry_id)["retry_of"] == failed_id and status(failed_id)["retried_as"] == retry_id
+            assert status(retry_id)["conversation"] == status(failed_id)["conversation"]
+            retry_refs = call(f"/api/projects/{p}/materials/{m}/history")["uses"]
+            assert next(ref for ref in retry_refs if ref["job"] == retry_id)["sha"] == hashlib.sha256(b"original 1").hexdigest()
+
+            note_id=uid()
+            note={"id":note_id,"title":"下一步","detail":"对比热仿真与板上温度"}
+            for _ in range(2):call(f"/api/projects/{p}/timeline",note)
+            timeline=call(f"/api/projects/{p}/timeline")["events"]
+            assert sum(e["id"]==note_id for e in timeline)==1
+            assert {e["kind"] for e in timeline}>={"question","result","material","decision"}
+            call(f"/api/projects/{p}/watches",{"phrase":"星点漂移"})
+            source(p,"evidence.txt","星点漂移由新测量确定。".encode())
+            source(p,"duplicate.txt","星点漂移由新测量确定。".encode())
+            notices=[n for n in call("/api/state")["notices"] if n["phrase"]=="星点漂移"]
+            assert len(notices)==1 and notices[0]["next_step"] and notices[0]["reason"]
+            call("/api/notices/"+notices[0]["id"]+"/archive",{"archived":True})
+            assert any(i["archived"] for i in call("/api/search?q=%E6%98%9F%E7%82%B9")["results"] if i["kind"]=="notice")
+            if matlab:
+                sim=launch_job(dict(base,operation="thermal-sim"),200)
+                result=outputs(sim,p)
+                data=json.loads(call(f"/api/projects/{p}/materials/{result['id']}",raw=True))
+                assert len(data["ratios"])==4 and data["solver"]=="MATLAB ode45"
+                print("MATLAB",data["matlab_release"],"numeric solver verified",flush=True)
+            if gpu:
+                job = launch_job(dict(base, operation="gpu-compute"), 180)
+                result = outputs(job, p)
+                data = json.loads(call(f"/api/projects/{p}/materials/{result['id']}", raw=True))
+                assert data["format"] == "gpu-fft-v1" and data["peak_bin"] == 17
+                print("MATLAB GPU FFT verified", data["device"], flush=True)
+            if codex:
+                one=launch_job({"kind":"chat","provider":"codex","model":"gpt-6.2-sol","target":"desktop","prompt":"Remember the harmless marker MINT-821. Reply only MINT-821."},250)
+                assert one["actual_model"]=="gpt-6.2-sol" and one["billing_source"]=="chatgpt_subscription"
+                call(f"/api/conversations/{one['conversation']}/project",{"project":p})
+                two=launch_job({"kind":"chat","provider":"codex","conversation":one["conversation"],"project":p,
+                    "target":"auto","prompt":"Without using any tools, reply only with the marker from our previous turn."},250)
+                assert "MINT-821" in two["message"] and two["session"]==one["session"] and two["provider_request"]!=one["provider_request"]
+                print("Official ChatGPT subscription, model, two turns in one session and project association verified",flush=True)
+            print("Material history, reverse provenance, project boundaries, storage, timeline and Dot passed",flush=True)
+        finally:
+            for child in reversed(procs):stop(child)
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--center",type=Path,required=True)
+    p.add_argument("--worker",type=Path,required=True)
+    p.add_argument("--matlab",action="store_true")
+    p.add_argument("--codex-account",action="store_true")
+    p.add_argument("--large-files", action="store_true")
+    p.add_argument("--gpu", action="store_true")
+    opts=p.parse_args()
+    check(str(opts.center.resolve()), str(opts.worker.resolve()), opts.matlab, opts.codex_account,
+          opts.large_files, opts.gpu)

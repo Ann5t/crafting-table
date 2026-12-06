@@ -4,9 +4,11 @@ use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::{StatusCode, Url};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use slint::{Rgba8Pixel, SharedPixelBuffer};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::net::IpAddr;
@@ -16,8 +18,10 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 const MAX_INPUT: u64 = 12 * 1024 * 1024;
-const MAX_DOWNLOAD: u64 = 40 * 1024 * 1024;
+const MAX_MATERIAL: u64 = 256 * 1024 * 1024;
 const MAX_STATE: u64 = 64 * 1024 * 1024;
+const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_PREVIEW_PIXELS: u64 = 8 * 1024 * 1024;
 
 #[derive(Default, Deserialize, PartialEq)]
 pub(crate) struct State {
@@ -30,11 +34,28 @@ pub(crate) struct State {
     #[serde(default)]
     pub models: Models,
     #[serde(default)]
+    pub connections: Option<BTreeMap<String, ModelConnection>>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
     pub watches: Option<Vec<Watch>>,
     #[serde(default)]
     pub notices: Option<Vec<Notice>>,
     #[serde(default)]
     pub conversations: Option<Vec<Conversation>>,
+}
+
+impl State {
+    pub fn supports(&self, feature: &str) -> bool {
+        self.features.iter().any(|item| item == feature)
+    }
+
+    pub fn has_codex(&self) -> bool {
+        self.default == "codex"
+            || !self.models.codex.is_empty()
+            || self.supports("codex")
+            || self.devices.iter().any(|device| device.supports("codex"))
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -58,6 +79,8 @@ pub(crate) struct SearchHit {
     pub title: String,
     pub excerpt: String,
     pub archived: bool,
+    pub material: Option<String>,
+    pub sha: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -72,11 +95,19 @@ pub(crate) struct Notice {
     pub id: String,
     pub project: String,
     pub phrase: String,
-    pub material: String,
+    pub material: Option<String>,
     pub name: String,
     pub sha: String,
     pub excerpt: String,
     pub archived: bool,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub source_url: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub next_step: Option<String>,
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -84,6 +115,14 @@ pub(crate) struct Notice {
 pub(crate) struct Models {
     pub deepseek: String,
     pub minimax: String,
+    pub codex: String,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+pub(crate) struct ModelConnection {
+    pub configured: bool,
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -131,12 +170,20 @@ pub(crate) struct Device {
     pub caps: Vec<String>,
 }
 
+impl Device {
+    pub fn supports(&self, capability: &str) -> bool {
+        self.caps.iter().any(|value| value == capability)
+    }
+}
+
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct Job {
     pub id: String,
     pub conversation: String,
     pub project: Option<String>,
     pub kind: String,
+    #[serde(default)]
+    pub operation: Option<String>,
     pub prompt: String,
     pub target: String,
     pub status: String,
@@ -148,6 +195,24 @@ pub(crate) struct Job {
     pub message: Option<String>,
     pub actual_model: Option<String>,
     pub provider_request: Option<String>,
+    #[serde(default)]
+    pub credential_source: Option<String>,
+    #[serde(default)]
+    pub billing_source: Option<String>,
+    #[serde(default)]
+    pub request_node: Option<String>,
+    #[serde(default)]
+    pub failure_code: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub workspace_revision: Option<String>,
+    #[serde(default)]
+    pub retry_of: Option<String>,
+    #[serde(default)]
+    pub retried_as: Option<String>,
     pub pages: Option<u16>,
     #[serde(default)]
     pub sources: Vec<Source>,
@@ -160,6 +225,62 @@ pub(crate) struct Source {
     pub id: String,
     pub name: String,
     pub sha: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct MaterialHistory {
+    pub versions: Vec<MaterialVersion>,
+    pub uses: Vec<MaterialUse>,
+    pub produced_by: Vec<MaterialUse>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MaterialVersion {
+    pub revision: u64,
+    pub name: String,
+    pub sha: String,
+    pub bytes: u64,
+    pub actor: String,
+    pub created: f64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MaterialUse {
+    pub job: String,
+    pub conversation: String,
+    pub prompt: String,
+    pub sha: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProjectTimeline {
+    pub events: Vec<ProjectEvent>,
+    pub before: Option<f64>,
+    pub next_offset: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ProjectEvent {
+    pub kind: String,
+    pub id: String,
+    pub conversation: Option<String>,
+    pub title: String,
+    pub detail: Option<String>,
+    pub created: f64,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExternalSources {
+    pub sources: Vec<ExternalSource>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExternalSource {
+    pub id: String,
+    pub url: String,
+    pub last_checked: Option<f64>,
+    pub last_error: Option<String>,
 }
 
 pub(crate) struct Error {
@@ -326,8 +447,78 @@ impl Connection {
     }
 
     pub fn state(&self) -> Result<State, Error> {
-        let response = checked(self.request("GET", &["api", "state"])?.send()?)?;
-        read_json(response)
+        self.get(&["api", "state"])
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T, Error> {
+        read_json(checked(self.request("GET", path)?.send()?)?)
+    }
+
+    pub fn project_timeline(
+        &self,
+        project: &str,
+        before: Option<f64>,
+        offset: u32,
+    ) -> Result<ProjectTimeline, Error> {
+        let offset = offset.to_string();
+        let before = before.map(|time| time.to_string());
+        let mut query = vec![("offset", offset.as_str())];
+        if let Some(before) = before.as_deref() {
+            query.push(("before", before));
+        }
+        let response = self
+            .request("GET", &["api", "projects", project, "timeline"])?
+            .query(&query)
+            .send()?;
+        read_json(checked(response)?)
+    }
+
+    pub fn preview_png(
+        &self,
+        job: &str,
+        page: u16,
+    ) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
+        let filename = format!("page-{page:04}.png");
+        let response = checked(
+            self.request("GET", &["api", "artifacts", job, &filename])?
+                .send()?,
+        )?;
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_PREVIEW_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "未能读取这张页图。")?;
+        if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+            return Err("页图超过预览上限，可保存到设备查看。".into());
+        }
+        decode_preview(&bytes)
+    }
+
+    pub fn update_model_connection(
+        &self,
+        provider: &str,
+        key: Option<&str>,
+        devices: Option<&[String]>,
+    ) -> Result<ModelConnection, Error> {
+        #[derive(Serialize)]
+        struct Update<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            key: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            devices: Option<&'a [String]>,
+        }
+        let response = self
+            .request("POST", &["api", "connections", provider])?
+            .json(&Update { key, devices })
+            .send()?;
+        read_model_connection(response)
+    }
+
+    pub fn remove_model_connection(&self, provider: &str) -> Result<ModelConnection, Error> {
+        let response = self
+            .request("DELETE", &["api", "connections", provider])?
+            .send()?;
+        read_model_connection(response)
     }
 
     pub fn search(
@@ -351,6 +542,46 @@ impl Connection {
 
     pub fn post(&self, path: &[&str], value: &Value) -> Result<(), Error> {
         checked(self.request("POST", path)?.json(value).send()?)?;
+        Ok(())
+    }
+
+    pub fn post_response<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        value: &Value,
+    ) -> Result<T, Error> {
+        read_json(checked(self.request("POST", path)?.json(value).send()?)?)
+    }
+
+    pub fn put_material(
+        &self,
+        project: &str,
+        id: &str,
+        revision: Option<u64>,
+        mut file: PreparedFile,
+    ) -> Result<(), Error> {
+        let size = file
+            .content
+            .metadata()
+            .map_err(|_| "无法读取原件大小。")?
+            .len();
+        let revision = revision.map(|value| value.to_string());
+        let mut query = vec![("name", file.name.as_str())];
+        if let Some(revision) = revision.as_deref() {
+            query.push(("revision", revision));
+        }
+        file.content.rewind().map_err(|_| "无法读取暂存原件。")?;
+        checked(
+            self.request(
+                "PUT",
+                &["api", "projects", project, "materials", id, "content"],
+            )?
+            .query(&query)
+            .timeout(Duration::from_secs(300))
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(Body::sized(file.content, size))
+            .send()?,
+        )?;
         Ok(())
     }
 
@@ -398,14 +629,18 @@ impl Connection {
         path: &[&str],
         name: &str,
     ) -> Result<bool, Error> {
-        let response = checked(self.request("GET", path)?.send()?)?;
+        let response = checked(
+            self.request("GET", path)?
+                .timeout(Duration::from_secs(300))
+                .send()?,
+        )?;
         let mut download = platform
             .temporary_file()
             .map_err(|_| "无法创建下载临时文件。")?;
         let content_length = response.content_length();
-        let written = io::copy(&mut response.take(MAX_DOWNLOAD + 1), &mut download)
+        let written = io::copy(&mut response.take(MAX_MATERIAL + 1), &mut download)
             .map_err(|_| "下载未完整，请重新下载。")?;
-        if written > MAX_DOWNLOAD || content_length.is_some_and(|length| length != written) {
+        if written > MAX_MATERIAL || content_length.is_some_and(|length| length != written) {
             return Err("原件超过下载限制或传输不完整。".into());
         }
         let Some(mut dest) = platform.pick_output(name)? else {
@@ -431,6 +666,63 @@ impl Connection {
             .request(method, url)
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone()))
     }
+}
+
+fn decode_preview(bytes: &[u8]) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
+    let failed = "无法预览这张 PNG 页图。";
+    let mut decoder = png::Decoder::new(io::Cursor::new(bytes));
+    decoder.set_limits(png::Limits {
+        bytes: (MAX_PREVIEW_PIXELS * 4) as usize,
+    });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|_| failed)?;
+    let (width, height) = reader.info().size();
+    if u64::from(width) * u64::from(height) > MAX_PREVIEW_PIXELS {
+        return Err("页图分辨率超过预览上限，可保存到设备查看。".into());
+    }
+    let mut decoded = vec![0; reader.output_buffer_size().ok_or(failed)?];
+    let info = reader.next_frame(&mut decoded).map_err(|_| failed)?;
+    let mut image = SharedPixelBuffer::new(info.width, info.height);
+    let destination = image.make_mut_bytes();
+    let data = &decoded[..info.buffer_size()];
+    let channels = info.color_type.samples();
+    for (pixel, source) in destination
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(data.chunks_exact(channels))
+    {
+        *pixel = match source {
+            [gray] => [*gray, *gray, *gray, 255],
+            [gray, alpha] => [*gray, *gray, *gray, *alpha],
+            [r, g, b] => [*r, *g, *b, 255],
+            [r, g, b, alpha] => [*r, *g, *b, *alpha],
+            _ => return Err(failed.into()),
+        };
+    }
+    Ok(image)
+}
+
+fn read_model_connection(response: Response) -> Result<ModelConnection, Error> {
+    let status = response.status();
+    if status.is_success() {
+        return read_json(response);
+    }
+    // Credential write responses can echo rejected input. Only surface the status.
+    let message = match status {
+        StatusCode::UNAUTHORIZED => "管理凭据无效或已撤销，请重新登录。",
+        StatusCode::FORBIDDEN => "中心拒绝了此次模型连接更新，请核对管理权限。",
+        StatusCode::NOT_FOUND => "当前中心无法管理这个模型连接，请检查中心版本。",
+        StatusCode::CONFLICT => "模型连接已变化，请同步后重试。",
+        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+            "中心未接受这次配置，请核对密钥格式与设备登记状态。"
+        }
+        _ => "中心未能更新模型连接，请稍后重试。",
+    };
+    Err(Error {
+        status: Some(status),
+        message: message.into(),
+    })
 }
 
 fn checked(response: Response) -> Result<Response, Error> {
@@ -476,6 +768,28 @@ pub(crate) struct PreparedFile {
 
 impl PreparedFile {
     pub fn new(platform: &dyn Platform, source: InputFile, pdf_only: bool) -> Result<Self, Error> {
+        Self::with_limit(platform, source, pdf_only, MAX_INPUT)
+    }
+
+    pub fn material(
+        platform: &dyn Platform,
+        source: InputFile,
+        streaming: bool,
+    ) -> Result<Self, Error> {
+        Self::with_limit(
+            platform,
+            source,
+            false,
+            if streaming { MAX_MATERIAL } else { MAX_INPUT },
+        )
+    }
+
+    fn with_limit(
+        platform: &dyn Platform,
+        source: InputFile,
+        pdf_only: bool,
+        limit: u64,
+    ) -> Result<Self, Error> {
         if source.name.is_empty()
             || source.name.chars().count() > 220
             || source.name.contains(['/', '\\'])
@@ -487,10 +801,10 @@ impl PreparedFile {
         let mut content = platform
             .temporary_file()
             .map_err(|_| "无法创建文件暂存区。")?;
-        let size = io::copy(&mut source.read.take(MAX_INPUT + 1), &mut content)
+        let size = io::copy(&mut source.read.take(limit + 1), &mut content)
             .map_err(|_| "无法读取选中的文件。")?;
-        if size > MAX_INPUT {
-            return Err("原件大小超过单文件 12 MiB 限制。".into());
+        if size > limit {
+            return Err(format!("原件大小超过单文件 {} MiB 限制。", limit / (1024 * 1024)).into());
         }
         if pdf_only {
             content.rewind().map_err(|_| "无法读取选中的 PDF。")?;

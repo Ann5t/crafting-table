@@ -4,8 +4,9 @@ param(
     [Parameter(Mandatory)][string]$JavaHome,
     [Parameter(Mandatory)][string]$WorkDirectory,
     [Parameter(Mandatory)][string]$Keystore,
+    [ValidateSet('arm64-v8a', 'x86_64')][string]$Abi = 'arm64-v8a',
     [string]$KeyAlias = 'antou',
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist')
+    [string]$OutputDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,19 +52,31 @@ foreach ($tool in @($androidJar, $java, $javac, $jar, $aapt2, $d8, $apksigner, $
     }
 }
 
-$target = 'aarch64-linux-android'
+$target, $artifactAbi = switch ($Abi) {
+    'arm64-v8a' { 'aarch64-linux-android', 'arm64' }
+    'x86_64' { 'x86_64-linux-android', 'x86_64-test' }
+}
+if (!$OutputDirectory) {
+    if ($Abi -eq 'x86_64') {
+        $OutputDirectory = Join-Path $work 'apk-test'
+    } else {
+        $OutputDirectory = Join-Path $PSScriptRoot '../dist'
+    }
+}
+$targetKey = $target.Replace('-', '_')
+$cargoTargetKey = $targetKey.ToUpperInvariant()
 $targetDirectory = Join-Path $work 'target'
 $buildEnvironment = @{
     ANDROID_HOME = $SdkRoot
     ANDROID_NDK = $NdkRoot
     ANDROID_NDK_ROOT = $NdkRoot
     JAVA_HOME = $JavaHome
-    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $clang
-    CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=--target=$target$minApi"
-    CC_aarch64_linux_android = $clang
-    CFLAGS_aarch64_linux_android = "--target=$target$minApi"
-    AR_aarch64_linux_android = $archiver
 }
+$buildEnvironment["CARGO_TARGET_${cargoTargetKey}_LINKER"] = $clang
+$buildEnvironment["CARGO_TARGET_${cargoTargetKey}_RUSTFLAGS"] = "-C link-arg=--target=$target$minApi"
+$buildEnvironment["CC_$targetKey"] = $clang
+$buildEnvironment["CFLAGS_$targetKey"] = "--target=$target$minApi"
+$buildEnvironment["AR_$targetKey"] = $archiver
 $previousEnvironment = @{}
 foreach ($name in $buildEnvironment.Keys) {
     $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -84,7 +97,7 @@ try {
 $stage = Join-Path $work ('package-' + [guid]::NewGuid().ToString('N'))
 $classes = Join-Path $stage 'classes'
 $resources = Join-Path $stage 'res'
-$libDirectory = Join-Path $stage 'lib/arm64-v8a'
+$libDirectory = Join-Path $stage "lib/$Abi"
 New-Item -ItemType Directory -Path $classes, $resources, $libDirectory -Force | Out-Null
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'res') -Directory | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $resources -Recurse
@@ -107,7 +120,7 @@ Invoke-Tool $aapt2 @('compile', '--dir', $resources, '-o', $flat)
 Invoke-Tool $aapt2 @('link', '-I', $androidJar, '--manifest', $manifest,
     '-A', (Join-Path $PSScriptRoot 'assets'), '-o', $unsigned, $flat)
 Invoke-Tool $jar @('--update', '--no-manifest', '--no-compress', '--file', $unsigned,
-    '-C', $stage, 'classes.dex', '-C', $stage, 'lib/arm64-v8a/libantou_mobile_platform.so')
+    '-C', $stage, 'classes.dex', '-C', $stage, "lib/$Abi/libantou_mobile_platform.so")
 Invoke-Tool $zipalign @('-f', '-P', '16', '4', $unsigned, $aligned)
 
 $signing = @('-jar', $apksigner, 'sign', '--ks', $Keystore, '--ks-key-alias', $KeyAlias,
@@ -118,8 +131,12 @@ if ($env:ANTOU_ANDROID_KEY_PASSWORD) {
 Invoke-Tool $java ($signing + @('--out', $signed, $aligned))
 Invoke-Tool $java @('-jar', $apksigner, 'verify', '--print-certs', $signed)
 Invoke-Tool $zipalign @('-c', '-P', '16', '4', $signed)
+$nativeCode = Invoke-Tool $aapt2 @('dump', 'badging', $signed) | Where-Object { $_ -like 'native-code:*' }
+if ($nativeCode -ne "native-code: '$Abi'") {
+    throw "The APK native-code entry does not match $Abi."
+}
 
 $destination = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
-$apk = Join-Path $destination "Crafting-Table-$version-android-arm64.apk"
+$apk = Join-Path $destination "Crafting-Table-$version-android-$artifactAbi.apk"
 Copy-Item -LiteralPath $signed -Destination $apk -Force
 Get-FileHash -LiteralPath $apk -Algorithm SHA256

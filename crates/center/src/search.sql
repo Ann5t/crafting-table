@@ -2,7 +2,7 @@ WITH candidates AS (
     SELECT 'chat' AS kind,j.id,j.project,j.conversation,j.prompt AS title,j.message AS contents,
            NULL AS material,NULL AS sha,(a.id IS NOT NULL) AS archived,j.created
     FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
-    WHERE j.kind='chat' AND (?2 IS NULL OR j.project=?2)
+    WHERE (?2 IS NULL OR j.project=?2)
     UNION ALL
     SELECT 'material',m.id,m.project,NULL,m.name,m.extracted,m.id,m.sha,0,m.created
     FROM materials m WHERE m.status='active' AND (?2 IS NULL OR m.project=?2)

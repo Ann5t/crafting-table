@@ -61,14 +61,20 @@ pub(crate) struct Notice {
     sha: String,
     excerpt: String,
     archived: bool,
+    source_kind: String,
+    source_url: String,
+    reason: String,
+    next_step: String,
 }
 
 pub(crate) fn notices(db: &Connection) -> Result<Vec<Notice>> {
-    select(db, "SELECT n.id,w.project,w.phrase,n.material,n.name,n.sha,n.excerpt,n.archived
-        FROM dot_notices AS n JOIN project_watches AS w ON n.watch=w.id ORDER BY n.created DESC,n.id",
+    select(db, "SELECT n.id,w.project,w.phrase,n.material,n.name,n.sha,n.excerpt,n.archived,
+        COALESCE(s.kind,'material'),COALESCE(s.url,''),COALESCE(s.reason,'新资料包含项目的关注词。'),COALESCE(s.next_step,'打开原文，核对是否能回答这个问题。')
+        FROM dot_notices AS n JOIN project_watches AS w ON n.watch=w.id LEFT JOIN notice_sources s ON s.notice=n.id ORDER BY n.created DESC,n.id",
         &[], |row| {
         Ok(Notice { id: row.get(0)?, project: row.get(1)?, phrase: row.get(2)?, material: row.get(3)?,
-            name: row.get(4)?, sha: row.get(5)?, excerpt: row.get(6)?, archived: row.get(7)? })
+            name: row.get(4)?, sha: row.get(5)?, excerpt: row.get(6)?, archived: row.get(7)?,
+            source_kind:row.get(8)?,source_url:row.get(9)?,reason:row.get(10)?,next_step:row.get(11)? })
     })
 }
 
@@ -95,7 +101,31 @@ pub(crate) fn index_material(
     sha: &str,
     text: &str,
 ) -> Result<()> {
-    if text.is_empty() {
+    evidence(
+        db,
+        project,
+        Evidence {
+            kind: "material",
+            material,
+            name,
+            sha,
+            text,
+            url: "",
+        },
+    )?;
+    learn(db, project, text)
+}
+
+pub(crate) struct Evidence<'a> {
+    pub kind: &'a str,
+    pub material: &'a str,
+    pub name: &'a str,
+    pub sha: &'a str,
+    pub text: &'a str,
+    pub url: &'a str,
+}
+pub(crate) fn evidence(db: &Connection, project: &str, source: Evidence<'_>) -> Result<()> {
+    if source.text.is_empty() {
         return Ok(());
     }
     let watches = select(
@@ -105,17 +135,35 @@ pub(crate) fn index_material(
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )?;
     for (watch, phrase) in watches {
-        let Some(excerpt) = excerpt(text, &phrase) else {
+        let Some(excerpt) = excerpt(source.text, &phrase) else {
             continue;
         };
-        db.execute("INSERT INTO dot_notices(id,watch,material,name,sha,excerpt,created) VALUES (?1,?2,?3,?4,?5,?6,?7)
-            ON CONFLICT(watch,sha) DO NOTHING", params![Uuid::new_v4().to_string(),watch,material,name,sha,excerpt,now()])?;
+        let id = Uuid::new_v4().to_string();
+        let added=db.execute("INSERT INTO dot_notices(id,watch,material,name,sha,excerpt,created) VALUES (?1,?2,?3,?4,?5,?6,?7)
+            ON CONFLICT(watch,sha) DO NOTHING", params![id,watch,source.material,source.name,source.sha,excerpt,now()])?;
+        if added == 1 {
+            let (origin, next) = match source.kind {
+                "feed" => ("订阅的新文章", "打开出处，把相关结论与项目资料对照。"),
+                "result" => (
+                    "刚完成的设备结果",
+                    "查看执行记录，比较本次结果和先前的判断。",
+                ),
+                _ => (
+                    "新加入的项目资料",
+                    "打开引用的原文，核对它怎样回答这个问题。",
+                ),
+            };
+            db.execute("INSERT INTO notice_sources(notice,kind,url,reason,next_step) VALUES(?1,?2,?3,?4,?5)",
+                params![id,source.kind,source.url,format!("{origin}提到了你关注的「{phrase}」。"),next])?;
+        }
     }
     Ok(())
 }
 
 fn excerpt<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
-    let hit = text.find(phrase)?;
+    let hit = text
+        .find(phrase)
+        .or_else(|| text.to_ascii_lowercase().find(&phrase.to_ascii_lowercase()))?;
     let end = hit + phrase.len();
     let from = text[..hit]
         .char_indices()
@@ -127,4 +175,52 @@ fn excerpt<'a>(text: &'a str, phrase: &str) -> Option<&'a str> {
         .nth(120)
         .map_or(text.len(), |(index, _)| end + index);
     Some(text[from..through].trim())
+}
+
+pub(crate) fn learn(db: &Connection, project: &str, text: &str) -> Result<()> {
+    // Keep project watches explainable. Only a stated interest or an explicit research question creates one.
+    for line in text.lines().take(16) {
+        let s = line.trim().trim_start_matches(['#', '-', ' ']);
+        let explicit = [
+            "长期关注",
+            "跟进问题",
+            "待确认",
+            "待研究",
+            "关注",
+            "未决问题",
+            "Open question:",
+            "Watch:",
+        ]
+        .iter()
+        .find_map(|p| s.strip_prefix(p));
+        let question = s
+            .strip_suffix(['？', '?'])
+            .and_then(|q| {
+                q.split_once("是否")
+                    .or_else(|| q.split_once("如何"))
+                    .map(|(term, _)| term)
+            })
+            .map(|q| q.trim_start_matches("我想了解").trim_start_matches("请问"));
+        let Some(raw) = explicit.or(question) else {
+            continue;
+        };
+        let term = raw
+            .trim_matches(['：', ':', ' ', '「', '」', '“', '”', '。', '？', '?'])
+            .split(['，', '。', '；', '、', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let len = term.chars().count();
+        if !(2..=60).contains(&len)
+            || term.contains("://")
+            || term.contains("sk-")
+            || term == "这个"
+        {
+            continue;
+        }
+        db.execute("INSERT INTO project_watches(id,project,phrase,created) VALUES(?1,?2,?3,?4) ON CONFLICT(project,phrase) DO NOTHING",
+            params![Uuid::new_v4().to_string(),project,term,now()])?;
+        break;
+    }
+    Ok(())
 }

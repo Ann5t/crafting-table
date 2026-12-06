@@ -1,0 +1,251 @@
+use super::{command, executable, process};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Duration,
+};
+use uuid::Uuid;
+
+fn workspace() -> Option<PathBuf> {
+    env::var_os("ANTOU_CODEX_WORKSPACE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_dir())
+        .and_then(|p| p.canonicalize().ok())
+}
+pub(crate) fn available() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let (Some(_), Some(exe)) = (workspace(), executable("codex")) else {
+            return false;
+        };
+        let mut cmd = command(exe.as_os_str());
+        cmd.args(["login", "status"]);
+        // Codex prints login status to stderr in several releases. Capture only this command's diagnostic.
+        cmd.output().is_ok_and(|out| {
+            out.status.success()
+                && [&out.stdout, &out.stderr]
+                    .iter()
+                    .any(|b| String::from_utf8_lossy(b).contains("ChatGPT"))
+        })
+    })
+}
+fn registry(dir: &Path) -> PathBuf {
+    dir.join(".crafting-table").join("sessions")
+}
+fn home() -> Result<PathBuf> {
+    if let Some(p) = env::var_os("CODEX_HOME") {
+        return Ok(p.into());
+    }
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+        .map(|p| p.join(".codex"))
+        .context("无法找到本人的 Codex 会话目录")
+}
+fn rollout(id: Uuid) -> Result<PathBuf> {
+    let suffix = format!("-{id}.jsonl");
+    let root = home()?.join("sessions");
+    // Official CLI archives are year/month/day. Read metadata for exactly the chosen session.
+    fn search(dir: &Path, depth: u8, suffix: &str) -> Option<PathBuf> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let t = entry.file_type().ok()?;
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if depth == 0 && t.is_file() && name.ends_with(suffix) {
+                return Some(entry.path());
+            }
+            if depth > 0
+                && t.is_dir()
+                && name.len() <= 4
+                && name.bytes().all(|c| c.is_ascii_digit())
+                && let Some(p) = search(&entry.path(), depth - 1, suffix)
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+    search(&root, 3, &suffix).context("本机未找到指定的 Codex 会话")
+}
+fn meta(id: Uuid) -> Result<(PathBuf, String, String)> {
+    let mut input = BufReader::new(fs::File::open(rollout(id)?)?);
+    let mut first = String::new();
+    (&mut input).take(512_000).read_line(&mut first)?;
+    let row: Value = serde_json::from_str(&first)?;
+    ensure!(
+        row["type"] == "session_meta"
+            && row["payload"]["id"].as_str() == Some(id.to_string().as_str()),
+        "会话元数据不匹配"
+    );
+    let cwd = PathBuf::from(
+        row["payload"]["cwd"]
+            .as_str()
+            .context("会话未记录工作目录")?,
+    )
+    .canonicalize()?;
+    let mut model = String::new();
+    let mut turn = String::new();
+    // Read a bounded tail to identify the model and turn without exporting chat history.
+    let mut file = input.into_inner();
+    use std::io::{Seek, SeekFrom};
+    let length = file.metadata()?.len();
+    let offset = length.saturating_sub(2_000_000);
+    file.seek(SeekFrom::Start(offset))?;
+    for line in BufReader::new(file)
+        .split(b'\n')
+        .map_while(std::result::Result::ok)
+    {
+        if !line.windows(12).any(|s| s == b"turn_context") {
+            continue;
+        }
+        if let Ok(c) = serde_json::from_slice::<Value>(&line)
+            && c["type"] == "turn_context"
+        {
+            if let Some(v) = c["payload"]["model"].as_str() {
+                model = v.to_owned();
+            }
+            if let Some(v) = c["payload"]["turn_id"].as_str() {
+                turn = v.to_owned();
+            }
+        }
+    }
+    Ok((cwd, model, turn))
+}
+pub(crate) fn bind(dir: &Path, id: &str) -> Result<()> {
+    let id = Uuid::parse_str(id)?;
+    let dir = dir.canonicalize()?;
+    let (actual, _, _) = meta(id)?;
+    ensure!(actual == dir, "所选会话属于另一工作目录");
+    let registry = registry(&dir);
+    fs::create_dir_all(&registry)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(&registry)?;
+    tmp.write_all(id.to_string().as_bytes())?;
+    let dst = registry.join(id.to_string());
+    match tmp.persist_noclobber(dst) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error.into()),
+    }
+}
+pub(crate) fn chat(job: &Value) -> Result<Value> {
+    let dir = workspace().context("此设备尚未选择 Codex 工作目录")?;
+    ensure!(available(), "请在执行设备的官方 Codex 中登录 ChatGPT");
+    let requested = job["model"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .unwrap_or("gpt-6.2-sol");
+    ensure!(
+        requested.len() <= 100
+            && requested
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+        "模型名无效"
+    );
+    let previous = job["session"].as_str().map(Uuid::parse_str).transpose()?;
+    if let Some(id) = previous {
+        ensure!(
+            registry(&dir).join(id.to_string()).is_file(),
+            "请先在原设备用 codex-bind 授权这段会话"
+        );
+        ensure!(meta(id)?.0 == dir, "原会话的工作目录不匹配");
+    }
+    let exe = executable("codex").context("未安装官方 Codex CLI")?;
+    let mut cmd = command(exe.as_os_str());
+    let mode = if env::var("ANTOU_CODEX_MODE").as_deref() == Ok("workspace-write") {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+    cmd.current_dir(&dir).args([
+        "-a",
+        "never",
+        "exec",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--skip-git-repo-check",
+        "--json",
+        "-s",
+        mode,
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "unified_exec",
+        "--disable",
+        "apps",
+        "--disable",
+        "browser_use",
+        "--disable",
+        "computer_use",
+        "--disable",
+        "multi_agent",
+        "-m",
+        requested,
+    ]);
+    if let Some(id) = previous {
+        cmd.arg("resume").arg(id.to_string());
+    }
+    cmd.arg("-");
+    let prompt = job["prompt"].as_str().context("缺少本次消息")?;
+    let (ok, events) = process(cmd, Some(prompt.as_bytes()), Duration::from_secs(240))?;
+    let mut thread = None;
+    let mut response = None;
+    let mut completed = false;
+    let mut limited = false;
+    for line in events.split(|b| *b == b'\n') {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        match event["type"].as_str() {
+            Some("thread.started") => {
+                thread = event["thread_id"]
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+            }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                response = event["item"]["text"].as_str().map(str::to_owned)
+            }
+            Some("turn.completed") => completed = true,
+            Some("error" | "turn.failed") => {
+                let d = event.to_string().to_ascii_lowercase();
+                limited |= d.contains("limit") || d.contains("quota") || d.contains("429");
+            }
+            _ => {}
+        }
+    }
+    if limited {
+        bail!("ChatGPT 套餐额度受限，已停在当前会话。");
+    }
+    ensure!(
+        ok.success() && completed,
+        "官方 Codex 未完成本轮，请核对登录、模型授权和网络"
+    );
+    let id = thread.context("官方 Codex 未返回会话编号")?;
+    ensure!(previous.is_none_or(|p| p == id), "官方返回了另一会话编号");
+    let (actual_dir, model, turn) = meta(id)?;
+    ensure!(
+        actual_dir == dir && !model.is_empty(),
+        "无法核对官方会话目录和实际模型"
+    );
+    bind(&dir, &id.to_string())?;
+    let head = executable("git")
+        .and_then(|git| {
+            let mut c = command(git.as_os_str());
+            c.current_dir(&dir).args(["rev-parse", "--short", "HEAD"]);
+            process(c, None, Duration::from_secs(3))
+                .ok()
+                .filter(|(ok, _)| ok.success())
+                .map(|(_, v)| String::from_utf8_lossy(&v).trim().to_owned())
+        })
+        .unwrap_or_default();
+    let text = response
+        .filter(|s| !s.trim().is_empty())
+        .context("官方 Codex 未返回文本")?;
+    Ok(
+        json!({"message":text,"session":id.to_string(),"workspace":dir.to_string_lossy(),"workspace_revision":head,
+        "actual_model":model,"provider_request":turn,"billing_source":"chatgpt_subscription","credential_source":"local_codex"}),
+    )
+}

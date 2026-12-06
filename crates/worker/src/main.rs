@@ -2,6 +2,7 @@ mod model;
 mod net;
 mod nexus;
 mod pdf;
+mod research;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -16,6 +17,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 struct Pairing {
@@ -48,14 +50,18 @@ impl NodeClient {
         })
     }
 
-    fn post(&self, action: &str, body: &Value) -> Result<Value> {
+    fn request(&self, action: &str, body: &Value) -> Result<ureq::Response> {
+        let bearer = Zeroizing::new(format!("Bearer {}", self.pair.token));
         let req = self
             .http
             .post(&format!("{}/node/{action}", self.server))
-            .set("Authorization", &format!("Bearer {}", self.pair.token))
+            .set("Authorization", &bearer)
             .set("X-Device", &self.pair.id);
-        let reply = net::post(req, body)?;
-        net::read_json(reply, 20 * 1024 * 1024)
+        net::post(req, body)
+    }
+
+    fn post(&self, action: &str, body: &Value) -> Result<Value> {
+        net::read_json(self.request(action, body)?, 20 * 1024 * 1024)
     }
 }
 
@@ -120,7 +126,7 @@ fn flush(remote: &NodeClient, dir: &Path) -> Result<()> {
 
 fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
     flush(remote, dir)?;
-    let job = remote.post("claim", &json!({"caps":caps}))?;
+    let job = remote.post("claim", &json!({"caps":caps,"managed_connections":true}))?;
     if job.is_null() {
         return Ok(false);
     }
@@ -146,6 +152,7 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
                 .context("任务缺少 PDF")
                 .and_then(pdf::convert),
             Some("chat") => model::chat(&job, remote),
+            Some("research") => research::run(&job),
             _ => Err(anyhow::anyhow!("节点不支持该任务类型")),
         };
         drop(stop);
@@ -161,6 +168,7 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
 
 fn capabilities() -> Vec<&'static str> {
     let mut caps = model::capabilities();
+    caps.extend(research::capabilities());
     if pdf::available() {
         caps.push("pdf");
     }
@@ -182,6 +190,11 @@ fn main() -> Result<()> {
         }
         [op, url] if op == "nexus-devices" => {
             return nexus::inventory(url.to_str().context("地址须为文本")?);
+        }
+        [op, workspace, id] if op == "codex-bind" => {
+            research::bind(Path::new(workspace), id.to_str().context("会话编号无效")?)?;
+            println!("已绑定当前设备工作目录中的 Codex 会话。");
+            return Ok(());
         }
         [op] if op == "--help" || op == "-h" => {
             println!("{USAGE}");

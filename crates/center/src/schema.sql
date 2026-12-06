@@ -29,5 +29,5 @@ CREATE TABLE IF NOT EXISTS dot_notices (
     sha TEXT NOT NULL, excerpt TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
     UNIQUE(watch,sha)
 );
-INSERT OR IGNORE INTO settings VALUES ('models','{"deepseek":"","minimax":"MiniMax-M4"}');
+INSERT OR IGNORE INTO settings VALUES ('models','{"deepseek":"deepseek-flash","minimax":"MiniMax-M4","codex":""}');
 INSERT OR IGNORE INTO settings VALUES ('default','minimax');
