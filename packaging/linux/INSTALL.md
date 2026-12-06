@@ -18,6 +18,20 @@ sudo ./install-server.sh --with-worker
 
 工作台中心的本机地址为 `http://127.0.0.1:8765`。安装器启动并校验健康接口。Windows 或 Android 客户端填写部署前准备的私网 HTTPS 地址。登录凭据见服务器数据目录中的 `owner.key`。
 
+## 转图和备份
+
+需要让本机执行端转换 PDF 时，在 Debian 或 Ubuntu 安装 `poppler-utils`，重启执行端后在设备列表核对 PDF 能力。
+
+使用 Python 3.11 或更新版本运行随包安装的备份工具。备份含中心登录凭据和完整项目数据，应存入当前用户或管理员的私有目录。
+
+```sh
+sudo python3 /usr/local/bin/antou-backup.py backup /var/lib/antou /root/antou-backup.zip
+sudo python3 /usr/local/bin/antou-backup.py restore /root/antou-backup.zip /var/lib/antou-restored
+sudo chown -R antou:antou /var/lib/antou-restored
+```
+
+还原工具校验数据库和每份原件的摘要。用还原目录启动独立的测试中心，核对旧项目和登录后再切换服务的数据目录。
+
 ## 阿里云 DNS 和私网 HTTPS
 
 安装器调用随包提供的 `aliyun-dns.sh` 检测内置 DNS 与 Tailscale 证书解析。只有检测确认冲突时，交互式安装才会询问是否启用持久修复，默认选否。无人值守安装默认报告冲突。已授权的无人值守安装可用 `--repair-aliyun-dns`，有确切冲突时应用修复。

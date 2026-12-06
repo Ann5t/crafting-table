@@ -1,5 +1,5 @@
 use super::{command, executable, process};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -146,13 +146,17 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
         "模型名无效"
     );
     let previous = job["session"].as_str().map(Uuid::parse_str).transpose()?;
-    if let Some(id) = previous {
+    let previous_turn = if let Some(id) = previous {
         ensure!(
             registry(&dir).join(id.to_string()).is_file(),
             "请先在原设备用 codex-bind 授权这段会话"
         );
-        ensure!(meta(id)?.0 == dir, "原会话的工作目录不匹配");
-    }
+        let (original, _, turn) = meta(id)?;
+        ensure!(original == dir, "原会话的工作目录不匹配");
+        turn
+    } else {
+        String::new()
+    };
     let exe = executable("codex").context("未安装官方 Codex CLI")?;
     let mut cmd = command(exe.as_os_str());
     let mode = if env::var("ANTOU_CODEX_MODE").as_deref() == Ok("workspace-write") {
@@ -194,7 +198,7 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
     let mut thread = None;
     let mut response = None;
     let mut completed = false;
-    let mut limited = false;
+    let mut failure = None;
     for line in events.split(|b| *b == b'\n') {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -211,18 +215,42 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
             Some("turn.completed") => completed = true,
             Some("error" | "turn.failed") => {
                 let d = event.to_string().to_ascii_lowercase();
-                limited |= d.contains("limit") || d.contains("quota") || d.contains("429");
+                if d.contains("limit") || d.contains("quota") || d.contains("429") {
+                    failure = Some(("rate_limit", "ChatGPT 套餐额度受限，已停在当前会话。"));
+                } else if failure.is_none() && (d.contains("unauthorized") || d.contains("401")) {
+                    failure = Some(("authentication", "ChatGPT 登录未通过认证，已停在当前会话。"));
+                } else if failure.is_none() && (d.contains("forbidden") || d.contains("403")) {
+                    failure = Some(("authorization", "ChatGPT 账号没有当前模型的调用权限。"));
+                }
             }
             _ => {}
         }
     }
-    if limited {
-        bail!("ChatGPT 套餐额度受限，已停在当前会话。");
+    if !ok.success() || !completed {
+        let (code, message) = failure.unwrap_or((
+            "provider",
+            "官方 Codex 未完成本轮，请核对登录、模型授权和网络。",
+        ));
+        let mut receipt =
+            json!({"error":message,"failure_code":code,"request_attempted":failure.is_some()});
+        if let Some(id) = thread
+            .filter(|id| previous.is_none_or(|p| p == *id))
+            .or(previous)
+            && let Ok((actual_dir, model, turn)) = meta(id)
+            && actual_dir == dir
+            && bind(&dir, &id.to_string()).is_ok()
+        {
+            receipt["session"] = json!(id.to_string());
+            receipt["workspace"] = json!(dir.to_string_lossy());
+            receipt["workspace_revision"] = json!(workspace_revision(&dir));
+            if !turn.is_empty() && turn != previous_turn {
+                receipt["request_attempted"] = json!(true);
+                receipt["provider_request"] = json!(turn);
+                receipt["actual_model"] = json!(model);
+            }
+        }
+        return Ok(receipt);
     }
-    ensure!(
-        ok.success() && completed,
-        "官方 Codex 未完成本轮，请核对登录、模型授权和网络"
-    );
     let id = thread.context("官方 Codex 未返回会话编号")?;
     ensure!(previous.is_none_or(|p| p == id), "官方返回了另一会话编号");
     let (actual_dir, model, turn) = meta(id)?;
@@ -231,21 +259,24 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
         "无法核对官方会话目录和实际模型"
     );
     bind(&dir, &id.to_string())?;
-    let head = executable("git")
+    let text = response
+        .filter(|s| !s.trim().is_empty())
+        .context("官方 Codex 未返回文本")?;
+    Ok(
+        json!({"message":text,"session":id.to_string(),"workspace":dir.to_string_lossy(),"workspace_revision":workspace_revision(&dir),
+        "actual_model":model,"provider_request":turn,"request_attempted":true}),
+    )
+}
+
+fn workspace_revision(dir: &Path) -> String {
+    executable("git")
         .and_then(|git| {
             let mut c = command(git.as_os_str());
-            c.current_dir(&dir).args(["rev-parse", "--short", "HEAD"]);
+            c.current_dir(dir).args(["rev-parse", "HEAD"]);
             process(c, None, Duration::from_secs(3))
                 .ok()
                 .filter(|(ok, _)| ok.success())
                 .map(|(_, v)| String::from_utf8_lossy(&v).trim().to_owned())
         })
-        .unwrap_or_default();
-    let text = response
-        .filter(|s| !s.trim().is_empty())
-        .context("官方 Codex 未返回文本")?;
-    Ok(
-        json!({"message":text,"session":id.to_string(),"workspace":dir.to_string_lossy(),"workspace_revision":head,
-        "actual_model":model,"provider_request":turn,"billing_source":"chatgpt_subscription","credential_source":"local_codex"}),
-    )
+        .unwrap_or_default()
 }

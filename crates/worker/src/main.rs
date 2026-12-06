@@ -3,6 +3,7 @@ mod net;
 mod nexus;
 mod pdf;
 mod research;
+mod transport;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -51,13 +52,15 @@ impl NodeClient {
     }
 
     fn request(&self, action: &str, body: &Value) -> Result<ureq::Response> {
+        net::post(self.request_builder("POST", action), body)
+    }
+
+    fn request_builder(&self, method: &str, action: &str) -> ureq::Request {
         let bearer = Zeroizing::new(format!("Bearer {}", self.pair.token));
-        let req = self
-            .http
-            .post(&format!("{}/node/{action}", self.server))
+        self.http
+            .request(method, &format!("{}/node/{action}", self.server))
             .set("Authorization", &bearer)
-            .set("X-Device", &self.pair.id);
-        net::post(req, body)
+            .set("X-Device", &self.pair.id)
     }
 
     fn post(&self, action: &str, body: &Value) -> Result<Value> {
@@ -117,8 +120,16 @@ fn flush(remote: &NodeClient, dir: &Path) -> Result<()> {
         }
         let receipt: Value = serde_json::from_reader(BufReader::new(File::open(&path)?))
             .context("待回传的回执无法读取")?;
+        let id = Uuid::parse_str(receipt["id"].as_str().context("待回传的任务缺少编号")?)?;
+        let has_output = receipt["output"]["bytes"].is_u64();
+        if has_output {
+            transport::stage_output(remote, dir, id, &receipt)?;
+        }
         remote.post("finish", &receipt)?;
         fs::remove_file(&path)?;
+        if has_output {
+            transport::remove_output(dir, id)?;
+        }
         sync_directory(dir)?;
     }
     Ok(())
@@ -126,7 +137,10 @@ fn flush(remote: &NodeClient, dir: &Path) -> Result<()> {
 
 fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
     flush(remote, dir)?;
-    let job = remote.post("claim", &json!({"caps":caps,"managed_connections":true}))?;
+    let job = remote.post(
+        "claim",
+        &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true}),
+    )?;
     if job.is_null() {
         return Ok(false);
     }
@@ -150,15 +164,31 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
             Some("pdf") => job["pdf"]
                 .as_str()
                 .context("任务缺少 PDF")
-                .and_then(pdf::convert),
-            Some("chat") => model::chat(&job, remote),
-            Some("research") => research::run(&job),
+                .and_then(pdf::convert)
+                .map(|receipt| (receipt, None)),
+            Some("chat") => model::chat(&job, remote).map(|receipt| (receipt, None)),
+            Some("research") => (|| {
+                let input =
+                    transport::download_input(remote, dir, identity, &job["research"]["input"])?;
+                let result = research::run(&job, input.as_ref().map(|file| file.path()))?;
+                Ok((result.receipt, result.output))
+            })(),
             _ => Err(anyhow::anyhow!("节点不支持该任务类型")),
         };
         drop(stop);
         result
     });
-    let mut receipt = outcome.unwrap_or_else(|error| json!({"error":error.to_string()}));
+    let mut receipt = match outcome {
+        Ok((mut receipt, output)) => {
+            if let Some(output) = output
+                && let Err(error) = transport::save_output(dir, id, output, &mut receipt)
+            {
+                receipt = json!({"error":error.to_string()});
+            }
+            receipt
+        }
+        Err(error) => json!({"error":error.to_string()}),
+    };
     receipt["id"] = identity["id"].clone();
     receipt["lease"] = identity["lease"].clone();
     save_receipt(dir, id, &receipt)?;

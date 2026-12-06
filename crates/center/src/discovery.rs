@@ -180,6 +180,7 @@ fn plain(text: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 pub(crate) fn index_feed(db: &Connection, project: &str, source: &str, xml: &str) -> Result<()> {
+    let source = feed_url(source)?;
     let doc = roxmltree::Document::parse(xml)
         .map_err(|_| Problem::bad("此来源未返回有效 RSS 或 Atom。"))?;
     if !matches!(doc.root_element().tag_name().name(), "rss" | "feed" | "RDF") {
@@ -211,8 +212,9 @@ pub(crate) fn index_feed(db: &Connection, project: &str, source: &str, xml: &str
         });
         let href = link
             .and_then(|n| n.attribute("href").or(n.text()))
-            .unwrap_or(source);
-        let link = feed_url(href.trim()).unwrap_or(feed_url(source)?);
+            .and_then(|href| source.join(href.trim()).ok())
+            .and_then(|link| feed_url(link.as_str()).ok());
+        let link = href.as_ref().unwrap_or(&source);
         let evidence = format!("{title} {summary}");
         dot::evidence(
             db,
@@ -224,6 +226,7 @@ pub(crate) fn index_feed(db: &Connection, project: &str, source: &str, xml: &str
                 sha: &crate::auth::digest(evidence.as_bytes()),
                 text: &evidence,
                 url: link.as_str(),
+                revision: None,
             },
         )?;
     }
@@ -234,6 +237,7 @@ pub(crate) fn start(store: Store) {
     tokio::spawn(async move {
         loop {
             let due=store.run(|_,db|{
+                dot::review_project(db)?;
                 let tx=write_transaction(db)?;
                 let item:Option<(String,String,String)>=tx.query_row("SELECT id,project,url FROM project_sources s
                     WHERE last_checked<?1 AND EXISTS(SELECT 1 FROM project_watches w WHERE w.project=s.project)

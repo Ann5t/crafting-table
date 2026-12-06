@@ -17,7 +17,8 @@ def package(target, machine, version, target_dir, output):
     binaries = [target_dir / target / "release" / binary for binary in ("antou-center", "antou-worker")]
     executables = [*binaries, HERE / "install-server.sh", HERE / "aliyun-dns.sh"]
     files = [*executables, HERE / "INSTALL.md", HERE / "antou-center.service",
-             HERE / "antou-worker.service", HERE / "antou-aliyun-dns.service"]
+             HERE / "antou-worker.service", HERE / "antou-aliyun-dns.service",
+             HERE.parent / "backup_center.py"]
     for binary in binaries:
         with binary.open("rb") as stream:
             header = stream.read(20)

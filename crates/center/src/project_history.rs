@@ -1,4 +1,5 @@
 use crate::{
+    dot,
     error::{Problem, Result},
     jobs::Artifact,
     library,
@@ -20,22 +21,29 @@ pub(crate) fn history(db: &Connection, project: &str, material: &str) -> Result<
     }
     let uses = select(
         db,
-        "SELECT j.id,j.conversation,j.prompt,r.sha FROM material_reads r JOIN jobs j ON j.id=r.job
-         WHERE r.material=?1 AND j.project=?2 ORDER BY j.created DESC",
+        "SELECT j.id,j.conversation,j.prompt,r.sha,nullif(r.revision,0) revision,j.project,j.created
+         FROM material_reads r JOIN jobs j ON j.id=r.job WHERE r.material=?1 AND j.project=?2
+         UNION SELECT j.id,j.conversation,j.prompt,json_extract(r.snapshot,'$.sha'),json_extract(r.snapshot,'$.revision'),j.project,j.created
+         FROM job_references r JOIN jobs j ON j.id=r.job WHERE json_extract(r.snapshot,'$.kind')='material'
+         AND json_extract(r.snapshot,'$.id')=?1 AND json_extract(r.snapshot,'$.project')=?2
+         ORDER BY 7 DESC",
         &[&id, &project],
         |r| {
             Ok(json!({
-         "job":r.get::<_,String>(0)?,"conversation":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"sha":r.get::<_,String>(3)?}))
+         "job":r.get::<_,String>(0)?,"conversation":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"sha":r.get::<_,String>(3)?,
+         "revision":r.get::<_,Option<i64>>(4)?,"project":r.get::<_,Option<String>>(5)?}))
         },
     )?;
     let produced = select(
         db,
-        "SELECT j.id,j.conversation,j.prompt FROM job_outputs o JOIN jobs j ON j.id=o.job
+        "SELECT j.id,j.conversation,j.prompt,v.revision,v.sha FROM job_outputs o JOIN jobs j ON j.id=o.job
+         LEFT JOIN material_versions v ON v.material=o.material AND v.revision=1
          WHERE o.material=?1 AND j.project=?2 ORDER BY j.created",
         &[&id, &project],
         |r| {
             Ok(json!({
-         "job":r.get::<_,String>(0)?,"conversation":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?}))
+         "job":r.get::<_,String>(0)?,"conversation":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,
+         "revision":r.get::<_,Option<i64>>(3)?,"sha":r.get::<_,Option<String>>(4)?}))
         },
     )?;
     Ok(json!({"versions":versions,"uses":uses,"produced_by":produced}))
@@ -51,7 +59,7 @@ pub(crate) fn version(
     let material = identifier(material)?;
     let project = identifier(project)?;
     let row=db.query_row("SELECT v.name,v.sha,v.legacy FROM material_versions v JOIN materials m ON m.id=v.material
-        WHERE v.material=?1 AND v.project=?2 AND v.revision=?3 AND m.status='active'",
+        WHERE v.material=?1 AND v.project=?2 AND v.revision=?3 AND m.status<>'purged'",
         params![material,project,revision],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<Vec<u8>>>(2)?))).optional()?
         .ok_or_else(||Problem::missing("指定版本目前不可读取。"))?;
     let blob = store
@@ -81,29 +89,44 @@ pub(crate) fn timeline(db: &Connection, project: &str, before: f64, offset: u32)
     Ok(json!({"events":events,"before":before,"next_offset":next}))
 }
 
+pub(crate) fn decision(db: &Connection, project: &str, note: &str) -> Result<Value> {
+    let project = identifier(project)?;
+    let id = identifier(note)?;
+    let event = db.query_row("SELECT title,detail,created FROM project_notes WHERE id=?1 AND project=?2",
+        params![id,project], |r|Ok(json!({"kind":"decision","id":id,"conversation":null,
+            "title":r.get::<_,String>(0)?,"detail":r.get::<_,String>(1)?,"created":r.get::<_,f64>(2)?})))
+        .optional()?.ok_or_else(|| Problem::missing("未找到此项目决定。"))?;
+    Ok(json!({"events":[event],"next_offset":null}))
+}
+
 pub(crate) fn associate(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {
     let id = identifier(conversation)?;
     let project = super::validate::uuid(&body["project"])?;
     let tx = write_transaction(db)?;
     library::project_info(&tx, &project)?;
-    let previous: Option<Option<String>> = tx
-        .query_row(
-            "SELECT project FROM jobs WHERE conversation=?1 LIMIT 1",
-            [&id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    match previous {
-        None => return Err(Problem::missing("未找到这段对话。")),
-        Some(Some(existing)) if existing != project => {
-            return Err(Problem::conflict("这段对话已经属于其他项目。"));
-        }
-        _ => {}
+    let (known, conflict) = tx.query_row(
+        "SELECT count(*),coalesce(max(project IS NOT NULL AND project<>?2),0) FROM jobs WHERE conversation=?1",
+        params![id,project], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,bool>(1)?)),
+    )?;
+    if known == 0 {
+        return Err(Problem::missing("未找到这段对话。"));
     }
+    if conflict {
+        return Err(Problem::conflict("这段对话已经属于其他项目。"));
+    }
+    let new_prompts = select(
+        &tx,
+        "SELECT prompt FROM jobs WHERE conversation=?1 AND project IS NULL",
+        &[&id],
+        |row| row.get::<_, String>(0),
+    )?;
     tx.execute(
         "UPDATE jobs SET project=?1 WHERE conversation=?2 AND project IS NULL",
         params![project, id],
     )?;
+    for prompt in new_prompts {
+        dot::learn(&tx, &project, &prompt, "")?;
+    }
     tx.commit()?;
     Ok(json!({"conversation":id,"project":project}))
 }

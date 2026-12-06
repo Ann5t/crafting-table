@@ -37,6 +37,7 @@ async fn associate(
 struct Page {
     before: Option<f64>,
     offset: Option<u32>,
+    focus: Option<String>,
 }
 async fn timeline(
     State(app): State<App>,
@@ -45,7 +46,10 @@ async fn timeline(
 ) -> Result<Json<Value>> {
     let before = page.before.filter(|v| v.is_finite()).unwrap_or_else(now);
     app.store
-        .run(move |_, db| project_history::timeline(db, &p, before, page.offset.unwrap_or(0)))
+        .run(move |_, db| match page.focus {
+            Some(id) => project_history::decision(db, &p, &id),
+            None => project_history::timeline(db, &p, before, page.offset.unwrap_or(0)),
+        })
         .await
         .map(Json)
 }

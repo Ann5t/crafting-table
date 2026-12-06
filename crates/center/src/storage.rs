@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
 use crate::{
-    auth,
+    auth, dot,
     error::{Problem, Result},
 };
 
@@ -61,6 +61,16 @@ impl Store {
         ensure_column(&tx, "jobs", "project", "TEXT")?;
         ensure_column(&tx, "jobs", "manage_files", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "jobs", "input_sha", "TEXT")?;
+        ensure_column(&tx, "jobs", "input_text", "TEXT NOT NULL DEFAULT ''")?;
+        if !has_column(&tx, "jobs", "lease_device")? {
+            tx.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN lease_device TEXT;
+                ALTER TABLE jobs ADD COLUMN lease_project TEXT;
+                UPDATE jobs SET lease_project=project,lease_device=CASE WHEN touched=0 THEN ''
+                    ELSE coalesce((SELECT hash FROM devices WHERE id=jobs.target),'') END
+                WHERE lease IS NOT NULL;",
+            )?;
+        }
         ensure_column(&tx, "jobs", "credential_source", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&tx, "jobs", "model_requested", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "jobs", "failure_code", "TEXT NOT NULL DEFAULT ''")?;
@@ -72,6 +82,42 @@ impl Store {
         )?;
         ensure_column(&tx, "projects", "ai_write", "INTEGER NOT NULL DEFAULT 1")?;
         tx.execute_batch(include_str!("project_history.sql"))?;
+        if !has_column(&tx, "material_versions", "extracted")? {
+            tx.execute_batch(include_str!("material_version_text.sql"))?;
+        }
+        if !has_column(&tx, "material_reads", "revision")? {
+            tx.execute_batch(include_str!("material_read_versions.sql"))?;
+        }
+        ensure_column(
+            &tx,
+            "project_watches",
+            "last_reviewed",
+            "REAL NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &tx,
+            "project_watches",
+            "seed_sha",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_column(&tx, "notice_sources", "source_offset", "INTEGER")?;
+        ensure_column(&tx, "notice_sources", "source_revision", "INTEGER")?;
+        if !has_column(&tx, "dot_notices", "evidence_key")? {
+            tx.execute_batch("ALTER TABLE dot_notices ADD COLUMN evidence_key TEXT;
+                CREATE UNIQUE INDEX dot_evidence_key ON dot_notices(watch,evidence_key) WHERE evidence_key IS NOT NULL;")?;
+            let previous = select(
+                &tx,
+                "SELECT id,excerpt FROM dot_notices ORDER BY created,id",
+                &[],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )?;
+            for (id, excerpt) in previous {
+                tx.execute(
+                    "UPDATE OR IGNORE dot_notices SET evidence_key=?1 WHERE id=?2",
+                    params![dot::evidence_key(&excerpt), id],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(store)
     }
@@ -132,7 +178,7 @@ impl Store {
             return Err(Problem::missing("执行设备未登记。"));
         }
         tx.execute(
-            "UPDATE jobs SET touched=0 WHERE target=?1 AND status='running'",
+            "UPDATE jobs SET touched=0,lease_device=coalesce(lease_device,'') WHERE target=?1 AND status='running'",
             [device],
         )?;
         tx.commit()?;
@@ -212,7 +258,8 @@ impl Store {
         let referenced = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM materials WHERE sha=?1 AND status<>'purged'
             UNION ALL SELECT 1 FROM material_versions WHERE sha=?1
-            UNION ALL SELECT 1 FROM jobs WHERE input_sha=?1 OR result_sha256=?1)",
+            UNION ALL SELECT 1 FROM jobs WHERE input_sha=?1 OR result_sha256=?1
+            UNION ALL SELECT 1 FROM staged_job_outputs WHERE sha=?1)",
             [sha],
             |row| row.get::<_, bool>(0),
         )?;
@@ -264,17 +311,20 @@ pub(crate) fn write_transaction(db: &mut Connection) -> Result<Transaction<'_>> 
 }
 
 fn ensure_column(tx: &Transaction<'_>, table: &str, name: &str, sql_type: &str) -> Result<()> {
-    let count: u32 = tx.query_row(
-        "SELECT count(*) FROM pragma_table_info(?1) WHERE name=?2",
-        [table, name],
-        |row| row.get(0),
-    )?;
-    if count == 0 {
+    if !has_column(tx, table, name)? {
         tx.execute_batch(&format!(
             "ALTER TABLE {table} ADD COLUMN {name} {sql_type};"
         ))?;
     }
     Ok(())
+}
+
+fn has_column(tx: &Transaction<'_>, table: &str, name: &str) -> Result<bool> {
+    Ok(tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+        [table, name],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) fn select<T>(

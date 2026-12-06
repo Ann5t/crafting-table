@@ -19,6 +19,22 @@ from native_e2e import HIDDEN, free_port, stop, until
 def uid():
     return str(uuid4())
 
+def streamed_digest(port, path, owner_key):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    size = 0
+    digest = hashlib.sha256()
+    try:
+        connection.request("GET", path, headers={"Authorization": "Bearer " + owner_key})
+        result = connection.getresponse()
+        assert result.status == 200
+        for chunk in iter(lambda: result.read(1024 * 1024), b""):
+            size += len(chunk)
+            digest.update(chunk)
+        return size, digest.hexdigest()
+    finally:
+        connection.close()
+
+
 def check_streamed_materials(port, owner_key, project, other, call, sizes):
     name = "流式样本.bin"
     authorization = {"Authorization": "Bearer " + owner_key, "Content-Type": "application/octet-stream"}
@@ -66,17 +82,7 @@ def check_streamed_materials(port, owner_key, project, other, call, sizes):
         assert status == 200 and receipt["bytes"] == megabytes * chunk_size
         assert receipt["sha"] == expected.hexdigest() and receipt["revision"] == 1
 
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
-        try:
-            connection.request("GET", path, headers=authorization)
-            result = connection.getresponse()
-            assert result.status == 200
-            digest = hashlib.sha256()
-            for part in iter(lambda: result.read(chunk_size), b""):
-                digest.update(part)
-            assert digest.digest() == expected.digest()
-        finally:
-            connection.close()
+        assert streamed_digest(port, path, owner_key) == (megabytes * chunk_size, expected.hexdigest())
 
         revision_route = f"{route}&revision=1"
         for _ in range(2):
@@ -89,6 +95,7 @@ def check_streamed_materials(port, owner_key, project, other, call, sizes):
         assert history[1]["sha"] == expected.hexdigest()
 
     print("Streamed upload, interruption, retry, size, revision and download verified for", sizes, "MiB", flush=True)
+    return material, megabytes * chunk_size, expected.hexdigest()
 
 
 def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
@@ -152,8 +159,10 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             until(lambda:any(v["id"]=="desktop" and v["online"] for v in call("/api/state")["devices"]))
             p,other=uid(),uid()
             for id in (p,other):call("/api/projects",{"id":id,"name":"Project "+id[:5]})
-            check_streamed_materials(port, (state / "owner.key").read_text().strip(), p, other, call,
-                                     [16, 128] if large_files else [16])
+            owner_key = (state / "owner.key").read_text(encoding="utf-8").strip()
+            source_id, source_size, source_digest = check_streamed_materials(
+                port, owner_key, p, other, call, [16, 128] if large_files else [16]
+            )
             m=source(p,"parameters.txt",b"original 1")
             new=base64.b64encode(b"revised 2").decode()
             action={"action":"replace","id":m,"revision":1,"name":"parameters.txt","data":new}
@@ -170,6 +179,19 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             restored=launch_job(dict(base,operation="storage-fetch",material=receipt["id"],revision=1))
             artifact=outputs(restored,p)
             assert call(f"/api/projects/{p}/materials/{artifact['id']}",raw=True)==b"original 1"
+            if large_files:
+                stored_large = launch_job(dict(base, operation="storage-store", material=source_id, revision=1), 190)
+                receipt_large = outputs(stored_large, p)
+                fetched_large = launch_job(
+                    dict(base, operation="storage-fetch", material=receipt_large["id"], revision=1), 190
+                )
+                large_result = outputs(fetched_large, p)
+                result_path = f"/api/projects/{p}/materials/{large_result['id']}"
+                assert streamed_digest(port, result_path, owner_key) == (source_size, source_digest)
+                prior = call(f"/api/projects/{p}/materials/{source_id}/history")
+                use = next(item for item in prior["uses"] if item["job"] == stored_large["id"])
+                assert use["revision"] == 1 and use["sha"] == source_digest
+                print("Streamed 128 MiB revision through the worker and back with verified provenance.", flush=True)
             refs=call(f"/api/projects/{p}/materials/{m}/history")
             assert refs["uses"][0]["job"]==job["id"] and refs["uses"][0]["sha"]==hashlib.sha256(b"original 1").hexdigest()
             failed_id = uid()

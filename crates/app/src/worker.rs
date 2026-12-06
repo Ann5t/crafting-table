@@ -1,6 +1,6 @@
 use crate::api::{
-    Connection, Error, ExternalSources, MaterialHistory, ModelConnection, PreparedFile,
-    ProjectTimeline, SearchPage, State,
+    Connection, Error, ExternalSources, MaterialHistory, PreparedFile, ProjectTimeline,
+    ReferenceInput, SearchPage, State, StateUpdate, UploadField,
 };
 use crate::{Platform, Settings};
 use serde_json::json;
@@ -16,10 +16,17 @@ pub(crate) struct Draft {
     pub target: String,
     pub provider: String,
     pub model: String,
-    pub pdf: bool,
+    pub attachment: Option<AttachmentKind>,
     pub manage_files: bool,
     pub codex_session: Option<String>,
     pub research: Option<ResearchOrder>,
+    pub references: Vec<ReferenceInput>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AttachmentKind {
+    Chat,
+    PdfConversion,
 }
 
 #[derive(Clone, PartialEq)]
@@ -57,8 +64,8 @@ pub(crate) enum Command {
     },
     Connect(Settings),
     SignOut(String),
-    Refresh,
-    PickPdf,
+    Refresh(Option<String>),
+    PickAttachment(AttachmentKind),
     Submit(Box<Submission>),
     CreateProject {
         name: String,
@@ -102,11 +109,13 @@ pub(crate) enum Command {
         project: String,
         id: String,
         sha: String,
+        revision: Option<u64>,
     },
     ProjectTimeline {
         project: String,
         before: Option<f64>,
         offset: u32,
+        focus: Option<String>,
     },
     RecordTimeline {
         project: String,
@@ -157,18 +166,16 @@ pub(crate) enum Event {
         notice: Option<Error>,
     },
     SignedOut(Option<String>),
-    Snapshot(State),
-    Attached(String),
+    Snapshot(StateUpdate),
+    Attached {
+        name: String,
+        kind: AttachmentKind,
+    },
     Submitted {
         id: String,
         conversation: String,
     },
     CreatedProject(String),
-    ModelConnectionChanged {
-        provider: &'static str,
-        state: ModelConnection,
-        message: &'static str,
-    },
     MaterialHistory {
         project: String,
         id: String,
@@ -215,7 +222,7 @@ pub(crate) enum Event {
 pub(crate) struct Worker<'a> {
     platform: &'a dyn Platform,
     connection: Option<Connection>,
-    pdf: Option<PreparedFile>,
+    attachment: Option<(AttachmentKind, PreparedFile)>,
 }
 
 impl<'a> Worker<'a> {
@@ -223,11 +230,15 @@ impl<'a> Worker<'a> {
         Self {
             platform,
             connection: None,
-            pdf: None,
+            attachment: None,
         }
     }
 
-    pub(crate) fn execute(&mut self, command: Command) -> Result<Event, Error> {
+    pub(crate) fn execute(
+        &mut self,
+        command: Command,
+        progress: impl Fn(&'static str),
+    ) -> Result<Event, Error> {
         match command {
             Command::Restore { url } => self.restore(url),
             Command::Connect(mut settings) => {
@@ -237,7 +248,7 @@ impl<'a> Worker<'a> {
                 let url = settings.url.clone();
                 let warning = self.platform.store_settings(Some(&settings)).err();
                 self.connection = Some(connection);
-                self.pdf = None;
+                self.attachment = None;
                 Ok(Event::Link {
                     url,
                     saved: warning.is_none(),
@@ -247,7 +258,7 @@ impl<'a> Worker<'a> {
             }
             Command::SignOut(url) => {
                 self.connection = None;
-                self.pdf = None;
+                self.attachment = None;
                 let saved = Settings {
                     url,
                     token: String::new(),
@@ -257,10 +268,10 @@ impl<'a> Worker<'a> {
                 ))
             }
             command => {
-                let result = self.execute_connected(command);
+                let result = self.execute_connected(command, &progress);
                 if result.as_ref().is_err_and(Error::unauthorized) {
                     self.connection = None;
-                    self.pdf = None;
+                    self.attachment = None;
                 }
                 result
             }
@@ -290,7 +301,7 @@ impl<'a> Worker<'a> {
             let connection = Connection::new(&settings)?;
             let state = connection.verify()?;
             self.connection = Some(connection);
-            self.pdf = None;
+            self.attachment = None;
             return Ok(Event::Link {
                 url,
                 saved: true,
@@ -328,24 +339,36 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn execute_connected(&mut self, command: Command) -> Result<Event, Error> {
+    fn execute_connected(
+        &mut self,
+        command: Command,
+        progress: &dyn Fn(&'static str),
+    ) -> Result<Event, Error> {
         let connection = self.connection.as_ref().ok_or("请先连接工作台中心。")?;
         match command {
-            Command::Refresh => Ok(Event::Snapshot(connection.state()?)),
-            Command::PickPdf => {
-                let Some(source) = self.platform.pick_input(true)? else {
+            Command::Refresh(cursor) => Ok(Event::Snapshot(connection.state(cursor.as_deref())?)),
+            Command::PickAttachment(kind) => {
+                let pdf = kind == AttachmentKind::PdfConversion;
+                let Some(source) = self.platform.pick_input(pdf)? else {
                     return Ok(Event::Cancelled);
                 };
-                let file = PreparedFile::new(self.platform, source, true)?;
+                progress("正在读取所选附件…");
+                let file = PreparedFile::new(self.platform, source, pdf)?;
                 let name = file.name.clone();
-                self.pdf = Some(file);
-                Ok(Event::Attached(name))
+                self.attachment = Some((kind, file));
+                Ok(Event::Attached { name, kind })
             }
             Command::Submit(submission) => {
                 let fields = &submission.draft;
                 let mut value = json!({
                     "id": submission.id,
-                    "kind": if fields.pdf { "pdf" } else if fields.research.is_some() { "research" } else { "chat" },
+                    "kind": if fields.attachment == Some(AttachmentKind::PdfConversion) {
+                        "pdf"
+                    } else if fields.research.is_some() {
+                        "research"
+                    } else {
+                        "chat"
+                    },
                     "prompt": fields.prompt,
                     "project": fields.project,
                     "conversation": fields.conversation,
@@ -364,17 +387,28 @@ impl<'a> Worker<'a> {
                         value["revision"] = json!(revision);
                     }
                 }
-                if fields.pdf {
-                    let file = self
-                        .pdf
+                if !fields.references.is_empty() {
+                    value["references"] = json!(fields.references);
+                }
+                if let Some(kind) = fields.attachment {
+                    let (_, file) = self
+                        .attachment
                         .as_mut()
-                        .ok_or("该 PDF 已不可用，请重新选择附件。")?;
-                    value["filename"] = json!(file.name);
-                    connection.post_file(self.platform, &["api", "jobs"], value, "pdf", file)?;
+                        .filter(|(selected, _)| *selected == kind)
+                        .ok_or("该附件已不可用，请重新选择。")?;
+                    let field = match kind {
+                        AttachmentKind::PdfConversion => {
+                            value["filename"] = json!(file.name);
+                            UploadField::Pdf
+                        }
+                        AttachmentKind::Chat => UploadField::ChatAttachment,
+                    };
+                    progress("正在上传附件并提交任务…");
+                    connection.post_file(self.platform, &["api", "jobs"], value, field, file)?;
                 } else {
                     connection.post(&["api", "jobs"], &value)?;
                 }
-                self.pdf = None;
+                self.attachment = None;
                 Ok(Event::Submitted {
                     conversation: submission
                         .draft
@@ -395,11 +429,13 @@ impl<'a> Worker<'a> {
                 let Some(source) = self.platform.pick_input(false)? else {
                     return Ok(Event::Cancelled);
                 };
+                progress("正在读取所选资料…");
                 let mut file = PreparedFile::material(self.platform, source, streaming)?;
                 let id = previous
                     .as_ref()
                     .map_or_else(|| Uuid::new_v4().to_string(), |(id, _)| id.clone());
                 let revision = previous.as_ref().map(|(_, revision)| *revision);
+                progress("正在上传资料…");
                 if streaming {
                     connection.put_material(&project, &id, revision, file)?;
                 } else {
@@ -413,7 +449,7 @@ impl<'a> Worker<'a> {
                         self.platform,
                         &["api", "projects", &project, "materials"],
                         value,
-                        "data",
+                        UploadField::Material,
                         &mut file,
                     )?;
                 }
@@ -471,25 +507,21 @@ impl<'a> Worker<'a> {
                 Ok(Event::Changed("模型设置已保存。"))
             }
             Command::ChangeModelConnection { provider, change } => {
-                let (state, message) = match change {
-                    ModelConnectionChange::Save(key) => (
-                        connection.update_model_connection(provider, Some(key.as_str()), None)?,
-                        "模型密钥已保存到中心。",
-                    ),
-                    ModelConnectionChange::Clear => (
-                        connection.remove_model_connection(provider)?,
-                        "中心保存的密钥及设备授权已清除。",
-                    ),
-                    ModelConnectionChange::Grant(devices) => (
-                        connection.update_model_connection(provider, None, Some(&devices))?,
-                        "执行设备授权已更新。",
-                    ),
+                let message = match change {
+                    ModelConnectionChange::Save(key) => {
+                        connection.update_model_connection(provider, Some(key.as_str()), None)?;
+                        "模型密钥已保存到中心。"
+                    }
+                    ModelConnectionChange::Clear => {
+                        connection.remove_model_connection(provider)?;
+                        "中心保存的密钥及设备授权已清除。"
+                    }
+                    ModelConnectionChange::Grant(devices) => {
+                        connection.update_model_connection(provider, None, Some(&devices))?;
+                        "执行设备授权已更新。"
+                    }
                 };
-                Ok(Event::ModelConnectionChanged {
-                    provider,
-                    state,
-                    message,
-                })
+                Ok(Event::Changed(message))
             }
             Command::MaterialHistory { project, id } => {
                 let history =
@@ -500,13 +532,21 @@ impl<'a> Worker<'a> {
                     history,
                 })
             }
-            Command::DownloadReference { project, id, sha } => {
+            Command::DownloadReference {
+                project,
+                id,
+                sha,
+                revision,
+            } => {
                 let history: MaterialHistory =
                     connection.get(&["api", "projects", &project, "materials", &id, "history"])?;
                 let version = history
                     .versions
                     .iter()
-                    .find(|version| version.sha == sha)
+                    .find(|version| {
+                        version.sha == sha
+                            && revision.is_none_or(|number| version.revision == number)
+                    })
                     .ok_or("当前项目无法取回这份引用版本。")?;
                 let revision = version.revision.to_string();
                 Ok(
@@ -533,8 +573,10 @@ impl<'a> Worker<'a> {
                 project,
                 before,
                 offset,
+                focus,
             } => {
-                let timeline = connection.project_timeline(&project, before, offset)?;
+                let timeline =
+                    connection.project_timeline(&project, before, offset, focus.as_deref())?;
                 Ok(Event::ProjectTimeline {
                     project,
                     offset,

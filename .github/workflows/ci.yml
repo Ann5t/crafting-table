@@ -22,3 +22,27 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Test the workspace
         run: cargo test --workspace --all-features --locked
+
+  native-workflows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain
+        run: rustc --version
+      - name: Install PDF tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+      - name: Build release test binaries
+        run: cargo build --release --locked -p antou-center -p antou-worker
+      - name: Exercise release workflows
+        run: |
+          python3 tests/native_e2e.py --center target/release/antou-center --worker target/release/antou-worker
+          python3 tests/project_workflows.py --center target/release/antou-center --worker target/release/antou-worker --large-files
+          python3 tests/network_workflows.py --center target/release/antou-center --worker target/release/antou-worker
+          python3 tests/backup_workflows.py --center target/release/antou-center
+          python3 tests/migration_workflows.py --center target/release/antou-center
+      - name: Test managed model lease and receipt handling
+        env:
+          ANTOU_INTEGRATION_CENTER: ${{ github.workspace }}/target/release/antou-center
+        run: cargo test --locked -p antou-worker managed_connection_runs_through_center_and_fixture_origin -- --ignored

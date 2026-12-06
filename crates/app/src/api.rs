@@ -25,6 +25,8 @@ const MAX_PREVIEW_PIXELS: u64 = 8 * 1024 * 1024;
 
 #[derive(Default, Deserialize, PartialEq)]
 pub(crate) struct State {
+    #[serde(default)]
+    pub cursor: Option<String>,
     pub projects: Vec<Project>,
     pub materials: Vec<Material>,
     pub devices: Vec<Device>,
@@ -58,6 +60,67 @@ impl State {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum StateUpdate {
+    Delta { cursor: String, patch: StatePatch },
+    Full(State),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct StatePatch {
+    projects: Option<Vec<Project>>,
+    materials: Option<Vec<Material>>,
+    devices: Option<Vec<Device>>,
+    jobs: Option<Vec<Job>>,
+    pub default: Option<String>,
+    pub models: Option<Models>,
+    features: Option<Vec<String>>,
+    #[serde(deserialize_with = "present")]
+    connections: Option<Option<BTreeMap<String, ModelConnection>>>,
+    #[serde(deserialize_with = "present")]
+    watches: Option<Option<Vec<Watch>>>,
+    #[serde(deserialize_with = "present")]
+    notices: Option<Option<Vec<Notice>>>,
+    #[serde(deserialize_with = "present")]
+    conversations: Option<Option<Vec<Conversation>>>,
+}
+
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl StatePatch {
+    pub fn apply(self, state: &mut State) -> bool {
+        let mut changed = false;
+        macro_rules! replace_sections {
+            ($($field:ident),+ $(,)?) => {$(
+                if let Some(value) = self.$field && value != state.$field {
+                    state.$field = value;
+                    changed = true;
+                }
+            )+};
+        }
+        replace_sections!(
+            projects,
+            materials,
+            devices,
+            jobs,
+            default,
+            models,
+            features,
+            connections,
+            watches,
+            notices,
+            conversations,
+        );
+        changed
+    }
+}
+
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct Conversation {
     pub id: String,
@@ -80,6 +143,29 @@ pub(crate) struct SearchHit {
     pub excerpt: String,
     pub archived: bool,
     pub material: Option<String>,
+    pub sha: Option<String>,
+    #[serde(default)]
+    pub revision: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+pub(crate) struct ReferenceInput {
+    pub kind: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    pub excerpt: String,
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(crate) struct JobReference {
+    pub kind: String,
+    pub id: String,
+    pub project: Option<String>,
+    pub conversation: Option<String>,
+    pub title: String,
+    pub excerpt: String,
+    pub revision: Option<u64>,
     pub sha: Option<String>,
 }
 
@@ -192,6 +278,10 @@ pub(crate) struct Job {
     #[serde(default)]
     pub model: Option<String>,
     pub filename: Option<String>,
+    #[serde(default)]
+    pub attachment_sha256: Option<String>,
+    #[serde(default)]
+    pub attachment_text_length: u64,
     pub message: Option<String>,
     pub actual_model: Option<String>,
     pub provider_request: Option<String>,
@@ -217,6 +307,10 @@ pub(crate) struct Job {
     #[serde(default)]
     pub sources: Vec<Source>,
     #[serde(default)]
+    pub outputs: Vec<Source>,
+    #[serde(default)]
+    pub references: Vec<JobReference>,
+    #[serde(default)]
     pub archived: bool,
 }
 
@@ -225,6 +319,7 @@ pub(crate) struct Source {
     pub id: String,
     pub name: String,
     pub sha: String,
+    pub revision: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -395,6 +490,12 @@ pub(crate) struct Connection {
     client: Client,
 }
 
+pub(crate) enum UploadField {
+    Pdf,
+    Material,
+    ChatAttachment,
+}
+
 impl Connection {
     pub fn new(settings: &Settings) -> Result<Self, Error> {
         let (url, loopback_only) = center_url(&settings.url)?;
@@ -443,11 +544,22 @@ impl Connection {
                 checked(response)?;
             }
         }
-        self.state()
+        self.get(&["api", "state"])
     }
 
-    pub fn state(&self) -> Result<State, Error> {
-        self.get(&["api", "state"])
+    pub fn state(&self, cursor: Option<&str>) -> Result<StateUpdate, Error> {
+        let route = ["api", "state"];
+        let request = self
+            .request("GET", &route)?
+            .timeout(Duration::from_secs(12));
+        let Some(cursor) = cursor else {
+            return read_json(checked(request.send()?)?).map(StateUpdate::Full);
+        };
+        let response = checked(request.query(&[("cursor", cursor)]).send()?)?;
+        match read_json(response) {
+            Ok(update) => Ok(update),
+            Err(_) => self.state(None),
+        }
     }
 
     pub fn get<T: DeserializeOwned>(&self, path: &[&str]) -> Result<T, Error> {
@@ -459,12 +571,16 @@ impl Connection {
         project: &str,
         before: Option<f64>,
         offset: u32,
+        focus: Option<&str>,
     ) -> Result<ProjectTimeline, Error> {
         let offset = offset.to_string();
         let before = before.map(|time| time.to_string());
         let mut query = vec![("offset", offset.as_str())];
         if let Some(before) = before.as_deref() {
             query.push(("before", before));
+        }
+        if let Some(focus) = focus {
+            query.push(("focus", focus));
         }
         let response = self
             .request("GET", &["api", "projects", project, "timeline"])?
@@ -590,7 +706,7 @@ impl Connection {
         platform: &dyn Platform,
         path: &[&str],
         fields: Value,
-        key: &str,
+        field: UploadField,
         file: &mut PreparedFile,
     ) -> Result<(), Error> {
         let mut body = platform
@@ -600,9 +716,23 @@ impl Connection {
         if prefix.pop() != Some(b'}') {
             return Err("无法生成上传请求。".into());
         }
-        let field = format!(",\"{key}\":\"");
+        let ending: &[u8] = match field {
+            UploadField::Pdf => {
+                prefix.extend_from_slice(b",\"pdf\":\"");
+                b"\"}"
+            }
+            UploadField::Material => {
+                prefix.extend_from_slice(b",\"data\":\"");
+                b"\"}"
+            }
+            UploadField::ChatAttachment => {
+                prefix.extend_from_slice(b",\"attachment\":{\"name\":");
+                serde_json::to_writer(&mut prefix, &file.name).map_err(|_| "无法生成上传请求。")?;
+                prefix.extend_from_slice(b",\"data\":\"");
+                b"\"}}"
+            }
+        };
         body.write_all(&prefix)
-            .and_then(|_| body.write_all(field.as_bytes()))
             .map_err(|_| "无法写入上传临时文件。")?;
         {
             let mut encoder = EncoderWriter::new(&mut body, &STANDARD);
@@ -610,7 +740,7 @@ impl Connection {
             io::copy(&mut file.content, &mut encoder).map_err(|_| "无法编码上传文件。")?;
             encoder.finish().map_err(|_| "无法编码上传文件。")?;
         }
-        body.write_all(b"\"}")
+        body.write_all(ending)
             .map_err(|_| "无法写入上传临时文件。")?;
         let length = body.stream_position().map_err(|_| "无法读取上传长度。")?;
         body.rewind().map_err(|_| "无法读取上传临时文件。")?;
@@ -827,6 +957,34 @@ impl PreparedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_delta_preserves_unmentioned_sections_and_removes_explicit_nulls() {
+        let full = serde_json::json!({
+            "cursor":"first", "features":["state_cursor"],
+            "projects":[{"id":"p","name":"Work"}],"materials":[],
+            "devices":[{"id":"center","online":true}], "jobs":[],
+            "conversations":[{"id":"archived","archived":true}],
+            "default":"deepseek"
+        });
+        let StateUpdate::Full(mut state) = serde_json::from_value(full).unwrap() else {
+            panic!("expected a complete snapshot");
+        };
+        let update = serde_json::json!({"cursor":"second","patch":{
+            "devices":[{"id":"center","online":false}], "conversations":null
+        }});
+        let StateUpdate::Delta { cursor, patch } = serde_json::from_value(update).unwrap() else {
+            panic!("expected a delta");
+        };
+        assert_eq!(cursor, "second");
+        assert!(patch.apply(&mut state));
+        assert!(!state.devices[0].online);
+        assert!(state.conversations.is_none());
+        assert_eq!(state.projects[0].name, "Work");
+        assert_eq!(state.default, "deepseek");
+        let empty: StatePatch = serde_json::from_str("{}").unwrap();
+        assert!(!empty.apply(&mut state));
+    }
 
     #[test]
     fn center_urls_require_private_tls_or_http_loopback() {

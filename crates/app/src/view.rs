@@ -1,8 +1,10 @@
 use crate::api::{
-    Device, ExternalSources, Job, Material, MaterialHistory, ProjectEvent, SearchHit, State,
+    Device, ExternalSources, Job, JobReference, Material, MaterialHistory, ProjectEvent, SearchHit,
+    Source, State,
 };
 use crate::{
-    ActivityItem, DeviceGrant, DocumentItem, Entry, LeadItem, MainWindow, SearchItem, TimelineItem,
+    Action, ActivityItem, CitationItem, DeviceGrant, DocumentItem, Entry, EvidenceItem, LeadItem,
+    MainWindow, SearchItem, TimelineItem,
 };
 use reqwest::Url;
 use slint::{ModelRc, VecModel};
@@ -25,6 +27,7 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
     ui.set_sources_available(state.supports("dot_sources"));
     ui.set_research_available(state.supports("research"));
     ui.set_assign_available(state.supports("conversation_project"));
+    ui.set_attachments_available(state.supports("chat_attachments"));
     ui.set_project_labels(rows(
         state
             .projects
@@ -102,19 +105,95 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
         .map(|material| (material.id.as_str(), material))
         .collect();
     let focused_job = ui.get_focused_job();
+    let visible_jobs: Vec<_> = jobs
+        .iter()
+        .rev()
+        .filter(|job| {
+            job.conversation == conversation
+                && (focused_job.is_empty() || focused_job == job.id.as_str())
+        })
+        .copied()
+        .collect();
     ui.set_turns(rows(
-        jobs.iter()
-            .rev()
-            .filter(|job| {
-                job.conversation == conversation
-                    && (focused_job.is_empty() || focused_job == job.id.as_str())
-            })
+        visible_jobs
+            .iter()
             .map(|job| turn(state, job, &available))
             .collect(),
     ));
+    ui.set_evidence(rows(evidence(state, &visible_jobs, &available)));
     ui.set_tasks(rows(jobs.iter().map(|job| summary(state, job)).collect()));
     render_materials(ui, state, project_id);
     render_leads(ui, state, project_id);
+}
+
+fn evidence(
+    state: &State,
+    jobs: &[&Job],
+    available: &HashMap<&str, &Material>,
+) -> Vec<EvidenceItem> {
+    let mut evidence = Vec::new();
+    let mut seen_sources = HashSet::new();
+    let can_open_history = state.supports("material_history");
+    for job in jobs.iter().rev() {
+        for (index, source) in job.sources.iter().enumerate() {
+            if (can_open_history
+                || available
+                    .get(source.id.as_str())
+                    .is_some_and(|material| material.sha == source.sha))
+                && seen_sources.insert((source.id.as_str(), source.sha.as_str()))
+            {
+                evidence.push(EvidenceItem {
+                    job: job.id.as_str().into(),
+                    index: index as i32,
+                    label: source.name.as_str().into(),
+                    detail: source_detail(source).into(),
+                    excerpt: "".into(),
+                    action: if can_open_history {
+                        Action::OpenMaterialReference
+                    } else {
+                        Action::DownloadReference
+                    },
+                });
+            }
+        }
+        evidence.extend(
+            job.outputs
+                .iter()
+                .enumerate()
+                .map(|(index, output)| EvidenceItem {
+                    job: job.id.as_str().into(),
+                    index: index as i32,
+                    label: output.name.as_str().into(),
+                    detail: format!("任务产物\n{}", source_detail(output)).into(),
+                    excerpt: "".into(),
+                    action: Action::OpenOutput,
+                }),
+        );
+        if let Some(name) = attachment_name(state, job) {
+            evidence.push(EvidenceItem {
+                job: job.id.as_str().into(),
+                index: 0,
+                label: name.into(),
+                detail: attachment_detail(job).into(),
+                excerpt: "".into(),
+                action: Action::DownloadAttachment,
+            });
+        }
+        evidence.extend(
+            job.references
+                .iter()
+                .enumerate()
+                .map(|(index, source)| EvidenceItem {
+                    job: job.id.as_str().into(),
+                    index: index as i32,
+                    label: source.title.as_str().into(),
+                    detail: citation_detail(source).into(),
+                    excerpt: source.excerpt.as_str().into(),
+                    action: Action::OpenCitation,
+                }),
+        );
+    }
+    evidence
 }
 
 pub(crate) fn render_search(ui: &MainWindow, hits: &[SearchHit], has_more: bool) {
@@ -128,6 +207,9 @@ pub(crate) fn render_search(ui: &MainWindow, hits: &[SearchHit], has_more: bool)
                     ("chat", true) => "已归档对话",
                     ("chat", false) => "对话",
                     ("material", _) => "资料",
+                    ("artifact", true) => "已归档成果",
+                    ("artifact", false) => "成果",
+                    ("decision", _) => "决定与下一步",
                     ("notice", true) => "已归档线索",
                     ("notice", false) => "线索",
                     _ => "记录",
@@ -196,7 +278,7 @@ pub(crate) fn render_leads(ui: &MainWindow, state: &State, project_id: &str) {
                         .into(),
                     reason: notice.reason.as_deref().unwrap_or("").into(),
                     next_step: notice.next_step.as_deref().unwrap_or("").into(),
-                    material: if available {
+                    material: if available || state.supports("material_history") {
                         notice.material.as_deref().unwrap_or("").into()
                     } else {
                         "".into()
@@ -319,10 +401,14 @@ pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: 
 
 pub(crate) fn render_history(ui: &MainWindow, history: &MaterialHistory) {
     let focus = ui.get_focused_version_sha();
+    let revision = ui.get_focused_version_revision().parse::<u64>().ok();
     let requested = history
         .versions
         .iter()
-        .find(|version| focus == version.sha.as_str())
+        .find(|version| {
+            focus == version.sha.as_str()
+                && revision.is_none_or(|number| version.revision == number)
+        })
         .map(|version| version.revision);
     let entries = history
         .versions
@@ -595,6 +681,7 @@ fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> Timel
             receipt.push_str(value);
         }
     }
+    let attachment = attachment_name(state, job);
     TimelineItem {
         prompt: job.prompt.as_str().into(),
         result: job
@@ -604,6 +691,10 @@ fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> Timel
             .unwrap_or("")
             .into(),
         receipt: receipt.into(),
+        attachment: attachment.unwrap_or("").into(),
+        attachment_detail: attachment
+            .map_or_else(String::new, |_| attachment_detail(job))
+            .into(),
         page_labels: rows(
             (1..=pages)
                 .map(|number| format!("第 {number} 页").into())
@@ -623,13 +714,80 @@ fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> Timel
                             "".into()
                         },
                         label: source.name.as_str().into(),
-                        detail: "".into(),
+                        detail: source_detail(source).into(),
                     }
+                })
+                .collect(),
+        ),
+        outputs: rows(
+            job.outputs
+                .iter()
+                .map(|output| DocumentItem {
+                    id: output.id.as_str().into(),
+                    label: output.name.as_str().into(),
+                    detail: source_detail(output).into(),
+                })
+                .collect(),
+        ),
+        citations: rows(
+            job.references
+                .iter()
+                .map(|source| CitationItem {
+                    title: source.title.as_str().into(),
+                    detail: citation_detail(source).into(),
+                    excerpt: source.excerpt.as_str().into(),
                 })
                 .collect(),
         ),
         ..summary(state, job)
     }
+}
+
+fn source_detail(source: &Source) -> String {
+    source.revision.map_or_else(
+        || format!("SHA-256 {}", source.sha),
+        |revision| format!("第 {revision} 版\nSHA-256 {}", source.sha),
+    )
+}
+
+fn citation_detail(source: &JobReference) -> String {
+    let kind = match source.kind.as_str() {
+        "chat" => "对话",
+        "material" => "资料",
+        "notice" => "Dot 线索",
+        "artifact" => "成果",
+        "decision" => "项目决定",
+        _ => "记录",
+    };
+    let mut detail = kind.to_owned();
+    if let Some(revision) = source.revision {
+        detail.push_str(&format!(" · 第 {revision} 版"));
+    }
+    if let Some(sha) = &source.sha {
+        detail.push_str(&format!("\nSHA-256 {sha}"));
+    }
+    detail
+}
+
+fn attachment_name<'a>(state: &State, job: &'a Job) -> Option<&'a str> {
+    state
+        .supports("chat_attachments")
+        .then_some(job.filename.as_deref())
+        .flatten()
+}
+
+fn attachment_detail(job: &Job) -> String {
+    let label = if job.kind == "pdf" {
+        "PDF 原件"
+    } else if job.attachment_text_length > 0 {
+        "对话附件 · 可查正文"
+    } else {
+        "对话附件 · 原件"
+    };
+    job.attachment_sha256
+        .as_deref()
+        .filter(|sha| !sha.is_empty())
+        .map_or_else(|| label.to_owned(), |sha| format!("{label}\nSHA-256 {sha}"))
 }
 
 fn failure(job: &Job) -> &str {

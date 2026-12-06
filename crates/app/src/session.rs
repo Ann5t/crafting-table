@@ -1,12 +1,14 @@
-use crate::api::{Error, MaterialHistory, ProjectEvent, SearchHit, State};
+use crate::api::{
+    Error, MaterialHistory, Models, ProjectEvent, ReferenceInput, SearchHit, State, StateUpdate,
+};
 use crate::view::{
     device_options, render, render_external_sources, render_history, render_leads,
     render_materials, render_model_connection, render_options, render_search, render_timeline,
     rows, safe_source_url,
 };
 use crate::worker::{
-    Command, Draft, Event, ExternalSourceChange, ModelConnectionChange, ResearchOrder, SearchQuery,
-    Submission, Worker,
+    AttachmentKind, Command, Draft, Event, ExternalSourceChange, ModelConnectionChange,
+    ResearchOrder, SearchQuery, Submission, Worker,
 };
 use crate::{Action, MainWindow, NameDialog, Pane, Platform, Settings, SettingsTab};
 use slint::{ComponentHandle, Image, Timer, TimerMode};
@@ -19,6 +21,7 @@ use zeroize::Zeroizing;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(5);
 const PROVIDERS: [&str; 3] = ["deepseek", "minimax", "codex"];
+const MAX_REFERENCES: usize = 8;
 
 struct ResearchOperation {
     capability: &'static str,
@@ -93,6 +96,21 @@ struct TimelineDraft {
     detail: String,
 }
 
+struct DraftReference {
+    input: ReferenceInput,
+    title: String,
+}
+
+struct Origin {
+    kind: String,
+    id: String,
+    project: String,
+    conversation: String,
+    sha: String,
+    revision: Option<u64>,
+    archived: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Flight {
     Start,
@@ -107,9 +125,12 @@ struct Session {
     deferred: Option<(Command, Flight)>,
     next_poll: Instant,
     state: State,
+    cursor: Option<String>,
     project: String,
     conversation: String,
     pending_submission: Option<Submission>,
+    submitted_job: Option<String>,
+    draft_references: Vec<DraftReference>,
     pending_project: Option<(String, String)>,
     last_url: String,
     search_query: Option<SearchQuery>,
@@ -136,12 +157,16 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     }
     let (send, commands) = mpsc::sync_channel(1);
     let (report, events) = mpsc::sync_channel(1);
+    let (progress, updates) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("antou-network".into())
         .spawn(move || {
             let mut worker = Worker::new(platform.as_ref());
             while let Ok(command) = commands.recv() {
-                if report.send(worker.execute(command)).is_err() {
+                let result = worker.execute(command, |message| {
+                    let _ = progress.try_send(message);
+                });
+                if report.send(result).is_err() {
                     break;
                 }
             }
@@ -153,9 +178,12 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         deferred: None,
         next_poll: Instant::now(),
         state: State::default(),
+        cursor: None,
         project: String::new(),
         conversation: String::new(),
         pending_submission: None,
+        submitted_job: None,
+        draft_references: Vec::new(),
         pending_project: None,
         last_url: String::new(),
         search_query: None,
@@ -213,6 +241,9 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     timer.start(TimerMode::Repeated, Duration::from_millis(90), move || {
         let Some(ui) = weak.upgrade() else { return };
         let mut session = owner.borrow_mut();
+        if let Ok(message) = updates.try_recv() {
+            notice(&ui, message, false);
+        }
         match events.try_recv() {
             Ok(event) => session.complete(&ui, event),
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -224,12 +255,8 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
-        if session.active.is_none()
-            && ui.get_connected()
-            && !ui.get_settings_open()
-            && Instant::now() >= session.next_poll
-        {
-            session.dispatch(&ui, Command::Refresh, Flight::Poll);
+        if session.active.is_none() && ui.get_connected() && Instant::now() >= session.next_poll {
+            session.dispatch(&ui, Command::Refresh(None), Flight::Poll);
         }
     });
 
@@ -257,7 +284,7 @@ impl Session {
                 return;
             }
             Action::SignOut => Command::SignOut(self.last_url.clone()),
-            Action::Refresh => Command::Refresh,
+            Action::Refresh => Command::Refresh(None),
             Action::SelectProject => {
                 self.project = id.to_owned();
                 ui.set_history_archived(false);
@@ -273,11 +300,23 @@ impl Session {
                 self.open_chat(ui, id);
                 return;
             }
-            Action::Attach => Command::PickPdf,
+            Action::Attach => Command::PickAttachment(AttachmentKind::Chat),
+            Action::AttachPdf => Command::PickAttachment(AttachmentKind::PdfConversion),
             Action::ClearAttachment => {
                 ui.set_attachment("".into());
+                ui.set_pdf_conversion(false);
                 self.pending_submission = None;
                 self.update_dispatch_options(ui, None);
+                return;
+            }
+            Action::RemoveDraftReference => {
+                if let Ok(index) = usize::try_from(arg)
+                    && index < self.draft_references.len()
+                {
+                    self.draft_references.remove(index);
+                    self.pending_submission = None;
+                    self.render_draft_references(ui);
+                }
                 return;
             }
             Action::ChooseProvider => {
@@ -315,23 +354,10 @@ impl Session {
                 streaming: self.state.supports("streamed_materials"),
             },
             Action::DownloadMaterial => {
-                let Some(file) = self.state.materials.iter().find(|material| {
-                    material.id == id
-                        && material.project == self.project
-                        && material.status == "active"
-                }) else {
+                let Some(command) = self.material_download(id) else {
                     return;
                 };
-                Command::Download {
-                    path: vec![
-                        "api".into(),
-                        "projects".into(),
-                        file.project.clone(),
-                        "materials".into(),
-                        file.id.clone(),
-                    ],
-                    name: file.name.clone(),
-                }
+                command
             }
             Action::RenameMaterial | Action::TrashMaterial | Action::RestoreMaterial => {
                 let Some(file) = self
@@ -405,6 +431,21 @@ impl Session {
                     name,
                 }
             }
+            Action::DownloadAttachment => {
+                let Some(job) = self.state.jobs.iter().find(|job| job.id == id) else {
+                    return;
+                };
+                let Some(name) = &job.filename else { return };
+                Command::Download {
+                    path: vec![
+                        "api".into(),
+                        "jobs".into(),
+                        id.to_owned(),
+                        "attachment".into(),
+                    ],
+                    name: name.clone(),
+                }
+            }
             Action::SaveModels => Command::SaveModels {
                 provider: setting_provider(ui.get_default_provider()),
                 deepseek: ui.get_default_deepseek().trim().to_owned(),
@@ -431,6 +472,7 @@ impl Session {
             }
             Action::MaterialHistory => {
                 ui.set_focused_version_sha("".into());
+                ui.set_focused_version_revision("".into());
                 Command::MaterialHistory {
                     project: self.project.clone(),
                     id: id.to_owned(),
@@ -496,6 +538,74 @@ impl Session {
                 };
                 command
             }
+            Action::OpenMaterialReference | Action::OpenOutput => {
+                if let Some(job) = self.state.jobs.iter().find(|job| job.id == id)
+                    && let Some(project) = &job.project
+                    && let Some(source) = selected(
+                        if action == Action::OpenOutput {
+                            &job.outputs
+                        } else {
+                            &job.sources
+                        },
+                        arg,
+                    )
+                {
+                    let (project, material, sha, revision) = (
+                        project.clone(),
+                        source.id.clone(),
+                        source.sha.clone(),
+                        source.revision,
+                    );
+                    self.open_material(ui, project, material, sha, revision);
+                }
+                return;
+            }
+            Action::OpenCitation => {
+                if let Some(job) = self.state.jobs.iter().find(|job| job.id == id)
+                    && let Some(source) = selected(&job.references, arg)
+                {
+                    let origin = Origin {
+                        kind: source.kind.clone(),
+                        id: source.id.clone(),
+                        project: source.project.clone().unwrap_or_default(),
+                        conversation: source.conversation.clone().unwrap_or_default(),
+                        sha: source.sha.clone().unwrap_or_default(),
+                        revision: source.revision,
+                        archived: false,
+                    };
+                    self.open_origin(ui, origin);
+                }
+                return;
+            }
+            Action::OpenLeadMaterial => {
+                let Some(lead) = self
+                    .state
+                    .notices
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|lead| lead.id == id)
+                else {
+                    return;
+                };
+                let Some(material) = &lead.material else {
+                    return;
+                };
+                if self.state.supports("material_history") {
+                    self.open_material(
+                        ui,
+                        lead.project.clone(),
+                        material.clone(),
+                        lead.sha.clone(),
+                        None,
+                    );
+                    return;
+                }
+                let Some(command) = self.material_download(material) else {
+                    return;
+                };
+                command
+            }
             Action::RetryJob => Command::RetryJob {
                 previous: id.to_owned(),
                 id: Uuid::new_v4().to_string(),
@@ -509,7 +619,10 @@ impl Session {
                 render(ui, &self.state, &self.project, &self.conversation);
                 return;
             }
-            Action::ProjectTimeline => self.first_timeline_page(),
+            Action::ProjectTimeline => {
+                ui.set_focused_timeline_event("".into());
+                self.first_timeline_page(None)
+            }
             Action::MoreProjectTimeline => {
                 let Some(offset) = self.timeline_next_offset else {
                     return;
@@ -518,6 +631,7 @@ impl Session {
                     project: self.project.clone(),
                     before: self.timeline_before,
                     offset,
+                    focus: None,
                 }
             }
             Action::RecordTimeline => {
@@ -652,15 +766,30 @@ impl Session {
 
     fn submission(&mut self, ui: &MainWindow) -> Option<Submission> {
         let attachment = ui.get_attachment();
-        let pdf = !attachment.is_empty();
+        let kind = (!attachment.is_empty()).then(|| {
+            if ui.get_pdf_conversion() {
+                AttachmentKind::PdfConversion
+            } else {
+                AttachmentKind::Chat
+            }
+        });
+        let pdf = kind == Some(AttachmentKind::PdfConversion);
+        if pdf && !self.draft_references.is_empty() {
+            notice(ui, "请在对话任务中使用引用，或先移除引用再转换 PDF。", true);
+            return None;
+        }
         let prompt = ui.get_draft().trim().to_owned();
-        let prompt = if pdf && prompt.is_empty() {
-            format!("将 {attachment} 逐页转为 PNG")
+        let prompt = if prompt.is_empty() {
+            match kind {
+                Some(AttachmentKind::PdfConversion) => format!("将 {attachment} 逐页转为 PNG"),
+                Some(AttachmentKind::Chat) => format!("请概括附件「{attachment}」的主要内容。"),
+                None => prompt,
+            }
         } else {
             prompt
         };
         if prompt.is_empty() || prompt.chars().count() > 12_000 {
-            notice(ui, "问题需包含 1 到 12000 个字符，也可以选择 PDF。", true);
+            notice(ui, "问题需包含 1 到 12000 个字符。", true);
             return None;
         }
         let target = self.target_id(ui).unwrap_or("auto").to_owned();
@@ -703,10 +832,15 @@ impl Session {
             target,
             provider: provider.to_owned(),
             model,
-            pdf,
+            attachment: kind,
             manage_files: ui.get_manage_files() && ui.get_allow_manage(),
             codex_session,
             research: None,
+            references: self
+                .draft_references
+                .iter()
+                .map(|reference| reference.input.clone())
+                .collect(),
         };
         Some(self.pending(draft))
     }
@@ -728,7 +862,7 @@ impl Session {
     }
 
     fn update_dispatch_options(&mut self, ui: &MainWindow, preserve: Option<&str>) {
-        let pdf = !ui.get_attachment().is_empty();
+        let pdf = ui.get_pdf_conversion();
         let selected_provider = composer_provider(ui.get_provider_choice());
         let capability = if pdf {
             "pdf"
@@ -815,6 +949,22 @@ impl Session {
         );
     }
 
+    fn material_download(&self, id: &str) -> Option<Command> {
+        let file = self.state.materials.iter().find(|material| {
+            material.id == id && material.project == self.project && material.status == "active"
+        })?;
+        Some(Command::Download {
+            path: vec![
+                "api".into(),
+                "projects".into(),
+                self.project.clone(),
+                "materials".into(),
+                id.to_owned(),
+            ],
+            name: file.name.clone(),
+        })
+    }
+
     fn reference_download(&self, job_id: &str, index: i32) -> Option<Command> {
         let job = self.state.jobs.iter().find(|job| job.id == job_id)?;
         let project = job.project.as_ref()?;
@@ -824,6 +974,7 @@ impl Session {
                 project: project.clone(),
                 id: source.id.clone(),
                 sha: source.sha.clone(),
+                revision: source.revision,
             });
         }
         let file = self.state.materials.iter().find(|material| {
@@ -962,19 +1113,21 @@ impl Session {
             target,
             provider: String::new(),
             model: String::new(),
-            pdf: false,
+            attachment: None,
             manage_files: false,
             codex_session: None,
             research: Some(ResearchOrder {
                 operation: operation.capability,
                 input,
             }),
+            references: Vec::new(),
         }))
     }
 
     fn open_chat(&mut self, ui: &MainWindow, conversation: &str) {
         self.conversation = conversation.to_owned();
         self.clear_draft(ui);
+        ui.set_follow_latest(true);
         ui.set_nav_open(false);
         ui.set_pane(Pane::Conversation);
         ui.set_trash_open(false);
@@ -983,6 +1136,8 @@ impl Session {
         ui.set_focused_notice("".into());
         ui.set_focused_job("".into());
         ui.set_focused_version_sha("".into());
+        ui.set_focused_version_revision("".into());
+        ui.set_focused_timeline_event("".into());
         ui.set_timeline_note_open(false);
         ui.set_timeline_note_title("".into());
         ui.set_timeline_note_detail("".into());
@@ -1002,39 +1157,91 @@ impl Session {
         else {
             return;
         };
-        let archived = hit.archived;
-        let conversation = hit.conversation.clone().unwrap_or_default();
-        let material = hit.material.clone().unwrap_or_else(|| id.to_owned());
-        let sha = hit.sha.clone().unwrap_or_default();
-        let project = hit.project.clone().unwrap_or_default();
-        if kind == "chat" && self.open_job(ui, id) {
-            return;
+        let origin = Origin {
+            kind: hit.kind.clone(),
+            id: hit.material.clone().unwrap_or_else(|| id.to_owned()),
+            project: hit.project.clone().unwrap_or_default(),
+            conversation: hit.conversation.clone().unwrap_or_default(),
+            sha: hit.sha.clone().unwrap_or_default(),
+            revision: hit.revision,
+            archived: hit.archived,
+        };
+        self.open_origin(ui, origin);
+    }
+
+    fn open_origin(&mut self, ui: &MainWindow, origin: Origin) {
+        let Origin {
+            kind,
+            id,
+            project,
+            conversation,
+            sha,
+            revision,
+            archived,
+        } = origin;
+        match kind.as_str() {
+            "chat" | "artifact" if self.open_job(ui, &id) => return,
+            "material" => {
+                self.open_material(ui, project, id, sha, revision);
+                return;
+            }
+            _ => {}
         }
         self.project = project;
-        ui.set_history_archived(kind == "chat" && archived);
+        ui.set_history_archived(matches!(kind.as_str(), "chat" | "artifact") && archived);
         self.open_chat(ui, &conversation);
-        match kind {
-            "material" => {
-                ui.set_pane(Pane::Materials);
-                if self.state.supports("material_history") {
-                    ui.set_focused_version_sha(sha.into());
-                    self.dispatch(
-                        ui,
-                        Command::MaterialHistory {
-                            project: self.project.clone(),
-                            id: material,
-                        },
-                        Flight::User,
-                    );
-                }
-            }
+        match kind.as_str() {
             "notice" => {
+                let archived = self
+                    .state
+                    .notices
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .find(|notice| notice.id == id)
+                    .map_or(archived, |notice| notice.archived);
                 ui.set_archived_open(archived);
                 ui.set_focused_notice(id.into());
                 ui.set_pane(Pane::Leads);
                 render_leads(ui, &self.state, &self.project);
             }
+            "decision" => {
+                ui.set_focused_timeline_event(id.as_str().into());
+                self.dispatch(ui, self.first_timeline_page(Some(id)), Flight::User);
+            }
             _ => {}
+        }
+    }
+
+    fn open_material(
+        &mut self,
+        ui: &MainWindow,
+        project: String,
+        material: String,
+        sha: String,
+        revision: Option<u64>,
+    ) {
+        if self.project != project {
+            self.project = project;
+            ui.set_history_archived(false);
+            self.open_chat(ui, "");
+        }
+        ui.set_pane(Pane::Materials);
+        if self.state.supports("material_history") {
+            ui.set_focused_version_sha(sha.into());
+            ui.set_focused_version_revision(
+                revision
+                    .map_or_else(String::new, |number| number.to_string())
+                    .into(),
+            );
+            self.dispatch(
+                ui,
+                Command::MaterialHistory {
+                    project: self.project.clone(),
+                    id: material,
+                },
+                Flight::User,
+            );
         }
     }
 
@@ -1047,15 +1254,18 @@ impl Session {
         ui.set_history_archived(job.archived);
         self.open_chat(ui, &conversation);
         ui.set_focused_job(id.into());
+        ui.set_follow_latest(false);
+        ui.set_conversation_offset(0.);
         render(ui, &self.state, &self.project, &self.conversation);
         true
     }
 
-    fn first_timeline_page(&self) -> Command {
+    fn first_timeline_page(&self, focus: Option<String>) -> Command {
         Command::ProjectTimeline {
             project: self.project.clone(),
             before: None,
             offset: 0,
+            focus,
         }
     }
 
@@ -1072,6 +1282,35 @@ impl Session {
         };
         let excerpt = hit.excerpt.trim();
         if excerpt.is_empty() {
+            return;
+        }
+        if self.state.supports("structured_references") {
+            let input = ReferenceInput {
+                kind: kind.to_owned(),
+                id: id.to_owned(),
+                revision: hit.revision,
+                excerpt: excerpt.to_owned(),
+            };
+            if self
+                .draft_references
+                .iter()
+                .any(|reference| reference.input == input)
+            {
+                ui.set_pane(Pane::Conversation);
+                return;
+            }
+            if self.draft_references.len() >= MAX_REFERENCES {
+                notice(ui, "每次最多随任务发送 8 条引用。", true);
+                return;
+            }
+            self.draft_references.push(DraftReference {
+                input,
+                title: hit.title.clone(),
+            });
+            self.pending_submission = None;
+            self.render_draft_references(ui);
+            ui.set_pane(Pane::Conversation);
+            notice(ui, "引用已添加，提交时会一并发送。", false);
             return;
         }
         let project = hit
@@ -1109,10 +1348,22 @@ impl Session {
         notice(ui, "引用已放入当前对话输入框。", false);
     }
 
+    fn render_draft_references(&self, ui: &MainWindow) {
+        ui.set_draft_references(rows(
+            self.draft_references
+                .iter()
+                .map(|reference| reference.title.as_str().into())
+                .collect(),
+        ));
+    }
+
     fn clear_draft(&mut self, ui: &MainWindow) {
         self.pending_submission = None;
+        self.draft_references.clear();
+        self.render_draft_references(ui);
         ui.set_draft("".into());
         ui.set_attachment("".into());
+        ui.set_pdf_conversion(false);
         ui.set_override_model("".into());
         ui.set_codex_session("".into());
         ui.set_target_choice(0);
@@ -1121,15 +1372,18 @@ impl Session {
         self.update_dispatch_options(ui, None);
     }
 
-    fn dispatch(&mut self, ui: &MainWindow, command: Command, flight: Flight) {
+    fn dispatch(&mut self, ui: &MainWindow, mut command: Command, flight: Flight) {
         if flight != Flight::Poll {
             ui.set_busy(true);
             let label = match &command {
                 Command::Connect(_) | Command::Restore { .. } => "正在检查中心连接…",
-                Command::Refresh => "正在同步…",
+                Command::Refresh(_) => "正在同步…",
                 Command::Submit(_) => "正在提交任务…",
                 Command::Upload { .. } => "请选择要上传的资料。",
-                Command::PickPdf => "请选择要添加的 PDF。",
+                Command::PickAttachment(AttachmentKind::Chat) => "请选择要添加的附件。",
+                Command::PickAttachment(AttachmentKind::PdfConversion) => {
+                    "请选择要转成图片的 PDF。"
+                }
                 Command::Download { .. } | Command::DownloadReference { .. } => "正在准备文件…",
                 Command::PreviewPage { .. } => "正在读取页图…",
                 Command::Search { .. } => "正在搜索…",
@@ -1140,6 +1394,9 @@ impl Session {
         if self.active.is_some() {
             self.deferred = Some((command, flight));
             return;
+        }
+        if let Command::Refresh(cursor) = &mut command {
+            *cursor = self.cursor.clone();
         }
         if self.send.try_send(command).is_ok() {
             self.active = Some(flight);
@@ -1163,7 +1420,7 @@ impl Session {
                 ui.set_saved_login(saved);
                 ui.set_center_url(url.as_str().into());
                 ui.set_center_token("".into());
-                if let Some(state) = snapshot {
+                if let Some(mut state) = snapshot {
                     self.clear_draft(ui);
                     if !ui.get_connected() || self.last_url != url {
                         let latest = state.jobs.iter().find(|job| !job.archived);
@@ -1177,11 +1434,18 @@ impl Session {
                         ui.set_trash_open(false);
                         ui.set_nav_open(false);
                         ui.set_history_archived(false);
+                        ui.set_follow_latest(true);
+                        self.submitted_job = None;
                     }
                     ui.set_connected(true);
+                    ui.set_reconnecting(false);
                     ui.set_settings_open(false);
                     ui.set_connection_label("中心已连接".into());
-                    self.set_models(ui, &state);
+                    self.set_models(ui, &state.default, &state.models, true);
+                    self.cursor = state
+                        .cursor
+                        .take()
+                        .filter(|_| state.supports("state_cursor"));
                     self.state = state;
                     self.update_dispatch_options(ui, None);
                     self.render_connection(ui);
@@ -1204,14 +1468,12 @@ impl Session {
                     warning.is_some(),
                 );
             }
-            Ok(Event::Snapshot(state)) => {
+            Ok(Event::Snapshot(update)) => {
+                ui.set_reconnecting(false);
                 ui.set_connection_label("中心已连接".into());
-                if state != self.state {
+                if self.apply_state(ui, update) {
                     let target = self.target_id(ui).map(str::to_owned);
-                    if state.default != self.state.default || state.models != self.state.models {
-                        self.set_models(ui, &state);
-                    }
-                    self.state = state;
+                    self.report_submitted_job(ui);
                     self.update_dispatch_options(ui, target.as_deref());
                     self.render_connection(ui);
                     render(ui, &self.state, &self.project, &self.conversation);
@@ -1223,8 +1485,9 @@ impl Session {
                     notice(ui, "已同步。", false);
                 }
             }
-            Ok(Event::Attached(name)) => {
+            Ok(Event::Attached { name, kind }) => {
                 ui.set_attachment(name.into());
+                ui.set_pdf_conversion(kind == AttachmentKind::PdfConversion);
                 self.pending_submission = None;
                 self.update_dispatch_options(ui, None);
                 notice(ui, "", false);
@@ -1232,9 +1495,14 @@ impl Session {
             Ok(Event::Submitted { id, conversation }) => {
                 self.conversation = conversation;
                 self.clear_draft(ui);
+                if !ui.get_focused_job().is_empty() {
+                    ui.set_focused_job("".into());
+                    ui.set_follow_latest(true);
+                }
                 ui.set_selected_thread(self.conversation.as_str().into());
                 ui.set_pane(Pane::Conversation);
-                notice(ui, &format!("已提交任务 · {id}"), false);
+                self.submitted_job = Some(id);
+                notice(ui, "任务已提交。稍后可回到此对话查看结果。", false);
                 self.next_poll = Instant::now();
             }
             Ok(Event::CreatedProject(id)) => {
@@ -1249,19 +1517,6 @@ impl Session {
                 ui.set_watch_phrase("".into());
                 notice(ui, "已添加关注。", false);
                 self.next_poll = Instant::now();
-            }
-            Ok(Event::ModelConnectionChanged {
-                provider,
-                state,
-                message,
-            }) => {
-                if let Some(connections) = &mut self.state.connections {
-                    connections.insert(provider.to_owned(), state);
-                }
-                let target = self.target_id(ui).map(str::to_owned);
-                self.update_dispatch_options(ui, target.as_deref());
-                self.render_connection(ui);
-                notice(ui, message, false);
             }
             Ok(Event::MaterialHistory {
                 project,
@@ -1319,7 +1574,8 @@ impl Session {
                 ui.set_timeline_note_title("".into());
                 ui.set_timeline_note_detail("".into());
                 if project == self.project {
-                    self.dispatch(ui, self.first_timeline_page(), Flight::User);
+                    ui.set_focused_timeline_event("".into());
+                    self.dispatch(ui, self.first_timeline_page(None), Flight::User);
                 }
                 notice(ui, "项目记录已保存。", false);
             }
@@ -1331,7 +1587,8 @@ impl Session {
             }
             Ok(Event::Retried(id)) => {
                 ui.set_focused_job("".into());
-                notice(ui, &format!("已提交重跑 · {id}"), false);
+                self.submitted_job = Some(id);
+                notice(ui, "已提交重跑。", false);
                 self.next_poll = Instant::now();
             }
             Ok(Event::AssignedConversation { id, project }) => {
@@ -1372,10 +1629,6 @@ impl Session {
             Ok(Event::Changed(message)) => {
                 notice(ui, message, false);
                 self.next_poll = Instant::now();
-                if ui.get_settings_open() && ui.get_connected() {
-                    // Configuration can be edited without waiting for the background polling interval.
-                    self.dispatch(ui, Command::Refresh, Flight::Poll);
-                }
             }
             Ok(Event::Downloaded) => notice(ui, "文件已保存。", false),
             Ok(Event::Cancelled) => notice(ui, "", false),
@@ -1386,6 +1639,7 @@ impl Session {
                     self.deferred = None;
                 } else if flight == Flight::Poll {
                     ui.set_connection_label("暂无法同步".into());
+                    ui.set_reconnecting(true);
                 } else {
                     notice(ui, &error.message, true);
                 }
@@ -1396,22 +1650,93 @@ impl Session {
         }
     }
 
-    fn set_models(&self, ui: &MainWindow, state: &State) {
-        let selected = PROVIDERS.iter().position(|value| *value == state.default);
-        ui.set_default_provider(
-            selected
-                .and_then(|index| i32::try_from(index).ok())
-                .unwrap_or(0),
-        );
-        ui.set_default_deepseek(state.models.deepseek.as_str().into());
-        ui.set_default_minimax(state.models.minimax.as_str().into());
-        ui.set_default_codex(state.models.codex.as_str().into());
+    fn apply_state(&mut self, ui: &MainWindow, update: StateUpdate) -> bool {
+        match update {
+            StateUpdate::Full(mut state) => {
+                self.cursor = state
+                    .cursor
+                    .take()
+                    .filter(|_| state.supports("state_cursor"));
+                if state == self.state {
+                    return false;
+                }
+                if state.default != self.state.default || state.models != self.state.models {
+                    self.set_models(ui, &state.default, &state.models, false);
+                }
+                self.state = state;
+                true
+            }
+            StateUpdate::Delta { cursor, patch } => {
+                if self.cursor.is_none() {
+                    self.next_poll = Instant::now();
+                    return false;
+                }
+                if patch.default.is_some() || patch.models.is_some() {
+                    self.set_models(
+                        ui,
+                        patch.default.as_deref().unwrap_or(&self.state.default),
+                        patch.models.as_ref().unwrap_or(&self.state.models),
+                        false,
+                    );
+                }
+                let changed = patch.apply(&mut self.state);
+                self.cursor = self.state.supports("state_cursor").then_some(cursor);
+                changed
+            }
+        }
+    }
+
+    fn report_submitted_job(&mut self, ui: &MainWindow) {
+        let Some(id) = &self.submitted_job else {
+            return;
+        };
+        let Some(job) = self.state.jobs.iter().find(|job| &job.id == id) else {
+            return;
+        };
+        let (message, alert) = match job.status.as_str() {
+            "done" => ("任务已完成。", false),
+            "error" => ("任务执行失败。请查看任务记录。", true),
+            "uncertain" => ("执行端失联，结果待确认。", true),
+            _ => return,
+        };
+        self.submitted_job = None;
+        if job.conversation == self.conversation
+            && self.deferred.is_none()
+            && !ui.get_settings_open()
+        {
+            notice(ui, message, alert);
+        }
+    }
+
+    fn set_models(&self, ui: &MainWindow, provider: &str, models: &Models, force: bool) {
+        let preserve_edits =
+            !force && ui.get_settings_open() && ui.get_settings_tab() == SettingsTab::Models;
+        let provider_index = |provider: &str| {
+            PROVIDERS
+                .iter()
+                .position(|value| *value == provider)
+                .unwrap_or(0) as i32
+        };
+        if !preserve_edits || ui.get_default_provider() == provider_index(&self.state.default) {
+            ui.set_default_provider(provider_index(provider));
+        }
+        if !preserve_edits || ui.get_default_deepseek() == self.state.models.deepseek.as_str() {
+            ui.set_default_deepseek(models.deepseek.as_str().into());
+        }
+        if !preserve_edits || ui.get_default_minimax() == self.state.models.minimax.as_str() {
+            ui.set_default_minimax(models.minimax.as_str().into());
+        }
+        if !preserve_edits || ui.get_default_codex() == self.state.models.codex.as_str() {
+            ui.set_default_codex(models.codex.as_str().into());
+        }
     }
 
     fn disconnect(&mut self, ui: &MainWindow) {
         self.state = State::default();
+        self.cursor = None;
         self.project.clear();
         self.conversation.clear();
+        self.submitted_job = None;
         self.pending_project = None;
         self.material_history = None;
         self.project_events.clear();
@@ -1419,6 +1744,7 @@ impl Session {
         self.clear_draft(ui);
         self.clear_search(ui);
         ui.set_connected(false);
+        ui.set_reconnecting(false);
         ui.set_settings_open(true);
         ui.set_settings_tab(SettingsTab::Center);
         ui.set_nav_open(false);

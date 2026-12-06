@@ -92,7 +92,7 @@ flock -n 9 || die '另一个工作台安装正在执行。'
 if [ -f "$units/$center_unit" ] && [ -f "$units/$worker_unit" ] && [ -f "$device" ]; then
     with_worker=yes
 fi
-for package_file in antou-center "$center_unit"; do
+for package_file in antou-center "$center_unit" backup_center.py; do
     [ -f "$bundle/$package_file" ] || die "安装包缺少 $package_file。"
 done
 if [ "$with_worker" = yes ]; then
@@ -133,7 +133,7 @@ publish() {
         "$bin/antou-worker") runuser -u antou -g antou -- "$staged" --capabilities >/dev/null || die '无法运行安装包中的执行端，请核对 Linux 架构及 glibc。' ;;
     esac
     # Mark before replacing an installed file, so a retry still applies the new build.
-    : > "$4"
+    if [ -n "$4" ]; then : > "$4"; fi
     mv -fT -- "$staged" "$2"
     staged=
 }
@@ -151,6 +151,7 @@ activate() {
     fi
 }
 
+publish "$bundle/backup_center.py" "$bin/antou-backup.py" 644 ""
 publish "$bundle/antou-center" "$bin/antou-center" 755 "$center_pending"
 publish "$bundle/$center_unit" "$units/$center_unit" 644 "$center_pending"
 if [ "$with_worker" = yes ]; then

@@ -23,6 +23,294 @@ fn record_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+#[test]
+fn archived_attachment_can_be_quoted_without_expanding_a_running_lease() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    let other = record_id();
+    for (id, name) in [(&project, "项目"), (&other, "复核")] {
+        library::create_project(&mut db, &json!({"id":id,"name":name})).unwrap();
+    }
+    let id = record_id();
+    let content = "标定文件的温度是 35°C。";
+    let caps = json!({"caps":["minimax"]});
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":id,"target":"worker","kind":"chat","prompt":"核对标定附件",
+        "attachment":{"name":"标定.md","data":STANDARD.encode(content)}}),
+    )
+    .unwrap();
+    let active = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert!(active["prompt"].as_str().unwrap().contains(content));
+    assert!(active["pdf"].is_null());
+    let original = jobs::attachment(&store, &db, &id).unwrap();
+    let Blob::Disk(mut file) = original.blob else {
+        panic!("expected an original file")
+    };
+    let mut saved = String::new();
+    file.read_to_string(&mut saved).unwrap();
+    assert_eq!(saved, content);
+    crate::project_history::associate(&mut db, &id, &json!({"project":project})).unwrap();
+    let request = json!({"id":id,"lease":active["lease"],"tool":"find_materials","arguments":{}});
+    assert_eq!(
+        library::tool(&store, &mut db, &worker, &request)
+            .unwrap_err()
+            .status
+            .as_u16(),
+        403
+    );
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"id":id,"lease":active["lease"],"message":"已核对"}),
+    )
+    .unwrap();
+    search::archive(&mut db, &id, &json!({"archived":true})).unwrap();
+    let found = search::find(
+        &mut db,
+        search::Criteria {
+            q: "35°C".into(),
+            project: None,
+            limit: None,
+            offset: None,
+        },
+    )
+    .unwrap();
+    let hit = &found["results"][0];
+    assert_eq!(hit["id"], id);
+    assert_eq!(hit["archived"], true);
+    let next = record_id();
+    let mut request = json!({"id":next,"target":"worker","kind":"chat","project":other,"prompt":"复核原先的温度",
+        "references":[{"kind":"chat","id":id,"excerpt":"不在原文中的片段"}]});
+    assert_eq!(
+        jobs::submit(&store, &mut db, request.clone())
+            .unwrap_err()
+            .status
+            .as_u16(),
+        409
+    );
+    request["references"][0]["excerpt"] = hit["excerpt"].clone();
+    jobs::submit(&store, &mut db, request).unwrap();
+    let quote = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert!(quote["prompt"].as_str().unwrap().contains(content));
+    let state = jobs::state(&store, &mut db).unwrap();
+    assert_eq!(state["jobs"][0]["references"][0]["project"], project);
+    assert_eq!(
+        state["jobs"][1]["attachment_sha256"],
+        digest(content.as_bytes())
+    );
+}
+
+#[test]
+fn a_confirmed_retry_disarms_the_previous_output_and_pulse() {
+    let (folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    library::create_project(&mut db, &json!({"id":project,"name":"设备复测"})).unwrap();
+    let id = record_id();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":id,"kind":"research","operation":"node-info",
+        "prompt":"验证原件回报","project":project,"target":"worker"}),
+    )
+    .unwrap();
+    let caps = json!({"caps":["node-info"],"streamed_inputs":true});
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    let lease = claim["lease"].as_str().unwrap();
+    let staged = jobs::stage_output(
+        &store,
+        &mut db,
+        &worker,
+        &id,
+        lease,
+        store.stage(b"old").unwrap(),
+    )
+    .unwrap();
+    db.execute("UPDATE jobs SET touched=0 WHERE id=?1", [&id])
+        .unwrap();
+    let next = record_id();
+    let confirmation = json!({"id":next,"confirmed":true});
+    jobs::retry(&mut db, &id, &confirmation).unwrap();
+    assert_eq!(
+        jobs::retry(&mut db, &id, &confirmation).unwrap()["id"],
+        next
+    );
+    let previous = json!({"id":id,"lease":lease,"message":"迟到的结果",
+        "output":{"name":"note.txt","sha":staged["sha"],"bytes":staged["bytes"]}});
+    jobs::pulse(&mut db, &worker, &previous).unwrap();
+    jobs::finish(&store, &mut db, &worker, &previous).unwrap();
+    assert!(library::inventory(&db).unwrap().is_empty());
+    assert!(!jobs::authorize_output(&db, &worker, &id, lease).unwrap());
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(claim["id"], next);
+    let lease = claim["lease"].as_str().unwrap();
+    let staged = jobs::stage_output(
+        &store,
+        &mut db,
+        &worker,
+        &next,
+        lease,
+        store.stage(b"new").unwrap(),
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open(folder.path()).unwrap();
+    let mut db = store.connect().unwrap();
+    let outcome = json!({"id":next,"lease":lease,"message":"确认重跑的结果",
+        "output":{"name":"note.txt","sha":staged["sha"],"bytes":staged["bytes"]}});
+    jobs::finish(&store, &mut db, &worker, &outcome).unwrap();
+    jobs::finish(&store, &mut db, &worker, &outcome).unwrap();
+    assert_eq!(library::inventory(&db).unwrap().len(), 1);
+}
+
+#[test]
+fn streamed_research_lease_binds_exact_active_version_without_granting_worker_history() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let foreign = device(&store, "foreign");
+    let project = record_id();
+    let material = record_id();
+    library::create_project(&mut db, &json!({"id":project,"name":"接力"})).unwrap();
+    for (action, data) in [("upload", b"version one"), ("replace", b"version two")] {
+        library::material_action(
+            &store,
+            &mut db,
+            &project,
+            &json!({"id":material,"name":"samples.txt","revision":1,
+            "action":action,"data":STANDARD.encode(data)}),
+        )
+        .unwrap();
+    }
+    let id = record_id();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":id,"kind":"research","project":project,"target":"worker",
+        "operation":"storage-store","material":material,"revision":1,"prompt":"存原始版本"}),
+    )
+    .unwrap();
+    let claim = jobs::claim(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"caps":["storage-store"],"streamed_inputs":true}),
+    )
+    .unwrap();
+    let input = &claim["research"]["input"];
+    assert_eq!(input["sha"], digest(b"version one"));
+    assert!(input["data"].is_null());
+    let request = json!({"id":id,"lease":claim["lease"],"revision":2});
+    assert_eq!(
+        crate::research::leased_input(&store, &mut db, &foreign, &request)
+            .err()
+            .unwrap()
+            .status
+            .as_u16(),
+        403
+    );
+    let file = crate::research::leased_input(&store, &mut db, &worker, &request).unwrap();
+    let Blob::Disk(mut original) = file.blob else {
+        panic!("expected saved input")
+    };
+    let mut data = Vec::new();
+    original.read_to_end(&mut data).unwrap();
+    assert_eq!(data, b"version one");
+    assert_eq!(
+        crate::project_history::history(&db, &project, &material).unwrap()["uses"][0]["revision"],
+        1
+    );
+    library::material_action(
+        &store,
+        &mut db,
+        &project,
+        &json!({"id":material,"action":"trash","revision":2}),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::research::leased_input(&store, &mut db, &worker, &request)
+            .err()
+            .unwrap()
+            .status
+            .as_u16(),
+        404
+    );
+    assert!(crate::project_history::version(&store, &db, &project, &material, 1).is_ok());
+}
+
+#[test]
+fn dot_reviews_existing_project_evidence_and_deduplicates_formatted_copies() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let project = record_id();
+    let material = record_id();
+    let text = "星点漂移源自跟踪轴的间隙。";
+    library::create_project(&mut db, &json!({"id":project,"name":"观测"})).unwrap();
+    library::material_action(
+        &store,
+        &mut db,
+        &project,
+        &json!({"id":material,"action":"upload","name":"测量.txt",
+        "data":STANDARD.encode(text)}),
+    )
+    .unwrap();
+    dot::learn(&db, &project, "请问，如何降低星点漂移？", "").unwrap();
+    dot::review_project(&mut db).unwrap();
+    library::material_action(
+        &store,
+        &mut db,
+        &project,
+        &json!({"id":record_id(),"action":"upload","name":"副本.txt",
+        "data":STANDARD.encode("星点漂移，源自跟踪轴的间隙 ！")}),
+    )
+    .unwrap();
+    let state = jobs::state(&store, &mut db).unwrap();
+    let notices = state["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["phrase"], "星点漂移");
+    assert_eq!(notices[0]["material"], material);
+    assert_eq!(notices[0]["source_revision"], 1);
+    assert_eq!(notices[0]["source_offset"], 0);
+    assert_eq!(notices[0]["sha"], digest(text.as_bytes()));
+}
+
+#[test]
+fn explicit_codex_session_is_reserved_before_dispatch_and_kept_when_quota_stops() {
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let session = record_id();
+    let id = record_id();
+    let other = record_id();
+    let request = json!({"id":id,"kind":"chat","provider":"codex","target":"worker","session":session,"prompt":"继续工作"});
+    jobs::submit(&store, &mut db, request.clone()).unwrap();
+    let mut duplicate = request;
+    duplicate["id"] = json!(other);
+    assert_eq!(
+        jobs::submit(&store, &mut db, duplicate)
+            .unwrap_err()
+            .status
+            .as_u16(),
+        409
+    );
+    let claim = jobs::claim(&store, &mut db, &worker, &json!({"caps":["codex"]})).unwrap();
+    assert_eq!(claim["session"], session);
+    jobs::finish(&store,&mut db,&worker,&json!({"id":id,"lease":claim["lease"],"error":"本轮配额受限",
+        "failure_code":"rate_limit","request_attempted":true,"session":session,"workspace":"fixture"})).unwrap();
+    let job = &jobs::state(&store, &mut db).unwrap()["jobs"][0];
+    assert_eq!(job["session"], session);
+    assert_eq!(job["billing_source"], "chatgpt_subscription");
+    assert_eq!(job["failure_code"], "rate_limit");
+    assert_eq!(job["request_node"], "worker");
+}
+
 fn device(store: &Store, id: &str) -> Device {
     let token = crate::auth::token::<32>().unwrap();
     store.pair(id, &token).unwrap();

@@ -27,10 +27,11 @@ use crate::{
     dot,
     error::{Problem, Result},
     jobs::{self, Artifact},
-    library,
+    library, research,
     search::{self, Criteria},
-    storage::{Blob, Store},
-    validate::{MAX_INPUT, MAX_MATERIAL, MAX_RESULT},
+    storage::{Blob, StagedBlob, Store},
+    synchronization,
+    validate::{MAX_INPUT, MAX_MATERIAL, MAX_RESULT, identifier},
     vault,
 };
 
@@ -92,6 +93,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
             put(upload_content).layer(middleware::from_fn_with_state(app.clone(), limit_uploads)),
         )
         .route("/api/artifacts/{job}/{name}", get(artifact))
+        .route("/api/jobs/{job}/attachment", get(job_attachment))
         .route(
             "/api/config",
             post(configure).layer(DefaultBodyLimit::max(SMALL_JSON)),
@@ -135,6 +137,16 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
             "/node/finish",
             post(finish)
                 .layer(DefaultBodyLimit::max(RESULT_JSON))
+                .layer(middleware::from_fn_with_state(app.clone(), limit_uploads)),
+        )
+        .route(
+            "/node/input",
+            post(node_input).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/node/output/{job}",
+            get(node_output_status)
+                .put(node_output)
                 .layer(middleware::from_fn_with_state(app.clone(), limit_uploads)),
         )
         .route_layer(middleware::from_fn_with_state(app.clone(), device_required));
@@ -236,8 +248,20 @@ fn payload(input: JsonInput) -> Result<Value> {
     Ok(value)
 }
 
-async fn get_state(State(app): State<App>) -> Result<Json<Value>> {
-    app.store.run(jobs::state).await.map(Json)
+#[derive(Deserialize)]
+struct StateQuery {
+    cursor: Option<String>,
+}
+
+async fn get_state(
+    State(app): State<App>,
+    query: std::result::Result<Query<StateQuery>, QueryRejection>,
+) -> Result<Json<Value>> {
+    let cursor = query.ok().and_then(|Query(query)| query.cursor);
+    app.store
+        .run(move |store, db| synchronization::response(jobs::state(store, db)?, cursor.as_deref()))
+        .await
+        .map(Json)
 }
 
 async fn save_connection(
@@ -372,6 +396,22 @@ async fn upload_content(
     body: Body,
 ) -> Result<Json<Value>> {
     let Query(details) = query.map_err(|_| Problem::bad("资料名称或版本无效。"))?;
+    let upload = library::ContentUpload::new(&project, &material, details.name, details.revision)?;
+    let upload = app
+        .store
+        .run(move |_, db| {
+            upload.validate_project(db)?;
+            Ok(upload)
+        })
+        .await?;
+    let staged = stage_original(&app.store, &headers, body).await?;
+    app.store
+        .run(move |store, db| upload.commit(store, db, staged))
+        .await
+        .map(Json)
+}
+
+async fn stage_original(store: &Store, headers: &HeaderMap, body: Body) -> Result<StagedBlob> {
     let length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
@@ -382,27 +422,16 @@ async fn upload_content(
             "原件大小超出限制。",
         ));
     }
-    let upload = library::ContentUpload::new(&project, &material, details.name, details.revision)?;
-    let upload = app
-        .store
-        .run(move |_, db| {
-            upload.validate_project(db)?;
-            Ok(upload)
-        })
-        .await?;
     let staged = tokio::time::timeout(
         Duration::from_secs(300),
-        app.store.stage_stream(body, MAX_MATERIAL),
+        store.stage_stream(body, MAX_MATERIAL),
     )
     .await
     .map_err(|_| Problem::new(StatusCode::REQUEST_TIMEOUT, "原件传输超时，请重试。"))??;
     if length.is_some_and(|length| length != staged.length) {
         return Err(Problem::bad("原件传输不完整，请重试。"));
     }
-    app.store
-        .run(move |store, db| upload.commit(store, db, staged))
-        .await
-        .map(Json)
+    Ok(staged)
 }
 
 async fn material_file(
@@ -423,6 +452,14 @@ async fn artifact(
     let artifact = app
         .store
         .run(move |store, db| jobs::artifact(store, db, &job, name))
+        .await?;
+    download(artifact).await
+}
+
+async fn job_attachment(State(app): State<App>, Path(job): Path<String>) -> Result<Response> {
+    let artifact = app
+        .store
+        .run(move |store, db| jobs::attachment(store, db, &job))
         .await?;
     download(artifact).await
 }
@@ -502,6 +539,66 @@ async fn finish(
         .run(move |store, db| jobs::finish(store, db, &device, &body))
         .await
         .map(Json)
+}
+
+async fn node_input(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    input: JsonInput,
+) -> Result<Response> {
+    let body = payload(input)?;
+    let artifact = app
+        .store
+        .run(move |store, db| research::leased_input(store, db, &device, &body))
+        .await?;
+    download(artifact).await
+}
+
+async fn node_output(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    Path(job): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<Value>> {
+    let (id, lease) = output_identity(&job, &headers)?;
+    let check = (device.clone(), id.clone(), lease.clone());
+    if !app
+        .store
+        .run(move |_, db| jobs::authorize_output(db, &check.0, &check.1, &check.2))
+        .await?
+    {
+        return Ok(Json(json!({"ignored":true})));
+    }
+    let blob = stage_original(&app.store, &headers, body).await?;
+    app.store
+        .run(move |store, db| jobs::stage_output(store, db, &device, &id, &lease, blob))
+        .await
+        .map(Json)
+}
+
+async fn node_output_status(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    Path(job): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let (id, lease) = output_identity(&job, &headers)?;
+    app.store
+        .run(move |_, db| jobs::output_status(db, &device, &id, &lease))
+        .await
+        .map(Json)
+}
+
+fn output_identity(job: &str, headers: &HeaderMap) -> Result<(String, String)> {
+    let id = identifier(job)?;
+    let lease = headers
+        .get("x-lease")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or_else(|| Problem::bad("产物传输需要执行租约。"))?
+        .to_owned();
+    Ok((id, lease))
 }
 
 async fn download(artifact: Artifact) -> Result<Response> {

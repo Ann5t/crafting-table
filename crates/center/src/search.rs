@@ -83,6 +83,7 @@ struct Match {
     excerpt: String,
     material: Option<String>,
     sha: Option<String>,
+    revision: Option<i64>,
     archived: bool,
 }
 
@@ -119,6 +120,7 @@ pub(crate) fn find(db: &mut Connection, criteria: Criteria) -> Result<Value> {
                 material: row.get(6)?,
                 sha: row.get(7)?,
                 archived: row.get(8)?,
+                revision: row.get(9)?,
             })
         },
     );

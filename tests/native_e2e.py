@@ -67,6 +67,7 @@ class ModelFixture(BaseHTTPRequestHandler):
         assert self.headers.get("Authorization") == "Bearer local-fixture-only"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert body["messages"][-1]["role"] in ("user", "tool")
+        self.server.requests.append(body)
         reply = {"id": "fixture-receipt", "model": body["model"], "choices": [
             {"message": {"role": "assistant", "content": "已收到本地测试提问"}}]}
         data = json.dumps(reply).encode()
@@ -99,6 +100,7 @@ def main():
             environment["ANTOU_POPPLER_BIN"] = os.environ["ANTOU_POPPLER_BIN"]
         environment.update(ANTOU_DEEPSEEK_KEY="local-fixture-only",
                            ANTOU_DEEPSEEK_ENDPOINT=f"http://127.0.0.1:{fixture.server_port}/v1/chat/completions")
+        fixture.requests = []
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         procs = []
 
@@ -122,14 +124,22 @@ def main():
                 assert exc.code == 401
             else:
                 raise AssertionError("无效管理凭据竟能读取状态")
+            state = lambda: api(url, "/api/state", owner)
+            initial = state()
+            project = str(uuid4())
+            query = "/api/state?" + urlencode({"cursor": initial["cursor"]})
+            assert api(url, query, owner) == {"cursor": initial["cursor"], "patch": {}}
+            assert api(url, "/api/state?cursor=invalid", owner) == initial
+            api(url, "/api/projects", owner, {"id": project, "name": "跨端验收"})
+            changed = api(url, query, owner)
+            assert set(changed["patch"]) == {"projects"}
+            assert [p["id"] for p in changed["patch"]["projects"]] == [project]
+            assert changed["cursor"] == state()["cursor"] != initial["cursor"]
             node_cfg = root / "local-device.json"
             subprocess.run([center_bin, "--data", str(data_dir), "pair", "center", "--server", url, "--out",
                             str(node_cfg)], check=True, env=environment, capture_output=True)
             start(worker_bin, str(node_cfg))
-            state = lambda: api(url, "/api/state", owner)
             until(lambda: any(d["id"] == "center" and "pdf" in d["caps"] for d in state()["devices"]))
-            project = str(uuid4())
-            api(url, "/api/projects", owner, {"id": project, "name": "跨端验收"})
             note = "样本 A，版本一。".encode()
             mat_api = f"/api/projects/{project}/materials"
             api(url, f"/api/projects/{project}/watches", owner, {"phrase": "样本 A"})
@@ -191,6 +201,42 @@ def main():
             assert not next(c for c in state()["conversations"] if c["id"] == chat["conversation"])["archived"]
             print("PASS native center/worker: authentication, project materials, PDF pages and ZIP, model fixture, durable restart and idempotency")
             print("PASS native history and Dot: scoped search, source digest, duplicate filtering and archive/restore after restart")
+            artifact_text = "金橘计划的校验标记是雪山四十七。"
+            attachment = artifact_text.encode("utf-8")
+            attached = run_job({
+                "id": str(uuid4()), "kind": "chat", "prompt": "从附件读取校验标记",
+                "target": "center", "provider": "deepseek", "attachment": {
+                    "name": "项目笔记.txt", "data": base64.b64encode(attachment).decode(),
+                },
+            })
+            assert attached["project"] is None and attached["filename"] == "项目笔记.txt"
+            assert attached["attachment_sha256"] == hashlib.sha256(attachment).hexdigest()
+            assert attached["attachment_text_length"] >= len(artifact_text)
+            attachment_path = f"/api/jobs/{attached['id']}/attachment"
+            assert api(url, attachment_path, owner, raw=True) == attachment
+            try:
+                api(url, attachment_path, raw=True)
+            except HTTPError as error:
+                assert error.code == 401
+            else:
+                raise AssertionError("private attachment exposed without owner authentication")
+            assert artifact_text in json.dumps(fixture.requests[-1], ensure_ascii=False)
+            api(url, archive_chat, owner, {"archived": True})
+            other_project = str(uuid4())
+            api(url, "/api/projects", owner, {"id": other_project, "name": "Reuse archived evidence"})
+            query = api(url, "/api/search?" + urlencode({"q": "复查样本 A"}), owner)["results"]
+            assert any(hit["id"] == chat["id"] and hit["archived"] for hit in query)
+            excerpt = "已收到本地测试提问"
+            reused = run_job({
+                "id": str(uuid4()), "kind": "chat", "prompt": "引用已归档的结果",
+                "target": "center", "project": other_project, "provider": "deepseek",
+                "references": [{"kind": "chat", "id": chat["id"], "excerpt": excerpt}],
+            })
+            source, = reused["references"]
+            assert source["id"] == chat["id"] and source["project"] == project
+            assert source["excerpt"] == excerpt and source["conversation"] == chat["conversation"]
+            assert excerpt in json.dumps(fixture.requests[-1], ensure_ascii=False)
+            print("PASS ordinary chat attachment, authorized original download, and archived cross-project reference")
             if args.nexus:
                 legacy = root / "legacy"
                 legacy.mkdir()

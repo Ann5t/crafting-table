@@ -87,9 +87,7 @@ fn tools(manage: bool) -> Vec<Value> {
 pub fn chat(job: &Value, remote: &NodeClient) -> Result<Value> {
     let provider = job["provider"].as_str().context("缺少模型连接")?;
     if provider == "codex" {
-        let mut result = crate::research::codex_chat(job)?;
-        result["request_attempted"] = json!(true);
-        return Ok(result);
+        return crate::research::codex_chat(job);
     }
     let &(_, key_name, address_name, default_address) = PROVIDERS
         .iter()

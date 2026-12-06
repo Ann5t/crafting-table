@@ -13,8 +13,8 @@ use crate::{
     auth::{self, Device},
     dot,
     error::{Problem, Result},
-    library, search,
-    storage::{Blob, Store, now, select, write_transaction},
+    library, references, search,
+    storage::{Blob, StagedBlob, Store, now, select, write_transaction},
     validate::{MAX_INPUT, MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
     vault::{self, Vault},
 };
@@ -32,6 +32,7 @@ const FAILURE_CODES: [&str; 8] = [
     "credential",
 ];
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+const ATTACHMENT_TEXT_LIMIT: usize = 12_000;
 
 #[derive(Serialize)]
 struct Settings {
@@ -92,6 +93,7 @@ struct Source {
     id: String,
     name: String,
     sha: String,
+    revision: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -111,6 +113,8 @@ struct Job {
     touched: Option<f64>,
     project: Option<String>,
     filename: Option<String>,
+    attachment_sha256: Option<String>,
+    attachment_text_length: u32,
     message: String,
     actual_model: String,
     provider_request: String,
@@ -124,6 +128,8 @@ struct Job {
     retry_of: Option<String>,
     retried_as: Option<String>,
     sources: Vec<Source>,
+    outputs: Vec<Source>,
+    references: Vec<references::Reference>,
 }
 
 struct DeviceRow {
@@ -162,6 +168,21 @@ fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault, id: &str, h
     }
 }
 
+fn provenance(db: &Connection, query: &str) -> Result<HashMap<String, Vec<Source>>> {
+    let mut grouped: HashMap<String, Vec<Source>> = HashMap::new();
+    let mut statement = db.prepare(query)?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        grouped.entry(row.get(0)?).or_default().push(Source {
+            id: row.get(1)?,
+            name: row.get(2)?,
+            sha: row.get(3)?,
+            revision: row.get(4)?,
+        });
+    }
+    Ok(grouped)
+}
+
 pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
     let clock = now();
     let tx = db.transaction()?;
@@ -173,22 +194,17 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
     let conversations = search::conversations(&tx)?;
     let vault = Vault::read(store.provider_vault())?;
     let connections = vault.status(&tx)?;
-    let mut sources: HashMap<String, Vec<Source>> = HashMap::new();
-    let mut read_statement =
-        tx.prepare("SELECT job,material,name,sha FROM material_reads ORDER BY rowid")?;
-    for row in read_statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            Source {
-                id: row.get(1)?,
-                name: row.get(2)?,
-                sha: row.get(3)?,
-            },
-        ))
-    })? {
-        let (id, source) = row?;
-        sources.entry(id).or_default().push(source);
-    }
+    let mut references = references::by_job(&tx)?;
+    let mut sources = provenance(
+        &tx,
+        "SELECT job,material,name,sha,nullif(revision,0) FROM material_reads ORDER BY rowid",
+    )?;
+    let mut outputs = provenance(
+        &tx,
+        "SELECT o.job,v.material,v.name,v.sha,v.revision
+        FROM job_outputs o JOIN material_versions v ON v.material=o.material AND v.revision=1
+        ORDER BY o.rowid",
+    )?;
     let devices = select(
         &tx,
         "SELECT id,hash,seen,caps,managed_connections FROM devices ORDER BY id='center' DESC,id",
@@ -206,7 +222,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
     let jobs = select(&tx, "SELECT j.id,j.conversation,j.created,j.prompt,j.kind,j.target,j.provider,j.model,j.status,j.touched,
             j.project,j.filename,j.message,j.actual_model,j.provider_request,j.pages,j.result_sha256,a.id IS NOT NULL,
             j.credential_source,j.model_requested,j.failure_code,s.session,s.workspace,s.workspace_revision,
-            prior.original,next.retry
+            prior.original,next.retry,j.input_sha,length(j.input_text)
             FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
             LEFT JOIN session_receipts s ON s.job=j.id
             LEFT JOIN job_retries prior ON prior.retry=j.id
@@ -218,6 +234,8 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
             status = "uncertain".into();
         }
         let sources = sources.remove(&id).unwrap_or_default();
+        let outputs = outputs.remove(&id).unwrap_or_default();
+        let references = references.remove(&id).unwrap_or_default();
         let kind: String = row.get(4)?;
         let provider: String = row.get(6)?;
         let target: String = row.get(5)?;
@@ -238,15 +256,16 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Value> {
             id, conversation: row.get(1)?, created: row.get(2)?, prompt: row.get(3)?, kind,
             target, provider, model: row.get(7)?, status, touched,
             project: row.get(10)?, filename: row.get(11)?, message: row.get(12)?, actual_model: row.get(13)?,
+            attachment_sha256:row.get(26)?, attachment_text_length:row.get(27)?,
             provider_request, pages: row.get(15)?, result_sha256: row.get(16)?, archived: row.get(17)?,
             credential_source, billing_source, request_node, failure_code: row.get(20)?,
-            retry_of:row.get(24)?,retried_as:row.get(25)?, sources,
+            retry_of:row.get(24)?,retried_as:row.get(25)?, sources,outputs,references,
         })
     })?;
     Ok(
         json!({"models":models,"default":default,"projects":projects,"materials":materials,"devices":device_state,
             "jobs":jobs,"watches":watches,"notices":notices,"conversations":conversations,"connections":connections,
-            "features":["job_retry","streamed_materials","material_history","project_timeline","dot_sources","research","conversation_project","model_connections"]}),
+            "features":["job_retry","streamed_materials","material_history","project_timeline","dot_sources","research","conversation_project","model_connections","chat_attachments","structured_references","state_cursor"]}),
     )
 }
 
@@ -264,9 +283,12 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         .as_str()
         .filter(|kind| matches!(*kind, "chat" | "pdf" | "research"))
         .ok_or_else(|| Problem::bad("不支持的任务类型。"))?;
+    if kind != "chat" && (!body["references"].is_null() || !body["attachment"].is_null()) {
+        return Err(Problem::bad("附加资料和历史引用可以随聊天消息发送。"));
+    }
     let conversation = optional_id(&body["conversation"])?.unwrap_or_else(|| id.clone());
     let mut project = optional_id(&body["project"])?;
-    let (filename, input) = if kind == "pdf" {
+    let (filename, input, input_text) = if kind == "pdf" {
         let filename = library::filename(&body["filename"])?;
         let data = decode(&body["pdf"], MAX_INPUT)?;
         if !data[..data.len().min(1024)]
@@ -275,9 +297,18 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         {
             return Err(Problem::bad("附件不是可识别的 PDF。"));
         }
-        (Some(filename), Some(store.stage(&data)?))
+        (Some(filename), Some(store.stage(&data)?), String::new())
+    } else if kind == "chat" && !body["attachment"].is_null() {
+        let attachment = &body["attachment"];
+        let filename = library::filename(&attachment["name"])?;
+        let data = decode(&attachment["data"], MAX_INPUT)?;
+        let text = library::extract_text(filename, &data)
+            .chars()
+            .take(ATTACHMENT_TEXT_LIMIT)
+            .collect();
+        (Some(filename), Some(store.stage(&data)?), text)
     } else {
-        (None, None)
+        (None, None, String::new())
     };
     let tx = write_transaction(db)?;
     if previously_submitted(&tx, &id, &fingerprint)? {
@@ -355,11 +386,15 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         pinned.as_ref().or_else(|| body.get("target")),
         capability,
     )?;
-    let input_sha = input.map(|input| store.publish(input)).transpose()?;
-    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage])?;
+    let input_sha = input.as_ref().map(|input| &input.sha);
+    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text])?;
     crate::research::attach(&tx, &id, project.as_deref(), &body, kind, &provider)?;
+    references::capture(&tx, &id, &body["references"])?;
+    if let Some(input) = input {
+        store.publish(input)?;
+    }
     tx.commit()?;
     Ok(json!({"id":id}))
 }
@@ -395,8 +430,8 @@ pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result
     }
     let inserted = tx.execute(
         "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,
-                         context,filename,input,input_sha,project,manage_files)
-         SELECT ?1,?2,conversation,?3,prompt,kind,target,provider,model,context,filename,input,input_sha,project,manage_files
+                         context,filename,input,input_sha,project,manage_files,input_text)
+         SELECT ?1,?2,conversation,?3,prompt,kind,target,provider,model,context,filename,input,input_sha,project,manage_files,input_text
          FROM jobs WHERE id=?4 ON CONFLICT(id) DO NOTHING",
         params![id,format!("retry:{previous}"),now(),previous],
     )?;
@@ -409,9 +444,14 @@ pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result
         params![id, previous],
     )?;
     tx.execute(
+        "INSERT INTO job_references(job,position,snapshot) SELECT ?1,position,snapshot FROM job_references WHERE job=?2",
+        params![id, previous],
+    )?;
+    tx.execute(
         "INSERT INTO job_retries(original,retry) VALUES(?1,?2)",
         params![previous, id],
     )?;
+    tx.execute("DELETE FROM staged_job_outputs WHERE job=?1", [&previous])?;
     tx.commit()?;
     Ok(json!({"id":id}))
 }
@@ -440,16 +480,38 @@ fn optional_id(value: &Value) -> Result<Option<String>> {
 fn history(db: &Connection, conversation: &str) -> Result<Vec<Value>> {
     let turns = select(
         db,
-        "SELECT prompt,message FROM jobs WHERE conversation=?1 AND status='done' ORDER BY created,id",
+        "SELECT id,prompt,substr(message,1,12000),filename,input_sha,input_text,kind
+         FROM jobs WHERE conversation=?1 AND status='done'
+         ORDER BY created DESC,id DESC LIMIT 24",
         &[&conversation],
         |row| {
-            Ok([
-                json!({"role":"user","content":row.get::<_, String>(0)?}),
-                json!({"role":"assistant","content":row.get::<_, String>(1)?}),
-            ])
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
         },
     )?;
-    Ok(turns.into_iter().flatten().collect())
+    let mut remaining = 64_000usize;
+    let mut context = Vec::new();
+    for (id, prompt, message, name, sha, text, kind) in turns {
+        let mut prompt = model_prompt(prompt, name.as_deref(), sha.as_deref(), &text, &kind);
+        references::append_prompt(&mut prompt, &references::for_job(db, &id)?);
+        let size = prompt.chars().count() + message.chars().count();
+        let Some(budget) = remaining.checked_sub(size) else {
+            break;
+        };
+        remaining = budget;
+        context.push([
+            json!({"role":"user","content":prompt}),
+            json!({"role":"assistant","content":message}),
+        ]);
+    }
+    Ok(context.into_iter().rev().flatten().collect())
 }
 
 fn target(
@@ -463,30 +525,29 @@ fn target(
         None => "auto",
         Some(value) => value.as_str().ok_or_else(unavailable)?,
     };
-    if matches!(request, "auto" | "center") {
-        let cutoff = now() - ONLINE_FOR;
-        let devices = select(db, "SELECT id,hash,seen,caps,managed_connections FROM devices WHERE (?1='auto' OR id=?1) AND seen>?2
-            ORDER BY id='center' DESC,seen DESC,id", &[&request, &cutoff], DeviceRow::read)?;
-        let vault = Vault::read(store.provider_vault())?;
-        for device in devices {
-            if device
+    let cutoff = now() - ONLINE_FOR;
+    let devices = select(
+        db,
+        "SELECT id,hash,seen,caps,managed_connections FROM devices WHERE (?1='auto' OR id=?1)
+        ORDER BY (seen>?2) DESC,id='center' DESC,seen DESC,id",
+        &[&request, &cutoff],
+        DeviceRow::read,
+    )?;
+    if devices.is_empty() && request != "auto" {
+        return Err(Problem::missing("执行设备未登记。"));
+    }
+    let vault = Vault::read(store.provider_vault())?;
+    for device in devices {
+        if (request != "auto" && device.seen == 0.0)
+            || device
                 .capabilities(&vault)?
                 .iter()
                 .any(|item| item == capability)
-            {
-                return Ok(device.id);
-            }
+        {
+            return Ok(device.id);
         }
-        return Err(unavailable());
     }
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",
-        [request],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Err(Problem::missing("执行设备未登记。"));
-    }
-    Ok(request.to_owned())
+    Err(unavailable())
 }
 
 struct Claim {
@@ -501,6 +562,7 @@ struct Claim {
     filename: Option<String>,
     input_sha: Option<String>,
     input: Option<Vec<u8>>,
+    input_text: String,
 }
 
 pub(crate) fn claim(
@@ -555,23 +617,32 @@ pub(crate) fn claim(
         return Ok(Value::Null);
     }
     let caps = serde_json::to_string(&capabilities)?;
-    let result = tx.query_row("SELECT id,kind,prompt,provider,model,context,project,manage_files,filename,input_sha,input
+    let result = tx.query_row("SELECT id,kind,prompt,provider,model,context,project,manage_files,filename,input_sha,input,input_text
         FROM jobs WHERE target=?1 AND status='queued' AND (CASE WHEN kind='pdf' THEN 'pdf'
         WHEN kind='research' THEN (SELECT operation FROM research_jobs r WHERE r.job=jobs.id) ELSE provider END)
         IN (SELECT value FROM json_each(?2)) ORDER BY created,id LIMIT 1", params![device.id,caps], |row| {
         Ok(Claim { id: row.get(0)?, kind: row.get(1)?, prompt: row.get(2)?, provider: row.get(3)?, model: row.get(4)?,
-            context: row.get(5)?, project: row.get(6)?, manage_files: row.get(7)?, filename: row.get(8)?, input_sha: row.get(9)?, input: row.get(10)? })
+            context: row.get(5)?, project: row.get(6)?, manage_files: row.get(7)?, filename: row.get(8)?, input_sha: row.get(9)?, input: row.get(10)?, input_text:row.get(11)? })
     }).optional()?;
     let Some(job) = result else {
         tx.commit()?;
         return Ok(Value::Null);
     };
-    let pdf = store
-        .blob(job.input_sha.as_deref(), job.input)?
-        .map(Blob::encode)
-        .transpose()?;
+    let pdf = if job.kind == "pdf" {
+        store
+            .blob(job.input_sha.as_deref(), job.input)?
+            .map(Blob::encode)
+            .transpose()?
+    } else {
+        None
+    };
     let detail = if job.kind == "research" {
-        match crate::research::input(store, &tx, &job.id) {
+        match crate::research::input(
+            store,
+            &tx,
+            &job.id,
+            body["streamed_inputs"].as_bool().unwrap_or(false),
+        ) {
             Ok(value) => value,
             Err(problem) if problem.status.is_client_error() => {
                 tx.execute(
@@ -601,12 +672,21 @@ pub(crate) fn claim(
     } else {
         Value::Null
     };
+    let references = references::for_job(&tx, &job.id)?;
     tx.execute(
-        "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3 WHERE id=?4",
-        params![clock, lease, source, job.id],
+        "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3,lease_device=?4,lease_project=project WHERE id=?5",
+        params![clock, lease, source, device.hash, job.id],
     )?;
     tx.commit()?;
-    let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":job.prompt,"provider":job.provider,
+    let mut prompt = model_prompt(
+        job.prompt,
+        job.filename.as_deref(),
+        job.input_sha.as_deref(),
+        &job.input_text,
+        &job.kind,
+    );
+    references::append_prompt(&mut prompt, &references);
+    let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":prompt,"provider":job.provider,
         "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
         "credential_source":source});
     response["pdf"] = pdf.map_or(Value::Null, Value::String);
@@ -619,6 +699,26 @@ pub(crate) fn claim(
     Ok(response)
 }
 
+fn model_prompt(
+    mut prompt: String,
+    name: Option<&str>,
+    sha: Option<&str>,
+    text: &str,
+    kind: &str,
+) -> String {
+    if let ("chat", Some(name), Some(sha)) = (kind, name, sha) {
+        use std::fmt::Write as _;
+
+        let _ = write!(prompt, "\n\n附件（参考资料）：{name}\nSHA-256：{sha}\n");
+        if text.is_empty() {
+            prompt.push_str("此附件没有可提取的文字，原件保存在对话中。");
+        } else {
+            prompt.push_str(text);
+        }
+    }
+    prompt
+}
+
 pub(crate) fn connection(
     store: &Store,
     db: &mut Connection,
@@ -626,24 +726,44 @@ pub(crate) fn connection(
     body: &Value,
 ) -> Result<vault::Dispatch> {
     let forbidden = || Problem::forbidden("当前任务无权取得此模型连接。");
-    let id = uuid(&body["id"])?;
-    let lease = bounded(&body["lease"], 128, false)?;
     let tx = write_transaction(db)?;
     device.authenticate(&tx)?;
-    let (provider, saved) = tx.query_row(
-        "SELECT provider,lease FROM jobs WHERE id=?1 AND target=?2 AND kind='chat' AND status='running'
-         AND credential_source='managed' AND touched>?3",
-        params![id, device.id, now()-ONLINE_FOR],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    ).optional()?.ok_or_else(forbidden)?;
-    if !auth::equal(saved.as_bytes(), lease.as_bytes()) {
+    let job = live_job(&tx, device, body)?;
+    if job.kind != "chat" || job.credential_source != "managed" {
         return Err(forbidden());
     }
     let grant = Vault::read(store.provider_vault())?
-        .dispatch(provider, &device.id, &device.hash)
+        .dispatch(job.provider, &device.id, &device.hash)
         .ok_or_else(forbidden)?;
     tx.commit()?;
     Ok(grant)
+}
+
+pub(crate) struct LiveJob {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) project: Option<String>,
+    pub(crate) manage_files: bool,
+    provider: String,
+    credential_source: String,
+}
+
+pub(crate) fn live_job(db: &Connection, device: &Device, body: &Value) -> Result<LiveJob> {
+    let denied = || Problem::forbidden("任务没有可用的执行租约。");
+    let id = uuid(&body["id"]).map_err(|_| denied())?;
+    let lease = bounded(&body["lease"], 128, false).map_err(|_| denied())?;
+    let (job, saved) = db.query_row(
+        "SELECT kind,lease_project,manage_files,provider,credential_source,lease
+         FROM jobs j WHERE id=?1 AND target=?2 AND (lease_device IS NULL OR lease_device=?3)
+         AND status='running' AND touched>?4 AND NOT EXISTS(SELECT 1 FROM job_retries r WHERE r.original=j.id)",
+        params![id, device.id, device.hash, now()-ONLINE_FOR],
+        |row| Ok((LiveJob { id: id.clone(), kind:row.get(0)?, project:row.get(1)?, manage_files:row.get(2)?,
+            provider:row.get(3)?, credential_source:row.get(4)? },row.get::<_, String>(5)?)),
+    ).optional()?.ok_or_else(denied)?;
+    if !auth::equal(saved.as_bytes(), lease.as_bytes()) {
+        return Err(denied());
+    }
+    Ok(job)
 }
 
 pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Result<Value> {
@@ -658,8 +778,10 @@ pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Resul
     )?;
     tx.execute("UPDATE jobs SET touched=?1 WHERE id=?2 AND target=?3 AND lease=?4 AND status='running'
         AND (credential_source<>'managed' OR touched>?5)
+        AND (lease_device IS NULL OR lease_device=?6)
+        AND NOT EXISTS(SELECT 1 FROM job_retries WHERE original=?2)
         AND NOT EXISTS(SELECT 1 FROM jobs AS other WHERE other.target=?3 AND other.id<>?2 AND other.status='running' AND other.touched>?5)",
-        params![clock,id,device.id,lease,clock-ONLINE_FOR])?;
+        params![clock,id,device.id,lease,clock-ONLINE_FOR,device.hash])?;
     tx.commit()?;
     Ok(json!({"ok":true}))
 }
@@ -671,14 +793,15 @@ struct OutcomeJob {
 
 fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Result<OutcomeJob> {
     let invalid = || Problem::conflict("执行凭据与任务不一致。");
-    let (kind, status, saved_lease) = db
+    let (kind, terminal, saved_lease) = db
         .query_row(
-            "SELECT kind,status,lease FROM jobs WHERE id=?1 AND target=?2",
-            params![id, device.id],
+            "SELECT kind,status IN ('done','error') OR EXISTS(SELECT 1 FROM job_retries WHERE original=?1),lease
+             FROM jobs WHERE id=?1 AND target=?2 AND (lease_device IS NULL OR lease_device=?3)",
+            params![id, device.id, device.hash],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(1)?,
                     row.get::<_, Option<String>>(2)?,
                 ))
             },
@@ -688,10 +811,75 @@ fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Resul
     if !saved_lease.is_some_and(|saved| auth::equal(saved.as_bytes(), lease.as_bytes())) {
         return Err(invalid());
     }
-    Ok(OutcomeJob {
-        kind,
-        terminal: matches!(status.as_str(), "done" | "error"),
-    })
+    Ok(OutcomeJob { kind, terminal })
+}
+
+pub(crate) fn authorize_output(
+    db: &Connection,
+    device: &Device,
+    id: &str,
+    lease: &str,
+) -> Result<bool> {
+    device.authenticate(db)?;
+    let job = outcome_job(db, device, id, lease)?;
+    if job.kind != "research" {
+        return Err(Problem::forbidden("此任务不接收科研产物。"));
+    }
+    Ok(!job.terminal)
+}
+
+pub(crate) fn output_status(
+    db: &Connection,
+    device: &Device,
+    id: &str,
+    lease: &str,
+) -> Result<Value> {
+    if !authorize_output(db, device, id, lease)? {
+        return Ok(json!({"ignored":true}));
+    }
+    Ok(db
+        .query_row(
+            "SELECT sha,bytes FROM staged_job_outputs WHERE job=?1",
+            [id],
+            |row| Ok(json!({"sha":row.get::<_,String>(0)?,"bytes":row.get::<_,i64>(1)?})),
+        )
+        .optional()?
+        .unwrap_or(Value::Null))
+}
+
+pub(crate) fn stage_output(
+    store: &Store,
+    db: &mut Connection,
+    device: &Device,
+    id: &str,
+    lease: &str,
+    blob: StagedBlob,
+) -> Result<Value> {
+    let tx = write_transaction(db)?;
+    if !authorize_output(&tx, device, id, lease)? {
+        return Ok(json!({"ignored":true}));
+    }
+    let bytes = i64::try_from(blob.length).map_err(Problem::internal)?;
+    let saved = tx
+        .query_row(
+            "SELECT sha,bytes FROM staged_job_outputs WHERE job=?1",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    if let Some((sha, length)) = saved {
+        if sha != blob.sha || length != bytes {
+            return Err(Problem::conflict("同一任务已上传不同的产物原件。"));
+        }
+    } else {
+        tx.execute(
+            "INSERT INTO staged_job_outputs(job,sha,bytes) VALUES (?1,?2,?3)",
+            params![id, blob.sha, bytes],
+        )?;
+    }
+    let sha = store.publish(blob)?;
+    tx.commit()?;
+    Ok(json!({"sha":sha,"bytes":bytes}))
 }
 
 pub(crate) fn finish(
@@ -737,9 +925,7 @@ pub(crate) fn finish(
     device.authenticate(&tx)?;
     if !outcome_job(&tx, device, &id, lease)?.terminal {
         let status = if error.is_empty() { "done" } else { "error" };
-        if error.is_empty() {
-            crate::research::complete(store, &tx, &id, body)?;
-        }
+        crate::research::complete(store, &tx, &id, body, error.is_empty())?;
         let sha = blob
             .map(|blob| store.publish(blob))
             .transpose()?
@@ -756,6 +942,7 @@ pub(crate) fn finish(
             "UPDATE devices SET seen=?1 WHERE id=?2",
             params![clock, device.id],
         )?;
+        tx.execute("DELETE FROM staged_job_outputs WHERE job=?1", [&id])?;
     }
     tx.commit()?;
     Ok(json!({"ok":true}))
@@ -803,6 +990,36 @@ impl Artifact {
             start: 0,
         })
     }
+}
+
+pub(crate) fn attachment(store: &Store, db: &Connection, id: &str) -> Result<Artifact> {
+    let id = identifier(id)?;
+    let missing = || Problem::missing("未找到该对话附件。");
+    let (kind, filename, sha, legacy) = db
+        .query_row(
+            "SELECT kind,filename,input_sha,input FROM jobs WHERE id=?1 AND filename IS NOT NULL",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(missing)?;
+    let mime = if kind == "pdf" {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    };
+    Artifact::whole(
+        store.blob(sha.as_deref(), legacy)?.ok_or_else(missing)?,
+        filename,
+        mime,
+    )
 }
 
 pub(crate) fn artifact(store: &Store, db: &Connection, id: &str, name: String) -> Result<Artifact> {

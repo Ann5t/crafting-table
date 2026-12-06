@@ -10,20 +10,10 @@ CREATE TABLE IF NOT EXISTS job_outputs(job TEXT NOT NULL, material TEXT NOT NULL
 CREATE INDEX IF NOT EXISTS output_material ON job_outputs(material);
 CREATE TABLE IF NOT EXISTS project_notes(id TEXT PRIMARY KEY,project TEXT NOT NULL,title TEXT NOT NULL,
   detail TEXT NOT NULL,created REAL NOT NULL);
-INSERT OR IGNORE INTO material_versions
+INSERT OR IGNORE INTO material_versions(material,revision,project,name,sha,bytes,actor,created,legacy)
     SELECT id, revision, project, name, sha, bytes, actor, created, body
     FROM materials m WHERE status<>'purged'
     AND NOT EXISTS(SELECT 1 FROM material_versions v WHERE v.material=m.id AND v.revision=m.revision);
-CREATE TRIGGER IF NOT EXISTS version_on_material_insert AFTER INSERT ON materials WHEN NEW.status='active'
-BEGIN
-    INSERT INTO material_versions VALUES(NEW.id,NEW.revision,NEW.project,NEW.name,NEW.sha,NEW.bytes,NEW.actor,NEW.created,NEW.body);
-END;
-CREATE TRIGGER IF NOT EXISTS version_on_material_change AFTER UPDATE ON materials
-WHEN NEW.status='active' AND OLD.revision<>NEW.revision
-BEGIN
-    INSERT INTO material_versions VALUES(NEW.id,NEW.revision,NEW.project,NEW.name,NEW.sha,NEW.bytes,NEW.actor,
-        (julianday('now')-2440587.5)*86400.0,NEW.body);
-END;
 CREATE TRIGGER IF NOT EXISTS versions_on_material_purge AFTER UPDATE OF status ON materials WHEN NEW.status='purged'
 BEGIN
     INSERT OR IGNORE INTO retired_blobs SELECT sha FROM material_versions WHERE material=NEW.id;
@@ -46,3 +36,16 @@ CREATE TABLE IF NOT EXISTS notice_sources(
     notice TEXT PRIMARY KEY,kind TEXT NOT NULL,url TEXT NOT NULL DEFAULT '',
     reason TEXT NOT NULL,next_step TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS job_references(
+    job TEXT NOT NULL, position INTEGER NOT NULL, snapshot TEXT NOT NULL,
+    PRIMARY KEY(job,position)
+);
+CREATE INDEX IF NOT EXISTS job_reference_source ON job_references(json_extract(snapshot,'$.kind'),json_extract(snapshot,'$.id'));
+CREATE TABLE IF NOT EXISTS staged_job_outputs(
+    job TEXT PRIMARY KEY, sha TEXT NOT NULL, bytes INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS staged_job_output_digest ON staged_job_outputs(sha);
+CREATE TRIGGER IF NOT EXISTS retire_staged_job_output AFTER DELETE ON staged_job_outputs
+BEGIN
+    INSERT OR IGNORE INTO retired_blobs VALUES(OLD.sha);
+END;

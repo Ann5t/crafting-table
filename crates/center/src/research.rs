@@ -1,7 +1,9 @@
 use crate::{
+    auth::Device,
     error::{Problem, Result},
+    jobs::{self, Artifact},
     library, project_history,
-    storage::Store,
+    storage::{Store, write_transaction},
     validate::{bounded, identifier, uuid},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,7 +29,9 @@ pub(crate) fn operation(body: &Value) -> Result<&str> {
 pub(crate) fn previous_device(db: &Connection, conversation: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
-            "SELECT device FROM codex_sessions WHERE conversation=?1",
+            "SELECT device FROM codex_sessions WHERE conversation=?1
+             UNION ALL SELECT target FROM (SELECT target FROM jobs WHERE conversation=?1 AND provider='codex' ORDER BY created,id LIMIT 1)
+             LIMIT 1",
             [conversation],
             |r| r.get(0),
         )
@@ -45,7 +49,7 @@ pub(crate) fn attach(
     if let Some(p) = project
         && let Some(prompt) = body["prompt"].as_str()
     {
-        crate::dot::learn(db, p, prompt)?;
+        crate::dot::learn(db, p, prompt, "")?;
     }
     if kind == "research" {
         let project = project.ok_or_else(|| Problem::bad("请在项目中交办设备研究任务。"))?;
@@ -74,22 +78,37 @@ pub(crate) fn attach(
                 material.as_ref().map(|v| v.1)
             ],
         )?;
-    } else if provider == "codex"
-        && let Some(session) = body
-            .get("session")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    {
-        let session = identifier(session)?;
-        let conflict:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM codex_sessions c JOIN jobs j ON j.id=?1 WHERE c.session=?2 AND (c.conversation<>j.conversation OR c.device<>j.target))",params![job,session],|r|r.get(0))?;
-        if conflict {
-            return Err(Problem::conflict("此设备会话已经关联其他对话。"));
+    } else if provider == "codex" {
+        let session = match &body["session"] {
+            Value::Null => None,
+            Value::String(value) if value.is_empty() => None,
+            value => Some(uuid(value)?),
+        };
+        if let Some(session) = session {
+            let (conversation, target): (String, String) = db.query_row(
+                "SELECT conversation,target FROM jobs WHERE id=?1",
+                [job],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            bind_session(db, &conversation, &target, &session)?;
         }
-        db.execute(
-            "INSERT INTO research_jobs(job,operation,session) VALUES(?1,'codex',?2)",
-            params![job, session],
-        )?;
     }
+    Ok(())
+}
+
+fn bind_session(db: &Connection, conversation: &str, target: &str, session: &str) -> Result<()> {
+    let conflict: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE (conversation=?1 AND (device<>?2 OR session<>?3))
+         OR (device=?2 AND session=?3 AND conversation<>?1))",
+        params![conversation,target,session], |row| row.get(0),
+    )?;
+    if conflict {
+        return Err(Problem::conflict("设备会话与工作台原对话的关联不一致。"));
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO codex_sessions VALUES(?1,?2,?3)",
+        params![conversation, target, session],
+    )?;
     Ok(())
 }
 
@@ -107,31 +126,118 @@ pub(crate) fn session_for_job(db: &Connection, job: &str) -> Result<Value> {
     Ok(json!(session))
 }
 
-pub(crate) fn input(store: &Store, db: &Connection, job: &str) -> Result<Value> {
-    let (op,project,material,rev):(String,String,Option<String>,Option<i64>)=db.query_row(
-        "SELECT r.operation,j.project,r.material,r.revision FROM research_jobs r JOIN jobs j ON j.id=r.job WHERE r.job=?1",
-        [job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-    let mut result = json!({"operation":op});
-    if let (Some(material), Some(rev)) = (material, rev) {
-        let file = project_history::version(store, db, &project, &material, rev)?;
-        let sha: String = db.query_row(
-            "SELECT sha FROM material_versions WHERE material=?1 AND revision=?2",
-            params![material, rev],
-            |r| r.get(0),
-        )?;
-        if file.length > crate::validate::MAX_INPUT as u64 {
-            return Err(Problem::bad("此版本超出当前设备输入大小上限。"));
+struct InputVersion {
+    material: String,
+    revision: i64,
+    name: String,
+    sha: String,
+    bytes: u64,
+}
+
+fn input_version(db: &Connection, project: &str, job: &str) -> Result<Option<InputVersion>> {
+    let selected = db.query_row(
+        "SELECT material,revision FROM research_jobs WHERE job=?1",
+        [job],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+            ))
+        },
+    )?;
+    let (Some(material), Some(revision)) = selected else {
+        return Ok(None);
+    };
+    let (name, sha, bytes) = db.query_row(
+        "SELECT v.name,v.sha,v.bytes FROM material_versions v JOIN materials m ON m.id=v.material AND m.project=v.project
+         WHERE v.material=?1 AND v.revision=?2 AND v.project=?3 AND m.status='active'",
+        params![material, revision, project],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get::<_,i64>(2)?)),
+    ).optional()?.ok_or_else(|| Problem::missing("当前项目无法使用所选输入版本。"))?;
+    let bytes = u64::try_from(bytes).map_err(Problem::internal)?;
+    Ok(Some(InputVersion {
+        material,
+        revision,
+        name,
+        sha,
+        bytes,
+    }))
+}
+
+fn serve_input(
+    store: &Store,
+    db: &Connection,
+    project: &str,
+    job: &str,
+    input: &InputVersion,
+) -> Result<Artifact> {
+    let file = project_history::version(store, db, project, &input.material, input.revision)?;
+    if file.length != input.bytes {
+        return Err(Problem::conflict("输入原件与所选版本的长度不一致。"));
+    }
+    library::record_read(
+        db,
+        job,
+        &input.material,
+        &input.name,
+        &input.sha,
+        input.revision,
+    )?;
+    Ok(file)
+}
+
+pub(crate) fn input(store: &Store, db: &Connection, job: &str, streamed: bool) -> Result<Value> {
+    let (op,project):(String,String)=db.query_row(
+        "SELECT r.operation,j.project FROM research_jobs r JOIN jobs j ON j.id=r.job WHERE r.job=?1",
+        [job],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let mut result = json!({"operation":op,"streamed":streamed});
+    if let Some(input) = input_version(db, &project, job)? {
+        if input.bytes > crate::validate::MAX_MATERIAL
+            || (!streamed && input.bytes > crate::validate::MAX_INPUT as u64)
+        {
+            return Err(Problem::bad("此版本超出当前执行端支持的输入大小。"));
         }
-        result["input"] = json!({"name":file.name,"material":material,"revision":rev,"sha":sha,"data":file.blob.encode()?});
-        db.execute(
-            "INSERT OR IGNORE INTO material_reads(job,material,name,sha) VALUES(?1,?2,?3,?4)",
-            params![job, material, file.name, sha],
-        )?;
+        let mut info = json!({"name":input.name,"material":input.material,"revision":input.revision,"sha":input.sha,"bytes":input.bytes});
+        if !streamed {
+            let file = serve_input(store, db, &project, job, &input)?;
+            info["data"] = json!(file.blob.encode()?);
+        }
+        result["input"] = info;
     }
     Ok(result)
 }
 
-pub(crate) fn complete(store: &Store, db: &Connection, id: &str, body: &Value) -> Result<()> {
+pub(crate) fn leased_input(
+    store: &Store,
+    db: &mut Connection,
+    device: &Device,
+    body: &Value,
+) -> Result<Artifact> {
+    let tx = write_transaction(db)?;
+    device.authenticate(&tx)?;
+    let job = jobs::live_job(&tx, device, body)?;
+    let project = job
+        .project
+        .as_deref()
+        .filter(|_| job.kind == "research")
+        .ok_or_else(|| Problem::forbidden("当前任务无权读取科研输入。"))?;
+    let input = input_version(&tx, project, &job.id)?
+        .ok_or_else(|| Problem::missing("任务没有指定输入资料。"))?;
+    if input.bytes > crate::validate::MAX_MATERIAL {
+        return Err(Problem::bad("输入原件超出大小限制。"));
+    }
+    let artifact = serve_input(store, &tx, project, &job.id, &input)?;
+    tx.commit()?;
+    Ok(artifact)
+}
+
+pub(crate) fn complete(
+    store: &Store,
+    db: &Connection,
+    id: &str,
+    body: &Value,
+    succeeded: bool,
+) -> Result<()> {
     let (kind, provider, target, project, conversation): (
         String,
         String,
@@ -147,15 +253,7 @@ pub(crate) fn complete(store: &Store, db: &Connection, id: &str, body: &Value) -
         && let Some(session) = body.get("session").and_then(Value::as_str)
     {
         let session = identifier(session)?;
-        let ok:bool=db.query_row("SELECT NOT EXISTS(SELECT 1 FROM codex_sessions WHERE (conversation=?1 AND (device<>?2 OR session<>?3)) OR (device=?2 AND session=?3 AND conversation<>?1))",
-            params![conversation,target,session],|r|r.get(0))?;
-        if !ok {
-            return Err(Problem::conflict("回传会话与项目原会话不一致。"));
-        }
-        db.execute(
-            "INSERT OR IGNORE INTO codex_sessions VALUES(?1,?2,?3)",
-            params![conversation, target, session],
-        )?;
+        bind_session(db, &conversation, &target, &session)?;
         let workspace = crate::validate::optional_text(body, "workspace", 1200)?;
         let revision = crate::validate::optional_text(body, "workspace_revision", 128)?;
         db.execute(
@@ -163,7 +261,7 @@ pub(crate) fn complete(store: &Store, db: &Connection, id: &str, body: &Value) -
             params![id, session, workspace, revision],
         )?;
     }
-    if kind == "research" {
+    if kind == "research" && succeeded {
         let project = project.ok_or_else(|| Problem::bad("科研任务缺少项目。"))?;
         if let Some(text) = body["message"].as_str() {
             crate::dot::evidence(
@@ -176,13 +274,29 @@ pub(crate) fn complete(store: &Store, db: &Connection, id: &str, body: &Value) -
                     sha: &crate::auth::digest(text.as_bytes()),
                     text,
                     url: &format!("job:{id}"),
+                    revision: None,
                 },
             )?;
         }
         let output = &body["output"];
         let name = library::filename(&output["name"])?;
-        let data = crate::validate::decode(&output["data"], crate::validate::MAX_INPUT)?;
-        library::job_output(store, db, &project, id, name, &data, &target)?;
+        if output["data"].is_null() {
+            let (sha, bytes) = db
+                .query_row(
+                    "SELECT sha,bytes FROM staged_job_outputs WHERE job=?1",
+                    [id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| Problem::conflict("设备产物原件尚未上传。"))?;
+            if output["sha"].as_str() != Some(&sha) || output["bytes"].as_i64() != Some(bytes) {
+                return Err(Problem::conflict("设备产物摘要或长度与已上传内容不一致。"));
+            }
+            library::streamed_job_output(store, db, &project, id, name, &target, (&sha, bytes))?;
+        } else {
+            let data = crate::validate::decode(&output["data"], crate::validate::MAX_INPUT)?;
+            library::job_output(store, db, &project, id, name, &data, &target)?;
+        }
     }
     Ok(())
 }

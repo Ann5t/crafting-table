@@ -17,8 +17,8 @@ use crate::{
     auth::{self, Device},
     dot,
     error::{Problem, Result},
-    jobs::Artifact,
-    storage::{StagedBlob, Store, now, select, write_transaction},
+    jobs::{self, Artifact},
+    storage::{Blob, StagedBlob, Store, now, select, write_transaction},
     validate::{MAX_INPUT, bounded, decode, identifier, optional_text, uuid},
 };
 
@@ -39,7 +39,7 @@ pub(crate) fn filename(value: &Value) -> Result<&str> {
     Ok(name)
 }
 
-fn extract_text(name: &str, data: &[u8]) -> String {
+pub(crate) fn extract_text(name: &str, data: &[u8]) -> String {
     let extension = Path::new(name)
         .extension()
         .and_then(|suffix| suffix.to_str())
@@ -381,6 +381,7 @@ fn replace(
         material.name,
         &sha,
         extracted,
+        base + 1,
     )?;
     Ok(
         json!({"id":material.id,"name":material.name,"revision":base+1,"sha":sha,"bytes":bytes,"status":"active"}),
@@ -405,6 +406,49 @@ pub(crate) fn job_output(
         actor,
     };
     put(store, db, &material, store.stage(data)?, &contents)?;
+    db.execute(
+        "INSERT INTO job_outputs(job,material) VALUES(?1,?2)",
+        params![job, id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn streamed_job_output(
+    store: &Store,
+    db: &Connection,
+    project: &str,
+    job: &str,
+    name: &str,
+    actor: &str,
+    original: (&str, i64),
+) -> Result<()> {
+    let (sha, bytes) = original;
+    let id = Uuid::new_v4().to_string();
+    let missing = || Problem::conflict("回传的产物原件与已上传内容不一致。");
+    let Some(Blob::Disk(file)) = store.blob(Some(sha), None)? else {
+        return Err(missing());
+    };
+    let size = u64::try_from(bytes).map_err(Problem::internal)?;
+    if file.metadata()?.len() != size {
+        return Err(missing());
+    }
+    let extracted = if size <= MAX_INPUT as u64 {
+        let mut data = Vec::new();
+        file.take(MAX_INPUT as u64 + 1).read_to_end(&mut data)?;
+        if data.len() as u64 != size {
+            return Err(missing());
+        }
+        extract_text(name, &data)
+    } else {
+        String::new()
+    };
+    let material = NewMaterial {
+        id: &id,
+        project,
+        name,
+        actor,
+    };
+    insert_material(db, &material, sha, bytes, &extracted)?;
     db.execute(
         "INSERT INTO job_outputs(job,material) VALUES(?1,?2)",
         params![job, id],
@@ -451,30 +495,41 @@ fn put(
     if !existing_material(db, material, &blob.sha)? {
         let bytes = i64::try_from(blob.length).map_err(Problem::internal)?;
         let digest = store.publish(blob)?;
-        db.execute(
-            "INSERT INTO materials(id,project,original_name,name,sha,bytes,extracted,actor,created)
-            VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8)",
-            params![
-                material.id,
-                material.project,
-                material.name,
-                digest,
-                bytes,
-                extracted,
-                material.actor,
-                now()
-            ],
-        )?;
-        dot::index_material(
-            db,
-            material.project,
-            material.id,
-            material.name,
-            &digest,
-            extracted,
-        )?;
+        insert_material(db, material, &digest, bytes, extracted)?;
     }
     Ok(material.receipt())
+}
+
+fn insert_material(
+    db: &Connection,
+    material: &NewMaterial<'_>,
+    digest: &str,
+    bytes: i64,
+    extracted: &str,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO materials(id,project,original_name,name,sha,bytes,extracted,actor,created)
+            VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8)",
+        params![
+            material.id,
+            material.project,
+            material.name,
+            digest,
+            bytes,
+            extracted,
+            material.actor,
+            now()
+        ],
+    )?;
+    dot::index_material(
+        db,
+        material.project,
+        material.id,
+        material.name,
+        digest,
+        extracted,
+        1,
+    )
 }
 
 fn modify(
@@ -558,30 +613,11 @@ struct Grant {
 
 fn job_grant(db: &Connection, device: &Device, body: &Value) -> Result<Grant> {
     let no_access = || Problem::forbidden("当前任务没有该项目的资料权限。");
-    let job = uuid(&body["id"]).map_err(|_| no_access())?;
-    let lease = body["lease"].as_str().ok_or_else(no_access)?;
-    let (project, manage, saved) = db
-        .query_row(
-            "SELECT project,manage_files,lease FROM jobs
-        WHERE id=?1 AND target=?2 AND status='running' AND project IS NOT NULL",
-            params![job, device.id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()?
-        .ok_or_else(no_access)?;
-    if !auth::equal(saved.as_bytes(), lease.as_bytes()) {
-        return Err(no_access());
-    }
+    let job = jobs::live_job(db, device, body)?;
     Ok(Grant {
-        job,
-        project,
-        manage,
+        job: job.id,
+        project: job.project.ok_or_else(no_access)?,
+        manage: job.manage_files,
     })
 }
 
@@ -638,8 +674,8 @@ fn find(db: &Connection, project: &str, args: &Value) -> Result<Value> {
 
 fn read(db: &Connection, grant: &Grant, args: &Value) -> Result<Value> {
     let id = uuid(&args["id"])?;
-    let (name, sha, extracted) = db.query_row("SELECT name,sha,extracted FROM materials WHERE id=?1 AND project=?2 AND status='active'",
-        params![id,grant.project], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+    let (name, sha, extracted, revision) = db.query_row("SELECT name,sha,extracted,revision FROM materials WHERE id=?1 AND project=?2 AND status='active'",
+        params![id,grant.project], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_,i64>(3)?)))
         .optional()?.ok_or_else(|| Problem::missing("本项目中找不到这份可读资料。"))?;
     let mut start = usize::try_from(offset(args)?).map_err(|_| Problem::bad("起始位置无效。"))?;
     let query = optional_text(args, "query", 200)?;
@@ -659,11 +695,28 @@ fn read(db: &Connection, grant: &Grant, args: &Value) -> Result<Value> {
     let mut slice = extracted.chars().skip(start);
     let text: String = slice.by_ref().take(5000).collect();
     if !text.is_empty() {
-        db.execute("INSERT INTO material_reads(job,material,name,sha) VALUES (?1,?2,?3,?4) ON CONFLICT(job,material,sha) DO NOTHING",
-            params![grant.job,id,name,sha])?;
+        record_read(db, &grant.job, &id, &name, &sha, revision)?;
     }
     let next = slice.next().map(|_| start + text.chars().count());
-    Ok(json!({"name":name,"sha":sha,"text":text,"offset":start,"next_offset":next}))
+    Ok(
+        json!({"name":name,"sha":sha,"revision":revision,"text":text,"offset":start,"next_offset":next}),
+    )
+}
+
+pub(crate) fn record_read(
+    db: &Connection,
+    job: &str,
+    material: &str,
+    name: &str,
+    sha: &str,
+    revision: i64,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO material_reads(job,material,name,sha,revision) VALUES (?1,?2,?3,?4,?5)
+        ON CONFLICT(job,material,sha,revision) DO NOTHING",
+        params![job, material, name, sha, revision],
+    )?;
+    Ok(())
 }
 
 fn write_tool(

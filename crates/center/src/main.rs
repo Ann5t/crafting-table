@@ -6,9 +6,11 @@ mod error;
 mod jobs;
 mod library;
 mod project_history;
+mod references;
 mod research;
 mod search;
 mod storage;
+mod synchronization;
 mod validate;
 mod vault;
 
