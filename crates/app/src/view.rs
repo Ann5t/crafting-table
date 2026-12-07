@@ -3,8 +3,8 @@ use crate::api::{
     Source, State,
 };
 use crate::{
-    Action, ActivityItem, CitationItem, DeviceGrant, DocumentItem, Entry, EvidenceItem, LeadItem,
-    MainWindow, SearchItem, TimelineItem,
+    Action, ActivityItem, CitationItem, DocumentItem, Entry, EvidenceItem, LeadItem, MainWindow,
+    SearchItem, TimelineItem,
 };
 use reqwest::Url;
 use slint::{ModelRc, VecModel};
@@ -26,7 +26,10 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
     ui.set_timeline_available(state.supports("project_timeline"));
     ui.set_sources_available(state.supports("dot_sources"));
     ui.set_research_available(state.supports("research"));
-    ui.set_assign_available(state.supports("conversation_project"));
+    ui.set_assign_available(
+        state.supports("conversation_move")
+            || (project_id.is_empty() && state.supports("conversation_project")),
+    );
     ui.set_attachments_available(state.supports("chat_attachments"));
     ui.set_project_labels(rows(
         state
@@ -70,28 +73,49 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
             .collect(),
     ));
 
-    let jobs: Vec<_> = state
-        .jobs
+    let placements: HashMap<_, _> = stored
         .iter()
-        .filter(|job| job.project.as_deref().unwrap_or("") == project_id)
+        .map(|thread| {
+            (
+                thread.id.as_str(),
+                thread.project.as_deref().unwrap_or_default(),
+            )
+        })
         .collect();
-    let titles: HashMap<_, _> = jobs
+    let titles: HashMap<_, _> = state
+        .jobs
         .iter()
         .map(|job| (job.conversation.as_str(), job.prompt.as_str()))
         .collect();
     let mut displayed = HashSet::new();
-    ui.set_threads(rows(
-        jobs.iter()
-            .filter(|job| job.archived == ui.get_history_archived())
-            .filter_map(|job| {
-                let id = job.conversation.as_str();
-                displayed.insert(id).then(|| Entry {
-                    id: id.into(),
-                    label: title(titles.get(id).copied().unwrap_or(&job.prompt)).into(),
-                })
-            })
-            .collect(),
-    ));
+    let mut threads = Vec::new();
+    let mut independent = Vec::new();
+    let archived = ui.get_history_archived();
+    for job in &state.jobs {
+        let id = job.conversation.as_str();
+        let placement = placements
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| job.project.as_deref().unwrap_or_default());
+        if job.archived != archived
+            || (placement != project_id && !placement.is_empty())
+            || !displayed.insert(id)
+        {
+            continue;
+        }
+        let row = Entry {
+            id: id.into(),
+            label: title(titles.get(id).copied().unwrap_or(&job.prompt)).into(),
+        };
+        if placement.is_empty() {
+            independent.push(row.clone());
+        }
+        if placement == project_id {
+            threads.push(row);
+        }
+    }
+    ui.set_threads(rows(threads));
+    ui.set_independent_threads(rows(independent));
     ui.set_conversation_name(
         titles
             .get(conversation)
@@ -105,14 +129,14 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
         .map(|material| (material.id.as_str(), material))
         .collect();
     let focused_job = ui.get_focused_job();
-    let visible_jobs: Vec<_> = jobs
+    let visible_jobs: Vec<_> = state
+        .jobs
         .iter()
         .rev()
         .filter(|job| {
             job.conversation == conversation
                 && (focused_job.is_empty() || focused_job == job.id.as_str())
         })
-        .copied()
         .collect();
     ui.set_turns(rows(
         visible_jobs
@@ -121,7 +145,16 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
             .collect(),
     ));
     ui.set_evidence(rows(evidence(state, &visible_jobs, &available)));
-    ui.set_tasks(rows(jobs.iter().map(|job| summary(state, job)).collect()));
+    ui.set_tasks(rows(
+        state
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.project.as_deref().unwrap_or_default() == project_id && job.archived == archived
+            })
+            .map(|job| summary(state, job))
+            .collect(),
+    ));
     render_materials(ui, state, project_id);
     render_leads(ui, state, project_id);
 }
@@ -319,21 +352,6 @@ pub(crate) fn render_materials(ui: &MainWindow, state: &State, project_id: &str)
     ));
 }
 
-pub(crate) fn render_options(ui: &MainWindow, state: &State, targets: &[String]) {
-    ui.set_target_labels(device_options(state, targets));
-    let default = provider_name(&state.default);
-    let default = if default.is_empty() {
-        "默认连接".into()
-    } else {
-        format!("默认 · {default}").into()
-    };
-    let mut choices = vec![default, "DeepSeek API".into(), "MiniMax API".into()];
-    if state.has_codex() {
-        choices.push("Codex".into());
-    }
-    ui.set_provider_labels(rows(choices));
-}
-
 pub(crate) fn device_options(state: &State, targets: &[String]) -> ModelRc<slint::SharedString> {
     let mut labels = vec!["自动选择".into()];
     labels.extend(
@@ -356,7 +374,7 @@ fn device_label(device: &Device) -> String {
 pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: &str) {
     let mut choices = vec!["DeepSeek API".into(), "MiniMax API".into()];
     if state.has_codex() {
-        choices.push("Codex".into());
+        choices.push("Codex 订阅".into());
     }
     ui.set_model_settings_labels(rows(choices));
     let connection = state
@@ -378,26 +396,16 @@ pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: 
         } else {
             format!("可用执行设备 · {}", online.join("、"))
         }
+    } else if configured && state.supports("model_catalog") {
+        "中心已保存 API 密钥。已配对的执行设备可以按任务使用。".to_owned()
     } else if configured {
-        "中心已配置 API 密钥。".to_owned()
+        "中心已保存 API 密钥。此中心版本仍使用原有设备授权。".to_owned()
     } else if connection.is_some() {
         "中心尚未保存此连接的 API 密钥。".to_owned()
     } else {
         "此中心版本使用执行节点配置的凭据。".to_owned()
     };
     ui.set_model_status(status.into());
-    ui.set_model_devices(rows(
-        state
-            .devices
-            .iter()
-            .filter(|_| configured)
-            .map(|device| DeviceGrant {
-                id: device.id.as_str().into(),
-                label: device_label(device).into(),
-                granted: connection.is_some_and(|item| item.devices.contains(&device.id)),
-            })
-            .collect(),
-    ));
 }
 
 pub(crate) fn render_history(ui: &MainWindow, history: &MaterialHistory) {
@@ -556,7 +564,7 @@ fn device_name(id: &str) -> &str {
     if id == "center" { "中心" } else { id }
 }
 
-fn provider_name(id: &str) -> &str {
+pub(crate) fn provider_name(id: &str) -> &str {
     match id {
         "deepseek" => "DeepSeek",
         "minimax" => "MiniMax",

@@ -98,7 +98,7 @@ pub fn chat(job: &Value, remote: &NodeClient) -> Result<Value> {
             Err(_) => {
                 return Ok(receipt.failure(
                     "credential",
-                    "无法取得已授权的模型连接，请核对设备授权与任务状态。",
+                    "无法取得中心模型连接，请核对密钥设置与任务状态。",
                 ));
             }
         }
@@ -138,7 +138,10 @@ struct Grant {
 }
 
 fn managed_key(job: &Value, remote: &NodeClient, provider: &str) -> Result<Zeroizing<String>> {
-    let response = remote.request("connection", &json!({"id":job["id"],"lease":job["lease"]}))?;
+    let response = remote.request(
+        "connection",
+        &json!({"id":job["id"],"lease":job["lease"],"provider":provider}),
+    )?;
     let grant: Grant = net::read_secret_json(response)?;
     ensure!(
         grant.provider == provider,

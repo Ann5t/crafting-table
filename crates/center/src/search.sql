@@ -1,9 +1,11 @@
 WITH candidates AS (
-    SELECT 'chat' AS kind,j.id,j.project,j.conversation,j.prompt AS title,
+    SELECT 'chat' AS kind,j.id,CASE WHEN p.id IS NULL THEN j.project ELSE p.project END AS project,
+           j.conversation,j.prompt AS title,
            CASE WHEN j.filename IS NULL THEN j.message ELSE j.message || char(10) || j.filename || char(10) || j.input_text END AS contents,
            NULL AS material,j.input_sha AS sha,(a.id IS NOT NULL) AS archived,j.created,NULL AS revision
     FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
-    WHERE (?2 IS NULL OR j.project=?2)
+    LEFT JOIN conversation_projects p ON p.id=j.conversation
+    WHERE (?2 IS NULL OR CASE WHEN p.id IS NULL THEN j.project ELSE p.project END=?2)
     UNION ALL
     SELECT 'material',m.id,m.project,NULL,m.name,m.extracted,m.id,m.sha,0,m.created,m.revision
     FROM materials m WHERE m.status='active' AND (?2 IS NULL OR m.project=?2)
@@ -12,10 +14,13 @@ WITH candidates AS (
     FROM dot_notices n JOIN project_watches w ON w.id=n.watch
     WHERE ?2 IS NULL OR w.project=?2
     UNION ALL
-    SELECT 'artifact',j.id,j.project,j.conversation,coalesce(j.filename,j.prompt),j.message,NULL,j.result_sha256,
+    SELECT 'artifact',j.id,CASE WHEN p.id IS NULL THEN j.project ELSE p.project END,
+           j.conversation,coalesce(j.filename,j.prompt),j.message,NULL,j.result_sha256,
            (a.id IS NOT NULL),coalesce(j.touched,j.created),NULL
     FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
-    WHERE j.kind='pdf' AND j.status='done' AND j.pages>0 AND (?2 IS NULL OR j.project=?2)
+    LEFT JOIN conversation_projects p ON p.id=j.conversation
+    WHERE j.kind='pdf' AND j.status='done' AND j.pages>0
+      AND (?2 IS NULL OR CASE WHEN p.id IS NULL THEN j.project ELSE p.project END=?2)
     UNION ALL
     SELECT 'decision',id,project,NULL,title,detail,NULL,NULL,0,created,NULL
     FROM project_notes WHERE ?2 IS NULL OR project=?2

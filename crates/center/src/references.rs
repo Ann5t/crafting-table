@@ -12,6 +12,7 @@ use crate::{
 
 const MAX_REFERENCES: usize = 8;
 const MAX_EXCERPT: usize = 600;
+const MAX_ARCHIVE_REFERENCES: usize = 3;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Reference {
@@ -23,6 +24,8 @@ pub(crate) struct Reference {
     excerpt: String,
     revision: Option<i64>,
     sha: Option<String>,
+    #[serde(default)]
+    automatic: bool,
 }
 
 struct Source {
@@ -60,15 +63,18 @@ pub(crate) fn capture(db: &Connection, job: &str, input: &Value) -> Result<()> {
         let kind = bounded(&entry["kind"], 16, false)?;
         let source = match kind {
             "chat" => db.query_row(
-                "SELECT project,conversation,prompt,
-                 CASE WHEN filename IS NULL THEN message ELSE message || char(10) || filename || char(10) || input_text END,
-                 NULL,input_sha FROM jobs WHERE id=?1",
+                "SELECT CASE WHEN p.id IS NULL THEN j.project ELSE p.project END,
+                 j.conversation,j.prompt,
+                 CASE WHEN j.filename IS NULL THEN j.message ELSE j.message || char(10) || j.filename || char(10) || j.input_text END,
+                 NULL,j.input_sha FROM jobs j LEFT JOIN conversation_projects p ON p.id=j.conversation WHERE j.id=?1",
                 [&id],
                 Source::read,
             ),
             "artifact" => db.query_row(
-                "SELECT project,conversation,coalesce(filename,prompt),message,NULL,result_sha256
-                 FROM jobs WHERE id=?1 AND kind='pdf' AND status='done' AND pages>0",
+                "SELECT CASE WHEN p.id IS NULL THEN j.project ELSE p.project END,
+                 j.conversation,coalesce(j.filename,j.prompt),j.message,NULL,j.result_sha256
+                 FROM jobs j LEFT JOIN conversation_projects p ON p.id=j.conversation
+                 WHERE j.id=?1 AND j.kind='pdf' AND j.status='done' AND j.pages>0",
                 [&id],
                 Source::read,
             ),
@@ -122,11 +128,111 @@ pub(crate) fn capture(db: &Connection, job: &str, input: &Value) -> Result<()> {
             excerpt,
             revision: source.revision,
             sha: source.sha,
+            automatic: false,
         };
-        db.execute(
-            "INSERT INTO job_references(job,position,snapshot) VALUES(?1,?2,?3)",
-            params![job, position as u32, serde_json::to_string(&snapshot)?],
-        )?;
+        persist(db, job, position, &snapshot)?;
+    }
+    Ok(())
+}
+
+fn persist(db: &Connection, job: &str, position: usize, reference: &Reference) -> Result<()> {
+    db.execute(
+        "INSERT INTO job_references(job,position,snapshot) VALUES(?1,?2,?3)",
+        params![job, position as u32, serde_json::to_string(reference)?],
+    )?;
+    Ok(())
+}
+
+fn archive_terms(prompt: &str) -> Vec<String> {
+    let prompt = prompt.chars().take(240).collect::<String>().to_lowercase();
+    let mut terms = Vec::new();
+    for word in prompt.split(|character: char| !character.is_alphanumeric()) {
+        let letters: Vec<_> = word.chars().collect();
+        if letters.iter().any(|c| matches!(c, '\u{3400}'..='\u{9fff}')) {
+            if letters.len() < 2 {
+                continue;
+            }
+            for window in letters.windows(letters.len().min(4)) {
+                let term = window.iter().collect();
+                if !terms.contains(&term) {
+                    terms.push(term);
+                }
+                if terms.len() == 24 {
+                    return terms;
+                }
+            }
+        } else if (3..=40).contains(&letters.len())
+            && !matches!(
+                word,
+                "the" | "and" | "this" | "that" | "with" | "for" | "from" | "please"
+            )
+            && !terms.iter().any(|term| term == word)
+        {
+            terms.push(word.to_owned());
+            if terms.len() == 24 {
+                return terms;
+            }
+        }
+    }
+    terms
+}
+
+pub(crate) fn capture_project_archive(
+    db: &Connection,
+    job: &str,
+    project: &str,
+    conversation: &str,
+    prompt: &str,
+    explicit: usize,
+) -> Result<()> {
+    let limit = MAX_REFERENCES
+        .saturating_sub(explicit)
+        .min(MAX_ARCHIVE_REFERENCES);
+    let terms = archive_terms(prompt);
+    if limit == 0 || terms.is_empty() {
+        return Ok(());
+    }
+    // Limit work to the newest archived turns in the current project. Explicit search can page older turns.
+    let matches = select(
+        db,
+        "WITH candidates AS (
+            SELECT j.id,j.conversation,substr(j.prompt,1,2000) AS title,
+                   substr(j.message,1,4000) AS answer,j.created
+            FROM jobs j JOIN conversation_archives a ON a.id=j.conversation
+            LEFT JOIN conversation_projects p ON p.id=j.conversation
+            WHERE j.project=?1 AND (p.id IS NULL OR p.project=?1) AND j.conversation<>?2
+              AND j.status='done' AND j.kind='chat'
+              AND NOT EXISTS (SELECT 1 FROM job_references r WHERE r.job=?4
+                  AND json_extract(r.snapshot,'$.kind')='chat' AND json_extract(r.snapshot,'$.id')=j.id)
+            ORDER BY j.created DESC,j.id DESC LIMIT 128
+        ), ranked AS (
+            SELECT c.id,c.conversation,c.title,c.answer,c.created,
+                   sum(2*(instr(lower(c.title),t.value)>0)+(instr(lower(c.answer),t.value)>0)) AS score,
+                   min(nullif(instr(lower(c.answer),t.value),0)) AS answer_at,
+                   min(nullif(instr(lower(c.title),t.value),0)) AS title_at
+            FROM candidates c CROSS JOIN json_each(?3) t GROUP BY c.id
+        )
+        SELECT id,conversation,substr(title,1,200),
+               CASE WHEN length(trim(answer))=0 THEN substr(title,max(1,coalesce(title_at,1)-60),400)
+                    ELSE substr(answer,max(1,coalesce(answer_at,1)-60),400) END
+        FROM ranked WHERE score>0 ORDER BY score DESC,created DESC,id LIMIT ?5",
+        &[&project, &conversation, &serde_json::to_string(&terms)?, &job, &(limit as u32)],
+        |row| {
+            Ok(Reference {
+                kind: "chat".to_owned(),
+                id: row.get(0)?,
+                project: Some(project.to_owned()),
+                conversation: Some(row.get(1)?),
+                title: row.get(2)?,
+                excerpt: row.get(3)?,
+                revision: None,
+                sha: None,
+                automatic: true,
+            })
+        },
+    )?;
+    for (offset, reference) in matches.iter().enumerate() {
+        persist(db, job, explicit + offset, reference)?;
     }
     Ok(())
 }
@@ -163,10 +269,15 @@ pub(crate) fn append_prompt(prompt: &mut String, references: &[Reference]) {
     use std::fmt::Write as _;
 
     if !references.is_empty() {
-        prompt.push_str("\n\n用户引用的工作记录（参考资料）：");
+        prompt.push_str("\n\n工作记录（仅供参考）：");
     }
     for (index, reference) in references.iter().enumerate() {
-        let _ = write!(prompt, "\n[{}] {}", index + 1, reference.title);
+        let source = if reference.automatic {
+            "项目归档 · "
+        } else {
+            ""
+        };
+        let _ = write!(prompt, "\n[{}] {source}{}", index + 1, reference.title);
         if let Some(revision) = reference.revision {
             let _ = write!(prompt, " v{revision}");
         }

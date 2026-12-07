@@ -27,7 +27,7 @@ use crate::{
     dot,
     error::{Problem, Result},
     jobs::{self, Artifact},
-    library, research,
+    library, model_catalog, research,
     search::{self, Criteria},
     storage::{Blob, StagedBlob, Store},
     synchronization,
@@ -104,6 +104,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
                 .delete(delete_connection)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route("/api/connections/{provider}/models", get(list_models))
         .route(
             "/api/jobs/{job}/retry",
             post(retry_task).layer(DefaultBodyLimit::max(SMALL_JSON)),
@@ -294,6 +295,13 @@ async fn delete_connection(
         .run(move |store, db| vault::edit(store, db, &provider, None))
         .await
         .map(Json)
+}
+
+async fn list_models(
+    State(app): State<App>,
+    Path(provider): Path<String>,
+) -> Result<Json<model_catalog::Catalog>> {
+    model_catalog::list(&app.store, provider).await.map(Json)
 }
 
 async fn node_connection(

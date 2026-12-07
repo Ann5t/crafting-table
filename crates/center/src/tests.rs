@@ -786,6 +786,253 @@ fn historical_search_preserves_scope_source_and_conversation_archive() {
     assert_eq!(state_json(&store, &mut db)["jobs"][0]["archived"], false);
 }
 
+#[test]
+fn conversation_move_keeps_archived_identity_and_original_job_scope() {
+    use crate::project_history::associate;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    let other = record_id();
+    for id in [&project, &other] {
+        library::create_project(&mut db, &json!({"id":id,"name":"测试项目"})).unwrap();
+    }
+    let conversation = record_id();
+    let caps = json!({"caps":["minimax"]});
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":conversation,"target":"worker","kind":"chat","prompt":"先独立讨论"}),
+    )
+    .unwrap();
+    assert_eq!(
+        search::conversation_project(&db, &conversation).unwrap(),
+        Some(None)
+    );
+    let standalone = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({
+            "id":conversation,"lease":standalone["lease"],"message":"独立回复"
+        }),
+    )
+    .unwrap();
+    associate(&mut db, &conversation, &json!({"project":project})).unwrap();
+    let old = record_id();
+    jobs::submit(&store, &mut db, json!({
+        "id":old,"kind":"chat","target":"worker","conversation":conversation,"project":project,
+        "prompt":"测量历史", "attachment":{"name":"旧项目正文.md","data":STANDARD.encode("旧项目附件内容")}
+    })).unwrap();
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(claim["project"], project);
+    assert!(claim["prompt"].as_str().unwrap().contains("旧项目附件内容"));
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({
+            "id":old,"lease":claim["lease"],"message":"旧项目结果"
+        }),
+    )
+    .unwrap();
+    search::archive(&mut db, &conversation, &json!({"archived":true})).unwrap();
+    associate(&mut db, &conversation, &json!({"project":other})).unwrap();
+    let old_scope = search::find(
+        &mut db,
+        search::Criteria {
+            q: "旧项目正文".into(),
+            project: Some(project.clone()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .unwrap();
+    assert!(old_scope["results"].as_array().unwrap().is_empty());
+    let selected = search::find(
+        &mut db,
+        search::Criteria {
+            q: "旧项目正文".into(),
+            project: Some(other.clone()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(selected["results"][0]["conversation"], conversation);
+    assert_eq!(selected["results"][0]["archived"], true);
+    let next = record_id();
+    let mut request = json!({
+        "id":next,"kind":"chat","target":"worker","conversation":conversation,
+        "project":project,"prompt":"继续这个对话"
+    });
+    assert_eq!(
+        jobs::submit(&store, &mut db, request.clone())
+            .unwrap_err()
+            .status
+            .as_u16(),
+        409
+    );
+    request["project"] = json!(other);
+    jobs::submit(&store, &mut db, request).unwrap();
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(claim["project"], other);
+    assert!(claim["context"].as_array().unwrap().is_empty());
+    assert!(!claim.to_string().contains("旧项目"));
+    associate(&mut db, &conversation, &json!({"project":null})).unwrap();
+    let state = state_json(&store, &mut db);
+    assert_eq!(
+        state["conversations"][0],
+        json!({"id":conversation,"project":null,"archived":true})
+    );
+    let job = state["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == old)
+        .unwrap();
+    assert_eq!(job["project"], project);
+    assert_eq!(job["archived"], true);
+    assert_eq!(
+        job["attachment_sha256"],
+        digest("旧项目附件内容".as_bytes())
+    );
+}
+
+#[test]
+fn conversation_archive_references_only_matching_same_project_turns() {
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let scope = record_id();
+    let other = record_id();
+    for id in [&scope, &other] {
+        library::create_project(&mut db, &json!({"id":id,"name":"项目"})).unwrap();
+    }
+    let mut related = None;
+    let caps = json!({"caps":["minimax","codex"]});
+    for (project, moved, archived, prompt, answer) in [
+        (&other, false, true, "月面温控数据", "不应引用外部项目结果"),
+        (
+            &other,
+            true,
+            true,
+            "月面温控数据",
+            "不应引用移入前的项目结果",
+        ),
+        (&scope, false, false, "月面温控数据", "不应把普通聊天当归档"),
+        (&scope, false, true, "传感器标定", "无关关键词"),
+        (&scope, false, true, "月面温控数据", "参考温度为 126 K"),
+    ] {
+        let id = record_id();
+        jobs::submit(
+            &store,
+            &mut db,
+            json!({
+                "id":id,"target":"worker","project":project,"kind":"chat","prompt":prompt
+            }),
+        )
+        .unwrap();
+        let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+        jobs::finish(
+            &store,
+            &mut db,
+            &worker,
+            &json!({
+                "id":id,"lease":claim["lease"],"message":answer
+            }),
+        )
+        .unwrap();
+        if archived {
+            search::archive(&mut db, &id, &json!({"archived":true})).unwrap();
+        }
+        if moved {
+            crate::project_history::associate(&mut db, &id, &json!({"project":scope})).unwrap();
+        }
+        if answer.starts_with("参考") {
+            related = Some(id);
+        }
+    }
+    let id = record_id();
+    let long = "查看月面温控数据";
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({
+            "id":id,"target":"worker","project":scope,"kind":"chat","provider":"codex","prompt":long
+        }),
+    )
+    .unwrap();
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    let prompt = claim["prompt"].as_str().unwrap();
+    assert!(prompt.starts_with(long));
+    assert!(prompt.contains("项目归档"));
+    assert!(prompt.contains("参考温度为 126 K"));
+    assert!(!prompt.contains("不应"));
+    assert!(!prompt.contains("无关关键词"));
+    let references = serde_json::to_value(crate::references::for_job(&db, &id).unwrap()).unwrap();
+    assert_eq!(references.as_array().unwrap().len(), 1);
+    assert_eq!(references[0]["id"], related.unwrap());
+    assert_eq!(references[0]["automatic"], true);
+}
+
+#[test]
+fn conversation_move_retires_codex_binding_after_the_task_finishes() {
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    library::create_project(&mut db, &json!({"id":project,"name":"项目"})).unwrap();
+    let id = record_id();
+    let original_session = record_id();
+    jobs::submit(&store, &mut db, json!({
+        "id":id,"kind":"chat","provider":"codex","target":"worker","prompt":"先独立执行","session":original_session
+    })).unwrap();
+    let move_to = json!({"project":project});
+    assert_eq!(
+        crate::project_history::associate(&mut db, &id, &move_to)
+            .unwrap_err()
+            .status
+            .as_u16(),
+        409
+    );
+    let caps = json!({"caps":["codex"]});
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(claim["session"], original_session);
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({
+            "id":id,"lease":claim["lease"],"message":"已完成","session":original_session
+        }),
+    )
+    .unwrap();
+    crate::project_history::associate(&mut db, &id, &move_to).unwrap();
+    let next = record_id();
+    let mut after = json!({
+        "id":next,"conversation":id,"project":project,"kind":"chat","provider":"codex",
+        "target":"worker","prompt":"现在从项目开始","session":original_session
+    });
+    assert_eq!(
+        jobs::submit(&store, &mut db, after.clone())
+            .unwrap_err()
+            .status
+            .as_u16(),
+        409
+    );
+    after["session"] = json!(null);
+    jobs::submit(&store, &mut db, after).unwrap();
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(claim["id"], next);
+    assert!(claim["session"].is_null());
+    assert!(claim["context"].as_array().unwrap().is_empty());
+    assert_eq!(
+        state_json(&store, &mut db)["jobs"][1]["session"],
+        original_session
+    );
+}
+
 fn state_json(store: &Store, db: &mut rusqlite::Connection) -> serde_json::Value {
     serde_json::to_value(jobs::state(store, db).unwrap()).unwrap()
 }

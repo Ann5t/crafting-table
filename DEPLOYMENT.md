@@ -1,5 +1,11 @@
 # 工作台（Crafting Table）个人部署
 
+## 0.2.3 模型选择与对话整理
+
+阿里云中心、树莓派和 Windows 已升级。升级前备份并校验了中心数据，升级后核对原项目、任务、登录和设备配对。使用中心已配置的 MiniMax 连接取回了供应商实时型号列表。验收时 DeepSeek 连接尚未保存中心密钥，其列表显示官方候选。
+
+在华为手机打开 Codex 并发送测试消息，公网中心自动选择已登录 ChatGPT 的 Windows 执行端。回执记录实际模型 `gpt-6.2-sol` 和 ChatGPT 订阅计费。另一客户端通过同一中心续问，Windows 接续同一个官方会话，手机收到了回复。[验收记录](TEST-PLAN.md#codex-订阅授权)
+
 ## 0.2.2 公网 HTTPS 切换
 
 阿里云成都 ECS 已启用 Let's Encrypt 签发的公网 IP 证书，Caddy 通过 TCP 443 自动续期。公网健康检查和管理凭据通过校验，原项目和任务可读。中心、同机执行端和公网反代均使用 `crafting-table` 服务名。数据迁入 `/var/lib/crafting-table`，沿用原管理凭据、设备配对和备份链。旧工作台服务及其私网 DNS 适配已停用。[公网部署](NETWORK-SETUP.md)

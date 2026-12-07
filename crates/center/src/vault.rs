@@ -115,65 +115,41 @@ impl Vault {
         Ok(())
     }
 
-    pub(crate) fn allows(&self, provider: &str, id: &str, hash: &str) -> bool {
-        self.entries
-            .get(provider)
-            .is_some_and(|entry| entry.allows(id, hash))
+    pub(crate) fn configured(&self, provider: &str) -> bool {
+        self.entries.contains_key(provider)
     }
 
-    pub(crate) fn dispatch(mut self, provider: String, id: &str, hash: &str) -> Option<Dispatch> {
-        let entry = self.entries.remove(&provider)?;
-        entry.allows(id, hash).then_some(Dispatch {
-            provider,
-            key: entry.key,
-        })
+    pub(crate) fn key(mut self, provider: &str) -> Option<Zeroizing<String>> {
+        self.entries.remove(provider).map(|entry| entry.key)
+    }
+
+    pub(crate) fn dispatch(self, provider: String) -> Option<Dispatch> {
+        let key = self.key(&provider)?;
+        Some(Dispatch { provider, key })
     }
 
     pub(crate) fn status(&self, db: &Connection) -> Result<BTreeMap<&'static str, Status>> {
-        let paired = select(db, "SELECT id,hash FROM devices", &[], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        let paired = select(db, "SELECT id FROM devices ORDER BY id", &[], |row| {
+            row.get::<_, String>(0)
         })?;
         Ok(PROVIDERS
             .into_iter()
-            .map(|provider| (provider, self.metadata(provider, &paired)))
+            .map(|provider| {
+                let configured = self.configured(provider);
+                let devices = if configured {
+                    paired.clone()
+                } else {
+                    vec!["center".into()]
+                };
+                (
+                    provider,
+                    Status {
+                        configured,
+                        devices,
+                    },
+                )
+            })
             .collect())
-    }
-
-    fn metadata(&self, provider: &str, paired: &[(String, String)]) -> Status {
-        match self.entries.get(provider) {
-            Some(entry) => {
-                let devices = entry
-                    .devices
-                    .keys()
-                    .filter(|id| {
-                        *id == "center"
-                            || paired
-                                .iter()
-                                .any(|(paired, hash)| paired == *id && entry.allows(id, hash))
-                    })
-                    .cloned()
-                    .collect();
-                Status {
-                    configured: true,
-                    devices,
-                }
-            }
-            None => Status {
-                configured: false,
-                devices: vec!["center".into()],
-            },
-        }
-    }
-}
-
-impl Entry {
-    fn allows(&self, id: &str, hash: &str) -> bool {
-        match self.devices.get(id) {
-            // The reserved center identity also requires local transport in the node middleware.
-            Some(None) => id == "center",
-            Some(Some(bound)) => auth::equal(bound.as_bytes(), hash.as_bytes()),
-            None => false,
-        }
     }
 }
 
@@ -190,34 +166,30 @@ pub(crate) fn edit(
     let path = store.provider_vault();
     let mut vault = Vault::read(path)?;
     if let Some(Edit { key, devices }) = patch {
-        if key.is_none() && devices.is_none() {
-            return Err(Problem::bad("请填写新的模型凭据或选择授权设备。"));
-        }
-        let bindings = devices.map(|list| grants(&tx, list)).transpose()?;
-        if let Some(key) = key {
-            if key.is_empty()
-                || key.len() > 4096
-                || !key.bytes().all(|byte| byte.is_ascii_graphic())
-            {
-                return Err(Problem::bad("模型凭据格式无效。"));
+        let key = key.ok_or_else(|| {
+            if devices.is_some() {
+                Problem::conflict("已配对设备可按任务共用此连接，请更新客户端。")
+            } else {
+                Problem::bad("请填写新的模型凭据。")
             }
-            let devices = bindings.unwrap_or_else(|| {
+        })?;
+        if key.is_empty() || key.len() > 4096 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(Problem::bad("模型凭据格式无效。"));
+        }
+        // Keep the prior format for data written by older centers.
+        let devices = devices
+            .map(|list| grants(&tx, list))
+            .transpose()?
+            .unwrap_or_else(|| {
                 vault
                     .entries
                     .remove(provider)
                     .map(|entry| entry.devices)
                     .unwrap_or_else(|| BTreeMap::from([("center".into(), None)]))
             });
-            vault
-                .entries
-                .insert(provider.to_owned(), Entry { key, devices });
-        } else {
-            let entry = vault
-                .entries
-                .get_mut(provider)
-                .ok_or_else(|| Problem::conflict("请先保存此模型连接的凭据。"))?;
-            entry.devices = bindings.ok_or_else(|| Problem::bad("请选择授权设备。"))?;
-        }
+        vault
+            .entries
+            .insert(provider.to_owned(), Entry { key, devices });
         vault.write(path)?;
     } else if vault.entries.remove(provider).is_some() {
         vault.write(path)?;
@@ -416,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_is_sealed_on_disk_and_rotation_preserves_grants() {
+    fn vault_is_sealed_on_disk_and_rotation_preserves_legacy_data() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(folder.path()).unwrap();
         let mut db = store.connect().unwrap();
@@ -440,59 +412,120 @@ mod tests {
         assert_eq!(status.devices, [node.id.as_str()]);
         assert_ne!(first_seal, fs::read(&path).unwrap());
         let vault = Vault::read(store.provider_vault()).unwrap();
-        let token = vault
-            .dispatch("deepseek".into(), &node.id, &node.hash)
-            .unwrap();
+        let token = vault.dispatch("deepseek".into()).unwrap();
         assert!(token.key.as_str() == SECOND);
         let removed = edit(&store, &mut db, "deepseek", None).unwrap();
         assert!(!removed.configured);
         assert!(
             Vault::read(store.provider_vault())
                 .unwrap()
-                .dispatch("deepseek".into(), &node.id, &node.hash)
+                .dispatch("deepseek".into())
                 .is_none()
         );
     }
 
     #[test]
-    fn grant_is_restricted_to_fresh_leased_provider_and_paired_identity() {
+    fn old_connections_are_shared_only_under_the_paired_devices_live_provider_lease() {
         let folder = tempfile::tempdir().unwrap();
         let store = Store::open(folder.path()).unwrap();
         let mut db = store.connect().unwrap();
         let local = device(&store, "center");
         let other = device(&store, "remote");
+        let legacy = device(&store, "legacy");
         let caps = json!({"caps":[],"managed_connections":true});
         jobs::claim(&store, &mut db, &local, &caps).unwrap();
         jobs::claim(&store, &mut db, &other, &caps).unwrap();
-        let status = patch(&store, &mut db, json!({"key":FIRST}));
-        assert_eq!(status.devices, ["center"]);
+        jobs::claim(&store, &mut db, &legacy, &json!({"caps":[]})).unwrap();
+        patch(&store, &mut db, json!({"key":FIRST,"devices":["center"]}));
+        let vault = Vault::read(store.provider_vault()).unwrap();
+        assert_eq!(vault.entries["deepseek"].devices.len(), 1);
+        assert_eq!(
+            edit(
+                &store,
+                &mut db,
+                "deepseek",
+                Some(serde_json::from_value(json!({"devices":["center"]})).unwrap()),
+            )
+            .err()
+            .unwrap()
+            .status
+            .as_u16(),
+            409
+        );
         let id = Uuid::new_v4().to_string();
         jobs::submit(
             &store,
             &mut db,
-            json!({"id":id,"kind":"chat","provider":"deepseek","prompt":"测试授权"}),
+            json!({"id":id,"kind":"chat","target":"remote","provider":"deepseek","prompt":"测试授权"}),
         )
         .unwrap();
         assert!(
-            jobs::claim(&store, &mut db, &other, &caps)
+            jobs::claim(&store, &mut db, &local, &caps)
                 .unwrap()
                 .is_null()
         );
-        let job = jobs::claim(&store, &mut db, &local, &caps).unwrap();
+        assert!(
+            jobs::claim(&store, &mut db, &other, &json!({"caps":[]}))
+                .unwrap()
+                .is_null()
+        );
+        let job = jobs::claim(&store, &mut db, &other, &caps).unwrap();
         assert_eq!(job["credential_source"], "managed");
         assert!(job["key"].is_null());
-        let packet = json!({"id":id,"lease":job["lease"],"provider":"minimax"});
+        let packet = json!({"id":id,"lease":job["lease"]});
+        for (node, attempt) in [
+            (&local, packet.clone()),
+            (
+                &other,
+                json!({"id":id,"lease":"wrong","provider":"deepseek"}),
+            ),
+            (
+                &other,
+                json!({"id":id,"lease":job["lease"],"provider":"minimax"}),
+            ),
+        ] {
+            assert_eq!(
+                jobs::connection(&store, &mut db, node, &attempt)
+                    .err()
+                    .unwrap()
+                    .status
+                    .as_u16(),
+                403
+            );
+        }
+        let token = jobs::connection(&store, &mut db, &other, &packet).unwrap();
+        assert_eq!(token.provider, "deepseek");
+        assert!(token.key.as_str() == FIRST);
+        store.revoke(&other.id).unwrap();
+        let replaced = device(&store, "remote");
         assert_eq!(
             jobs::connection(&store, &mut db, &other, &packet)
                 .err()
                 .unwrap()
                 .status
                 .as_u16(),
+            401
+        );
+        assert_eq!(
+            jobs::connection(&store, &mut db, &replaced, &packet)
+                .err()
+                .unwrap()
+                .status
+                .as_u16(),
             403
         );
-        let token = jobs::connection(&store, &mut db, &local, &packet).unwrap();
-        assert_eq!(token.provider, "deepseek");
-        assert!(token.key.as_str() == FIRST);
+
+        let id = Uuid::new_v4().to_string();
+        jobs::submit(
+            &store,
+            &mut db,
+            json!({
+                "id":id,"kind":"chat","target":"center","provider":"deepseek","prompt":"测试租约"
+            }),
+        )
+        .unwrap();
+        let job = jobs::claim(&store, &mut db, &local, &caps).unwrap();
+        let packet = json!({"id":id,"lease":job["lease"],"provider":"deepseek"});
         db.execute("UPDATE jobs SET touched=0 WHERE id=?1", [&id])
             .unwrap();
         jobs::pulse(&mut db, &local, &packet).unwrap();
@@ -504,19 +537,5 @@ mod tests {
                 .as_u16(),
             403
         );
-
-        patch(&store, &mut db, json!({"devices":[other.id]}));
-        store.revoke(&other.id).unwrap();
-        let replaced = device(&store, "remote");
-        assert_eq!(
-            jobs::claim(&store, &mut db, &other, &caps)
-                .unwrap_err()
-                .status
-                .as_u16(),
-            401
-        );
-        let vault = Vault::read(store.provider_vault()).unwrap();
-        assert!(!vault.allows("deepseek", &replaced.id, &replaced.hash));
-        assert!(vault.status(&db).unwrap()["deepseek"].devices.is_empty());
     }
 }

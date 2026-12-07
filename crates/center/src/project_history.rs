@@ -1,8 +1,8 @@
 use crate::{
-    dot,
     error::{Problem, Result},
     jobs::Artifact,
-    library,
+    library, research,
+    search::conversation_project,
     storage::{Store, select, write_transaction},
     validate::identifier,
 };
@@ -101,31 +101,25 @@ pub(crate) fn decision(db: &Connection, project: &str, note: &str) -> Result<Val
 
 pub(crate) fn associate(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {
     let id = identifier(conversation)?;
-    let project = super::validate::uuid(&body["project"])?;
+    let project = match body.get("project") {
+        Some(Value::Null) => None,
+        Some(value) => Some(crate::validate::uuid(value)?),
+        None => return Err(Problem::bad("请选择目标项目或独立对话。")),
+    };
     let tx = write_transaction(db)?;
-    library::project_info(&tx, &project)?;
-    let (known, conflict) = tx.query_row(
-        "SELECT count(*),coalesce(max(project IS NOT NULL AND project<>?2),0) FROM jobs WHERE conversation=?1",
-        params![id,project], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,bool>(1)?)),
-    )?;
-    if known == 0 {
-        return Err(Problem::missing("未找到这段对话。"));
+    if let Some(project) = &project {
+        library::project_info(&tx, project)?;
     }
-    if conflict {
-        return Err(Problem::conflict("这段对话已经属于其他项目。"));
-    }
-    let new_prompts = select(
-        &tx,
-        "SELECT prompt FROM jobs WHERE conversation=?1 AND project IS NULL",
-        &[&id],
-        |row| row.get::<_, String>(0),
-    )?;
-    tx.execute(
-        "UPDATE jobs SET project=?1 WHERE conversation=?2 AND project IS NULL",
-        params![project, id],
-    )?;
-    for prompt in new_prompts {
-        dot::learn(&tx, &project, &prompt, "")?;
+    let current =
+        conversation_project(&tx, &id)?.ok_or_else(|| Problem::missing("未找到这段对话。"))?;
+    if current != project {
+        research::retire_conversation_session(&tx, &id)?;
+        // Old jobs keep the project where they ran, including their leases and material history.
+        tx.execute(
+            "INSERT INTO conversation_projects(id,project) VALUES(?1,?2)
+             ON CONFLICT(id) DO UPDATE SET project=excluded.project",
+            params![id, project],
+        )?;
     }
     tx.commit()?;
     Ok(json!({"conversation":id,"project":project}))

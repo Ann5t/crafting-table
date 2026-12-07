@@ -10,7 +10,10 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS pending ON jobs(target,status,created);
 CREATE INDEX IF NOT EXISTS history ON jobs(conversation,created);
+CREATE INDEX IF NOT EXISTS project_history_lookup ON jobs(project,created DESC,id DESC) WHERE status='done';
 CREATE TABLE IF NOT EXISTS conversation_archives (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS conversation_projects (id TEXT PRIMARY KEY, project TEXT);
+CREATE TABLE IF NOT EXISTS retired_codex_sessions (session TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, ai_write INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS materials (
     id TEXT PRIMARY KEY, project TEXT NOT NULL, original_name TEXT NOT NULL, name TEXT NOT NULL,

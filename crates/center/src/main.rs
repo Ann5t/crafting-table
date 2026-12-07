@@ -7,6 +7,7 @@ mod dot;
 mod error;
 mod jobs;
 mod library;
+mod model_catalog;
 mod project_history;
 mod references;
 mod research;

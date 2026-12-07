@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -25,8 +25,9 @@ pub(crate) struct Conversation {
 pub(crate) fn conversations(db: &Connection) -> Result<Vec<Conversation>> {
     select(
         db,
-        "SELECT j.conversation,MIN(j.project),a.id IS NOT NULL FROM jobs j
-        LEFT JOIN conversation_archives a ON a.id=j.conversation GROUP BY j.conversation
+        "SELECT j.conversation,CASE WHEN p.id IS NULL THEN MIN(j.project) ELSE p.project END,
+        a.id IS NOT NULL FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
+        LEFT JOIN conversation_projects p ON p.id=j.conversation GROUP BY j.conversation
         ORDER BY MAX(j.created) DESC,j.conversation",
         &[],
         |row| {
@@ -37,6 +38,21 @@ pub(crate) fn conversations(db: &Connection) -> Result<Vec<Conversation>> {
             })
         },
     )
+}
+
+pub(crate) fn conversation_project(
+    db: &Connection,
+    conversation: &str,
+) -> Result<Option<Option<String>>> {
+    Ok(db
+        .query_row(
+            "SELECT CASE WHEN p.id IS NULL THEN j.project ELSE p.project END
+             FROM jobs j LEFT JOIN conversation_projects p ON p.id=j.conversation
+             WHERE j.conversation=?1 ORDER BY j.created,j.id LIMIT 1",
+            [conversation],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 pub(crate) fn archive(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {

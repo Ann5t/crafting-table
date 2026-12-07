@@ -30,12 +30,39 @@ pub(crate) fn previous_device(db: &Connection, conversation: &str) -> Result<Opt
     Ok(db
         .query_row(
             "SELECT device FROM codex_sessions WHERE conversation=?1
-             UNION ALL SELECT target FROM (SELECT target FROM jobs WHERE conversation=?1 AND provider='codex' ORDER BY created,id LIMIT 1)
+             UNION ALL SELECT target FROM (SELECT target FROM jobs WHERE conversation=?1 AND provider='codex'
+             AND (status IN ('queued','running') OR NOT EXISTS (SELECT 1 FROM conversation_projects WHERE id=?1))
+             ORDER BY created,id LIMIT 1)
              LIMIT 1",
             [conversation],
             |r| r.get(0),
         )
         .optional()?)
+}
+
+pub(crate) fn retire_conversation_session(db: &Connection, conversation: &str) -> Result<()> {
+    let pending: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE conversation=?1 AND provider='codex'
+         AND status NOT IN ('done','error'))",
+        [conversation],
+        |row| row.get(0),
+    )?;
+    if pending {
+        return Err(Problem::conflict("请等这段对话的 Codex 任务完成后再移动。"));
+    }
+    db.execute(
+        "INSERT OR IGNORE INTO retired_codex_sessions(session)
+         SELECT session FROM codex_sessions WHERE conversation=?1
+         UNION SELECT s.session FROM session_receipts s JOIN jobs j ON j.id=s.job WHERE j.conversation=?1
+         UNION SELECT r.session FROM research_jobs r JOIN jobs j ON j.id=r.job
+         WHERE j.conversation=?1 AND j.provider='codex' AND r.session IS NOT NULL",
+        [conversation],
+    )?;
+    db.execute(
+        "DELETE FROM codex_sessions WHERE conversation=?1",
+        [conversation],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn attach(
@@ -99,7 +126,8 @@ pub(crate) fn attach(
 fn bind_session(db: &Connection, conversation: &str, target: &str, session: &str) -> Result<()> {
     let conflict: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM codex_sessions WHERE (conversation=?1 AND (device<>?2 OR session<>?3))
-         OR (device=?2 AND session=?3 AND conversation<>?1))",
+         OR (device=?2 AND session=?3 AND conversation<>?1))
+         OR EXISTS(SELECT 1 FROM retired_codex_sessions WHERE session=?3)",
         params![conversation,target,session], |row| row.get(0),
     )?;
     if conflict {

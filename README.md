@@ -2,11 +2,11 @@
 
 工作台的正式交互入口是 Windows 桌面软件和 Android 应用。一个自有服务端保存对话、模型配置、资料和任务。电脑或边缘设备还可运行执行端，在本机处理并回传结果。
 
-当前 **0.2.2** 统一使用中文名「工作台」和英文名「Crafting Table」。中心升级可保留已有项目和设备配对，Windows 安装器迁移本机资料和登录。Android 新包使用 `dev.craftingtable.desk`，安装后填写原中心的新 HTTPS 地址和管理凭据。Windows 和 Android 客户端共用 Slint 界面，使用系统文件选择器。[个人设备部署](DEPLOYMENT.md) · [产品与设计基线](PRODUCT-BASELINE.md) · [验收记录](TEST-PLAN.md) · [短 PRD](docs/工作台-产品定义-v0.7.docx)
+当前开发版本为 **0.2.3**。中心升级可保留已有项目和设备配对，Windows 安装器沿用本机登录。同一签名的新版 Android 应用可覆盖安装 0.2.2 并保留登录。Windows 和 Android 共用 Slint 界面，使用系统文件选择器。[个人设备部署](DEPLOYMENT.md) · [产品与设计基线](PRODUCT-BASELINE.md) · [验收记录](TEST-PLAN.md) · [短 PRD](docs/工作台-产品定义-v0.7.docx)
 
 ## 安装原生应用
 
-下表是历史 **0.2.1** 安装包。公网 HTTPS 与统一标识使用 **0.2.2** 客户端和 Linux 服务包，构建步骤见[开发与复验](#开发与复验)和[手机构建说明](android/README.md)。
+下表是历史 **0.2.1** 安装包。当前客户端和 Linux 服务包的构建步骤见[开发与复验](#开发与复验)和[手机构建说明](android/README.md)。
 
 | 设备 | 安装包 | 使用方式 |
 |---|---|---|
@@ -19,15 +19,15 @@
 
 **先在 Windows 试用。** 打开开始菜单里的「启动本机测试中心」，保持其窗口运行。打开「工作台」，在「设置」中连接 `http://127.0.0.1:8765`，管理凭据见 `%LOCALAPPDATA%\Crafting Table\center\owner.key`。这个中心的数据会保存在本机。首次登录后可新建项目或直接发起独立对话。
 
-**使用附件。** 在对话里点「添加附件」，用文字说明要做什么。比如选择[两页样本](tests/two-pages.pdf)，写「把附件逐页转成 PNG」，点「发送」。中心会把这类明确的转换指令交给支持 PDF 的执行端，原件和结果都留在同一段对话。也可以选同一个附件，请模型概括内容。执行转换的节点需要 Poppler 中的 `pdfinfo` 和 `pdftoppm`，可以用 `crafting-table-worker --capabilities` 检查 `pdf`。
+**使用附件。** 在对话里点回形针图标，用文字说明要做什么。比如选择[两页样本](tests/two-pages.pdf)，写「把附件逐页转成 PNG」，点「发送」。中心会把这类明确的转换指令交给支持 PDF 的执行端，原件和结果都留在同一段对话。也可以选同一个附件，请模型概括内容。执行转换的节点需要 Poppler 中的 `pdfinfo` 和 `pdftoppm`，可以用 `crafting-table-worker --capabilities` 检查 `pdf`。
 
 **使用自己的云中心。** 在自有服务器上解压 Linux 服务包并运行 `sudo sh ./install-server.sh --with-worker`，再把自己的公网 HTTPS 入口转发到中心。Windows 和 Android 首次打开时填写同一个 HTTPS 地址和管理凭据。各执行设备使用自己的配对文件。[网络准备](NETWORK-SETUP.md) · [Linux 安装与配对](packaging/linux/INSTALL.md)
 
-**选择模型。** 在「设置 → 模型连接」填写 DeepSeek 或 MiniMax 的密钥、设定默认模型，并为已登记的执行端授权。中心加密保存凭据，执行端凭当前任务取用。对话的「任务选项」可为一次请求指定模型和执行位置。云端及设备进程可用 `CRAFTING_TABLE_OUTBOUND_PROXY` 设置自己的公网代理。PDF 转图直接使用 Poppler。
+**选择模型。** 在「设置 → 模型连接」填写 DeepSeek 或 MiniMax 的密钥。设置默认连接时，先选服务商，再从该服务商的型号里选择。型号列表可向已配置的服务商刷新。中心加密保存凭据，已配对的执行端凭当前任务取用。输入框的滑杆图标可为这一次请求选择模型和执行位置。云端及设备进程可用 `CRAFTING_TABLE_OUTBOUND_PROXY` 设置自己的公网代理。PDF 转图直接使用 Poppler。
 
-**连接 Codex 订阅。** 在执行设备安装官方 Codex CLI，并为工作台执行端设置 `CRAFTING_TABLE_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 在「设置 → 模型连接 → Codex 订阅」点「登录 ChatGPT」，在浏览器完成授权后可点「检查登录」。没有桌面的执行设备可在本机运行 `crafting-table-worker codex-login --device-auth` 和 `crafting-table-worker codex-status`。官方 CLI 在执行设备上保存授权。执行端上线后，Android 可在「任务选项」中选择 Codex 和具备相应能力的设备。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth)
+**连接 Codex 订阅。** 在执行设备安装官方 Codex CLI，并为工作台执行端设置 `CRAFTING_TABLE_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 可复用官方 Codex 应用的登录，也可在「设置 → 模型连接 → Codex 订阅」点「登录 ChatGPT」，在浏览器完成后点「检查登录」。没有桌面的执行设备可在本机运行 `crafting-table-worker codex-login --device-auth` 和 `crafting-table-worker codex-status`。授权保存在执行设备。执行端在线时，其他客户端连到同一个工作台中心并选择 Codex 即可交办。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth)
 
-普通对话可附文件，也可归入已有项目。项目「资料」可共享原件、控制 AI 的写入权限和恢复误删文件。「搜索」可引用归档的对话、资料和线索。桌面在对话旁显示来源与产物，手机可在原对话展开查看。Dot 用项目里的关注项复查资料、任务结果和已添加的 RSS／Atom 订阅，给出原文和下一步。
+新对话默认进入「独立对话」，可以从对话菜单移入已有项目。项目「资料」由该项目的所有对话共享，可控制 AI 的写入权限和恢复误删文件。归档的对话从日常列表收起，相关的同项目历史可作为 AI 参考。侧栏「搜索」默认检索全部记录，也可限定当前项目。任务可查看执行位置、进度和结果。Dot 根据项目关注项复查资料、任务结果和已添加的 RSS／Atom 订阅，给出原文和下一步。
 
 ## 开发与复验
 
@@ -38,7 +38,7 @@ cargo build --locked --release -p crafting-table-center -p crafting-table-worker
 python tests/native_e2e.py --center target/release/crafting-table-center.exe --worker target/release/crafting-table-worker.exe
 ```
 
-接续已有 Codex 会话时，在原执行设备用 `crafting-table-worker codex-bind <工作目录> <会话编号>` 登记该会话，再在工作台的「任务选项」填写会话编号。结果保存实际模型、工作目录和 Git 提交摘要。Windows MATLAB 仿真、GPU 计算和树莓派实测按执行端公布的能力分派，所需工具见[技术方案](TECHNICAL-PLAN.md)。
+接续已有 Codex 会话时，在原执行设备用 `crafting-table-worker codex-bind <工作目录> <会话编号>` 登记该会话。然后在「任务选项」选择 Codex，打开「接续 Codex 会话」填写编号。结果保存实际模型、工作目录和 Git 提交摘要。Windows MATLAB 仿真、GPU 计算和树莓派实测按执行端公布的能力分派，所需工具见[技术方案](TECHNICAL-PLAN.md)。
 
 项目资料支持保存旧版本、按 SHA-256 回查输入与产物，以及流式上传和下载最多 256 MiB 的原件。原件可按任务授权流式交给设备并按版本回存。普通对话附件、正文提取和 MATLAB／树莓派特定的结构化输入以 12 MiB 为限。失败或结果待确认的任务可由本人确认重跑，保留与原任务的关联。
 

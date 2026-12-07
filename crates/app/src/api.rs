@@ -48,6 +48,22 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub fn conversation_project(&self, id: &str) -> Option<&str> {
+        if let Some(conversation) = self
+            .conversations
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|conversation| conversation.id == id)
+        {
+            return Some(conversation.project.as_deref().unwrap_or_default());
+        }
+        self.jobs
+            .iter()
+            .find(|job| job.conversation == id)
+            .map(|job| job.project.as_deref().unwrap_or_default())
+    }
+
     pub fn supports(&self, feature: &str) -> bool {
         self.features.iter().any(|item| item == feature)
     }
@@ -124,6 +140,8 @@ impl StatePatch {
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct Conversation {
     pub id: String,
+    #[serde(default)]
+    pub project: Option<String>,
     pub archived: bool,
 }
 
@@ -196,7 +214,7 @@ pub(crate) struct Notice {
     pub next_step: Option<String>,
 }
 
-#[derive(Default, Deserialize, PartialEq)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub(crate) struct Models {
     pub deepseek: String,
@@ -207,8 +225,23 @@ pub(crate) struct Models {
 #[derive(Default, Deserialize, PartialEq)]
 pub(crate) struct ModelConnection {
     pub configured: bool,
-    #[serde(default)]
-    pub devices: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModelCatalog {
+    pub ids: Vec<String>,
+    pub source: String,
+}
+
+impl Models {
+    pub(crate) fn get(&self, provider: &str) -> &str {
+        match provider {
+            "deepseek" => &self.deepseek,
+            "minimax" => &self.minimax,
+            "codex" => &self.codex,
+            _ => "",
+        }
+    }
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -602,22 +635,22 @@ impl Connection {
         decode_preview(&bytes)
     }
 
-    pub fn update_model_connection(
+    pub fn model_catalog(&self, provider: &str) -> Result<ModelCatalog, Error> {
+        self.get(&["api", "connections", provider, "models"])
+    }
+
+    pub fn save_model_connection(
         &self,
         provider: &str,
-        key: Option<&str>,
-        devices: Option<&[String]>,
+        key: &str,
     ) -> Result<ModelConnection, Error> {
         #[derive(Serialize)]
         struct Update<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            key: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            devices: Option<&'a [String]>,
+            key: &'a str,
         }
         let response = self
             .request("POST", &["api", "connections", provider])?
-            .json(&Update { key, devices })
+            .json(&Update { key })
             .send()?;
         read_model_connection(response)
     }
@@ -833,7 +866,7 @@ fn read_model_connection(response: Response) -> Result<ModelConnection, Error> {
         StatusCode::NOT_FOUND => "当前中心无法管理这个模型连接，请检查中心版本。",
         StatusCode::CONFLICT => "模型连接已变化，请同步后重试。",
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
-            "中心未接受这次配置，请核对密钥格式与设备登记状态。"
+            "中心未接受这次配置，请核对密钥格式。"
         }
         _ => "中心未能更新模型连接，请稍后重试。",
     };

@@ -50,13 +50,80 @@ fn login_state(exe: &Path) -> Login {
     }
 }
 
+fn codex_executable() -> Option<PathBuf> {
+    let cli = executable("codex");
+    #[cfg(windows)]
+    let cli = cli.or_else(packaged_codex);
+    cli
+}
+
+#[cfg(windows)]
+fn packaged_codex() -> Option<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr::null_mut};
+    use windows_sys::{
+        Win32::{
+            Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+            Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily},
+        },
+        w,
+    };
+
+    let family = w!("OpenAI.Codex_2p2nqsd0c76g0");
+    let mut count = 0;
+    let mut name_units = 0;
+    // A null-buffer query returns both sizes. The returned names borrow the UTF-16 buffer.
+    let sizes = unsafe {
+        GetPackagesByPackageFamily(family, &mut count, null_mut(), &mut name_units, null_mut())
+    };
+    if sizes != ERROR_INSUFFICIENT_BUFFER || count == 0 || name_units == 0 {
+        return None;
+    }
+    let mut names = vec![null_mut(); count as usize];
+    let mut buffer = vec![0u16; name_units as usize];
+    let result = unsafe {
+        GetPackagesByPackageFamily(
+            family,
+            &mut count,
+            names.as_mut_ptr(),
+            &mut name_units,
+            buffer.as_mut_ptr(),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return None;
+    }
+    names.into_iter().take(count as usize).find_map(|name| {
+        if name.is_null() {
+            return None;
+        }
+        let mut path_units = 0;
+        // The OS returned a null-terminated name in `buffer`. The path size includes its terminator.
+        let size = unsafe { GetPackagePathByFullName(name, &mut path_units, null_mut()) };
+        if size != ERROR_INSUFFICIENT_BUFFER || path_units < 2 {
+            return None;
+        }
+        let mut path = vec![0u16; path_units as usize];
+        let result = unsafe { GetPackagePathByFullName(name, &mut path_units, path.as_mut_ptr()) };
+        if result != ERROR_SUCCESS {
+            return None;
+        }
+        let install = path.split(|&unit| unit == 0).next().unwrap_or_default();
+        let install = PathBuf::from(OsString::from_wide(install));
+        if !install.is_absolute() {
+            return None;
+        }
+        let exe = install.join("app/resources/codex.exe");
+        exe.is_file().then_some(exe)
+    })
+}
+
 pub(crate) fn status() -> Value {
-    let login = executable("codex").map_or(Login::MissingCli, |exe| login_state(&exe));
+    let login = codex_executable().map_or(Login::MissingCli, |exe| login_state(&exe));
     json!({"login":login,"workspace_ready":workspace().is_some()})
 }
 
 pub(crate) fn login(device_auth: bool) -> Result<()> {
-    let exe = executable("codex").context("请先在本机安装官方 Codex CLI。")?;
+    let exe = codex_executable().context("请先在本机安装官方 Codex CLI。")?;
     match login_state(&exe) {
         Login::ChatGpt => return Ok(()),
         Login::Other => {
@@ -97,7 +164,7 @@ fn workspace() -> Option<PathBuf> {
 }
 pub(crate) fn available() -> bool {
     workspace().is_some()
-        && executable("codex").is_some_and(|exe| login_state(&exe) == Login::ChatGpt)
+        && codex_executable().is_some_and(|exe| login_state(&exe) == Login::ChatGpt)
 }
 fn registry(dir: &Path) -> PathBuf {
     dir.join(".crafting-table").join("sessions")
@@ -223,7 +290,7 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
     } else {
         String::new()
     };
-    let exe = executable("codex").context("未安装官方 Codex CLI")?;
+    let exe = codex_executable().context("未安装官方 Codex CLI")?;
     let mut cmd = command(exe.as_os_str());
     let mode = if crate::setting("CRAFTING_TABLE_CODEX_MODE").as_deref() == Some("workspace-write")
     {

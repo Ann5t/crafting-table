@@ -1,6 +1,6 @@
 use crate::api::{
-    Connection, Error, ExternalSources, MaterialHistory, PreparedFile, ProjectTimeline,
-    ReferenceInput, SearchPage, State, StateUpdate, UploadField,
+    Connection, Error, ExternalSources, MaterialHistory, ModelCatalog, Models, PreparedFile,
+    ProjectTimeline, ReferenceInput, SearchPage, State, StateUpdate, UploadField,
 };
 use crate::{Platform, Settings};
 use serde_json::json;
@@ -65,7 +65,6 @@ pub(crate) struct SearchQuery {
 pub(crate) enum ModelConnectionChange {
     Save(Zeroizing<String>),
     Clear,
-    Grant(Vec<String>),
 }
 
 pub(crate) enum ExternalSourceChange {
@@ -108,10 +107,10 @@ pub(crate) enum Command {
     },
     SaveModels {
         provider: &'static str,
-        deepseek: String,
-        minimax: String,
-        codex: Option<String>,
+        model: String,
+        legacy: Option<Models>,
     },
+    ReadModels(&'static str),
     ChangeModelConnection {
         provider: &'static str,
         change: ModelConnectionChange,
@@ -148,7 +147,7 @@ pub(crate) enum Command {
     },
     AssignConversation {
         id: String,
-        project: String,
+        project: Option<String>,
     },
     ReadExternalSources(String),
     ChangeExternalSource {
@@ -221,6 +220,14 @@ pub(crate) enum Event {
         message: &'static str,
     },
     CreatedWatch,
+    ModelCatalog {
+        provider: &'static str,
+        catalog: ModelCatalog,
+    },
+    ModelConnectionChanged {
+        provider: &'static str,
+        message: &'static str,
+    },
     Search {
         query: SearchQuery,
         offset: u64,
@@ -497,36 +504,36 @@ impl<'a> Worker<'a> {
             }
             Command::SaveModels {
                 provider,
-                deepseek,
-                minimax,
-                codex,
+                model,
+                legacy,
             } => {
-                let mut models = json!({"deepseek":deepseek,"minimax":minimax});
-                if let Some(codex) = codex {
-                    models["codex"] = json!(codex);
-                }
+                let mut models = legacy.map_or_else(
+                    || json!({}),
+                    |models| json!({"deepseek":models.deepseek,"minimax":models.minimax}),
+                );
+                models[provider] = json!(model);
                 connection.post(
                     &["api", "config"],
                     &json!({"default":provider,"models":models}),
                 )?;
                 Ok(Event::Changed("模型设置已保存。"))
             }
+            Command::ReadModels(provider) => Ok(Event::ModelCatalog {
+                provider,
+                catalog: connection.model_catalog(provider)?,
+            }),
             Command::ChangeModelConnection { provider, change } => {
                 let message = match change {
                     ModelConnectionChange::Save(key) => {
-                        connection.update_model_connection(provider, Some(key.as_str()), None)?;
+                        connection.save_model_connection(provider, key.as_str())?;
                         "模型密钥已保存到中心。"
                     }
                     ModelConnectionChange::Clear => {
                         connection.remove_model_connection(provider)?;
-                        "中心保存的密钥及设备授权已清除。"
-                    }
-                    ModelConnectionChange::Grant(devices) => {
-                        connection.update_model_connection(provider, None, Some(&devices))?;
-                        "执行设备授权已更新。"
+                        "中心保存的密钥已清除。"
                     }
                 };
-                Ok(Event::Changed(message))
+                Ok(Event::ModelConnectionChanged { provider, message })
             }
             Command::MaterialHistory { project, id } => {
                 let history =
@@ -620,7 +627,10 @@ impl<'a> Worker<'a> {
                     &["api", "conversations", &id, "project"],
                     &json!({"project":project}),
                 )?;
-                Ok(Event::AssignedConversation { id, project })
+                Ok(Event::AssignedConversation {
+                    id,
+                    project: project.unwrap_or_default(),
+                })
             }
             Command::ReadExternalSources(project) => {
                 let sources = connection.get(&["api", "projects", &project, "sources"])?;

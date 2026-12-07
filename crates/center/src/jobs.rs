@@ -64,9 +64,7 @@ pub(crate) fn configure(db: &mut Connection, body: &Value) -> Result<Value> {
         .filter(|provider| PROVIDERS.contains(provider))
         .ok_or_else(invalid)?;
     let models = body["models"].as_object().ok_or_else(invalid)?;
-    if !vault::PROVIDERS
-        .iter()
-        .all(|provider| models.contains_key(*provider))
+    if models.is_empty()
         || models
             .keys()
             .any(|name| !PROVIDERS.contains(&name.as_str()))
@@ -136,7 +134,6 @@ struct Job {
 
 struct DeviceRow {
     id: String,
-    hash: String,
     seen: f64,
     caps: String,
     managed: bool,
@@ -146,24 +143,23 @@ impl DeviceRow {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
-            hash: row.get(1)?,
-            seen: row.get(2)?,
-            caps: row.get(3)?,
-            managed: row.get(4)?,
+            seen: row.get(1)?,
+            caps: row.get(2)?,
+            managed: row.get(3)?,
         })
     }
 
     fn capabilities(&self, vault: &Vault) -> Result<Vec<String>> {
         let mut caps = serde_json::from_str(&self.caps)?;
-        add_managed(&mut caps, self.managed, vault, &self.id, &self.hash);
+        add_managed(&mut caps, self.managed, vault);
         Ok(caps)
     }
 }
 
-fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault, id: &str, hash: &str) {
+fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault) {
     if managed {
         for provider in vault::PROVIDERS {
-            if vault.allows(provider, id, hash) && !caps.iter().any(|cap| cap == provider) {
+            if vault.configured(provider) && !caps.iter().any(|cap| cap == provider) {
                 caps.push(provider.to_owned());
             }
         }
@@ -209,7 +205,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
     )?;
     let devices = select(
         &tx,
-        "SELECT id,hash,seen,caps,managed_connections FROM devices ORDER BY id='center' DESC,id",
+        "SELECT id,seen,caps,managed_connections FROM devices ORDER BY id='center' DESC,id",
         &[],
         DeviceRow::read,
     )?;
@@ -285,7 +281,10 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "dot_sources",
                 "research",
                 "conversation_project",
+                "conversation_move",
                 "model_connections",
+                "model_catalog",
+                "codex",
                 "chat_attachments",
                 "structured_references",
                 "state_cursor",
@@ -341,19 +340,13 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     if previously_submitted(&tx, &id, &fingerprint)? {
         return Ok(json!({"id":id}));
     }
-    if conversation != id {
-        let parent = tx
-            .query_row(
-                "SELECT project FROM jobs WHERE conversation=?1 ORDER BY created LIMIT 1",
-                [&conversation],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .ok_or_else(|| Problem::missing("未找到要继续的对话。"))?;
+    if let Some(parent) = search::conversation_project(&tx, &conversation)? {
         if body.get("project").is_some() && project != parent {
             return Err(Problem::conflict("这段对话属于另一个工作空间。"));
         }
         project = parent;
+    } else if conversation != id {
+        return Err(Problem::missing("未找到要继续的对话。"));
     }
     let allowed = project
         .as_deref()
@@ -384,7 +377,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         (
             provider.to_owned(),
             model.to_owned(),
-            history(&tx, &conversation)?,
+            history(&tx, &conversation, project.as_deref())?,
         )
     } else {
         (String::new(), String::new(), Vec::new())
@@ -413,6 +406,12 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text])?;
     crate::research::attach(&tx, &id, project.as_deref(), &body, kind, &provider)?;
     references::capture(&tx, &id, &body["references"])?;
+    if kind == "chat"
+        && let Some(project) = &project
+    {
+        let explicit = body["references"].as_array().map_or(0, Vec::len);
+        references::capture_project_archive(&tx, &id, project, &conversation, prompt, explicit)?;
+    }
     if let Some(input) = input {
         store.publish(input)?;
     }
@@ -448,6 +447,17 @@ pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result
     ).optional()?.ok_or_else(|| Problem::missing("未找到要重跑的任务。"))?;
     if !can_retry {
         return Err(Problem::conflict("任务已有结果、还在排队或仍在运行。"));
+    }
+    let stale_project: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs j JOIN conversation_projects p ON p.id=j.conversation
+         WHERE j.id=?1 AND j.provider='codex' AND p.project IS NOT j.project)",
+        [&previous],
+        |row| row.get(0),
+    )?;
+    if stale_project {
+        return Err(Problem::conflict(
+            "这段对话已移动。请在当前对话中提交新的 Codex 任务。",
+        ));
     }
     let inserted = tx.execute(
         "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,
@@ -498,13 +508,13 @@ fn optional_id(value: &Value) -> Result<Option<String>> {
     }
 }
 
-fn history(db: &Connection, conversation: &str) -> Result<Vec<Value>> {
+fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result<Vec<Value>> {
     let turns = select(
         db,
         "SELECT id,prompt,substr(message,1,12000),filename,input_sha,input_text,kind
-         FROM jobs WHERE conversation=?1 AND status='done'
+         FROM jobs WHERE conversation=?1 AND project IS ?2 AND status='done'
          ORDER BY created DESC,id DESC LIMIT 24",
-        &[&conversation],
+        &[&conversation, &project],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -543,7 +553,7 @@ fn target(
     pinned: Option<&str>,
     capability: &str,
 ) -> Result<String> {
-    let unavailable = || Problem::conflict("当前没有具备工具或此连接授权的可用执行端。");
+    let unavailable = || Problem::conflict("当前没有支持此工具或模型连接的可用执行端。");
     let choice = match choice {
         None => "auto",
         Some(value) => value.as_str().or(pinned).ok_or_else(unavailable)?,
@@ -559,7 +569,7 @@ fn target(
     let cutoff = now() - ONLINE_FOR;
     let devices = select(
         db,
-        "SELECT id,hash,seen,caps,managed_connections FROM devices WHERE (?1='auto' OR id=?1)
+        "SELECT id,seen,caps,managed_connections FROM devices WHERE (?1='auto' OR id=?1)
         ORDER BY (seen>?2) DESC,id='center' DESC,seen DESC,id",
         &[&request, &cutoff],
         DeviceRow::read,
@@ -580,7 +590,7 @@ fn target(
     }
     if directed_model {
         return Err(Problem::conflict(
-            "指定设备无法使用所选模型连接。请确认设备已上线并配置或获准使用此连接，也可在任务选项中另选设备。",
+            "指定设备无法使用所选模型连接。请确认设备已上线并支持此连接，也可在任务选项中另选设备。",
         ));
     }
     Err(unavailable())
@@ -647,7 +657,7 @@ pub(crate) fn claim(
     } else {
         Vault::default()
     };
-    add_managed(&mut capabilities, managed, &vault, &device.id, &device.hash);
+    add_managed(&mut capabilities, managed, &vault);
     if capabilities.is_empty() {
         tx.commit()?;
         return Ok(Value::Null);
@@ -697,9 +707,7 @@ pub(crate) fn claim(
     let lease = auth::token::<24>()?;
     let source = match (job.kind.as_str(), job.provider.as_str()) {
         ("chat", "codex") => "local_codex",
-        ("chat", provider) if managed && vault.allows(provider, &device.id, &device.hash) => {
-            "managed"
-        }
+        ("chat", provider) if managed && vault.configured(provider) => "managed",
         ("chat", _) => "environment",
         _ => "",
     };
@@ -765,11 +773,16 @@ pub(crate) fn connection(
     let tx = write_transaction(db)?;
     device.authenticate(&tx)?;
     let job = live_job(&tx, device, body)?;
-    if job.kind != "chat" || job.credential_source != "managed" {
+    if job.kind != "chat"
+        || job.credential_source != "managed"
+        || body
+            .get("provider")
+            .is_some_and(|value| value.as_str() != Some(&job.provider))
+    {
         return Err(forbidden());
     }
     let grant = Vault::read(store.provider_vault())?
-        .dispatch(job.provider, &device.id, &device.hash)
+        .dispatch(job.provider)
         .ok_or_else(forbidden)?;
     tx.commit()?;
     Ok(grant)

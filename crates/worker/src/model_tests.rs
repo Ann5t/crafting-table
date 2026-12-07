@@ -123,6 +123,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
             .arg("--data")
             .arg(folder.path())
             .args(["serve", "--port", &address.port().to_string()])
+            .env("CRAFTING_TABLE_OUTBOUND_PROXY", "socks9://127.0.0.1:1")
             .stdout(Stdio::null())
             .spawn()?,
     );
@@ -138,6 +139,23 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
     }
     let key = Zeroizing::new(std::fs::read_to_string(folder.path().join("owner.key"))?);
     let bearer = Zeroizing::new(format!("Bearer {}", key.trim()));
+    let list = format!("{center_url}/api/connections/deepseek/models");
+    assert!(matches!(
+        client.get(&list).call(),
+        Err(ureq::Error::Status(401, _))
+    ));
+    let catalog: Value = net::read_json(
+        client.get(&list).set("Authorization", &bearer).call()?,
+        65536,
+    )?;
+    assert_eq!(catalog["source"], "official");
+    assert!(
+        catalog["ids"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("deepseek-flash"))
+    );
+    assert!(catalog["key"].is_null());
     let owner = |suffix: &str, data: &Value| -> Result<Value> {
         net::read_json(
             net::post(
@@ -149,14 +167,18 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
             65536,
         )
     };
-    let configured = owner(
-        "/api/connections/deepseek",
-        &json!({"key":SIMULATED_KEY,"devices":["fixture-device"]}),
-    )?;
+    let configured = owner("/api/connections/deepseek", &json!({"key":SIMULATED_KEY}))?;
     assert_eq!(
         configured,
         json!({"configured":true,"devices":["fixture-device"]})
     );
+    let fallback: Value = net::read_json(
+        client.get(&list).set("Authorization", &bearer).call()?,
+        65536,
+    )?;
+    assert_eq!(fallback["source"], "fallback");
+    assert_eq!(fallback["ids"], catalog["ids"]);
+    assert!(!fallback.to_string().contains(SIMULATED_KEY));
     let remote = NodeClient::connect(&pairing)?;
     let claim_input = json!({"caps":[],"managed_connections":true});
     assert!(remote.post("claim", &claim_input)?.is_null());
