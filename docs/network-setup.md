@@ -1,12 +1,10 @@
-# 工作台公网连接
+# 工作台连接与试用
 
-一台自部署的中心供 Windows、Android 和执行设备使用。部署者提供自己的公网 HTTPS 地址。客户端首次启动时中心地址为空。[从零部署中心及客户端](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.3/README.md#从零部署)
+一台自部署的中心供 Windows、Android 和执行设备使用。客户端首次启动时填写自己的 HTTPS 地址和管理凭据。云机安装、证书和健康检查在服务器首次部署时完成。[服务器首次部署](https://github.com/Ann5t/crafting-table/blob/main/packaging/linux/INSTALL.md#首次部署) · [客户端三步入门](https://github.com/Ann5t/crafting-table#从零部署)
 
-## 部署中心
+## Windows 本机试用
 
-1. 在有公网 IP 的 Linux 服务器安装中心。加 `--with-worker` 可以同时启动同机执行端，普通任务可在云端完成。
-2. 配置 HTTPS 反向代理，将公网入口转发到中心的 `127.0.0.1:8765`。域名需解析到服务器公网地址。公网 IP 入口使用覆盖该 IP、各设备信任的证书。[Caddy 与证书示例](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.3/packaging/linux/INSTALL.md#公网-https-入口)
-3. 用服务器之外的设备访问你自己的 `https://worktable.example.com/api/health`，核对 TLS 及 `"ok":true`。Windows 和 Android 使用相同的中心地址与 `owner.key` 管理凭据首次登录，关闭并重开应用验证自动连接。
+从开始菜单打开「启动本机测试中心」，再打开「工作台」。中心地址填 `http://127.0.0.1:8765`，管理凭据使用启动窗口提示的 `owner.key`。要试一次文件任务，可在对话里附上两页 PDF 并发送「把附件逐页转成 PNG」。实际执行设备需要安装 Poppler。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.3/tests/two-pages.pdf)
 
 ## 接入独立执行端
 

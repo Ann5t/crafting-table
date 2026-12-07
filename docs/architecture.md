@@ -87,13 +87,40 @@ Windows 与 Android 的平台适配层负责文件选择和凭据保护。Window
 
 ## 构建发布包
 
-从仓库根目录执行构建命令。Windows 安装规则位于 [packaging/windows](../packaging/windows)，Android 构建与签名见[手机构建说明](../android/README.md)。
+从本页对应的分支或发布标签取得源码，中心和客户端使用同一源码版本。以下命令在仓库根目录运行。
 
-Linux 归档以 glibc 2.28 为目标。开发环境准备好两种 Rust Linux 目标、Zig 和 cargo-zigbuild 后，从本目录运行以下命令即可重建。打包脚本使用 Python 3.11 或更高版本。
+### Linux 服务包
+
+Linux 归档以 glibc 2.28 为目标。准备 Rustup、Zig 和 Python 3.11 或更新版本。打包命令在 `dist/` 生成 x86-64 和 ARM64 包。[Rust 安装](https://rustup.rs/) · [Zig 下载](https://ziglang.org/download/)
 
 ```sh
+rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+cargo install cargo-zigbuild --locked
 cargo zigbuild --locked --release -p crafting-table-center -p crafting-table-worker --target x86_64-unknown-linux-gnu.2.28 --target aarch64-unknown-linux-gnu.2.28
-python packaging/linux/build-archives.py --target-dir target
+python3 packaging/linux/build-archives.py --target-dir target
+```
+
+### Windows 安装程序
+
+在 Windows x64 安装 Rustup、Visual Studio C++ 生成工具和 Inno Setup。让 `ISCC.exe` 在 PowerShell 的 `PATH` 中可用，安装程序写入 `dist/`。[Inno Setup 下载](https://jrsoftware.org/inno-setup/downloads) · [安装规则](../packaging/windows/crafting-table.iss)
+
+```powershell
+cargo build --release --locked -p crafting-table-app -p crafting-table-center -p crafting-table-worker
+$buildDir = (Resolve-Path .\target\release).Path
+ISCC.exe "/DBuildDir=$buildDir" .\packaging\windows\crafting-table.iss
+```
+
+### Android 安装包
+
+准备 JDK、Android SDK 和 NDK，用自己的签名密钥构建 ARM64 APK。[Android 构建与签名](../android/README.md#在-windows-重建)
+
+## 开发与复验
+
+安装 Python 3 和 Poppler 后，可用发布构建运行原生端到端测试。完整的检查命令见开发约定和验证记录。[开发约定](../AGENTS.md) · [验证记录](verification.md)
+
+```sh
+cargo build --workspace --release --locked
+python tests/native_e2e.py
 ```
 
 ## 验收设备与历史兼容

@@ -4,17 +4,44 @@
 
 运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。安装需要 systemd 和 Python 3.8 或更高版本。执行 PDF 任务的机器需安装 `pdfinfo` 与 `pdftoppm`，Debian 和 Ubuntu 可用 `sudo apt install poppler-utils`。运行 `crafting-table-worker --capabilities` 可查看当前进程的执行能力。
 
-## 安装或升级中心
+## 首次部署
 
-解压发布包，在解压目录运行以下命令。首次在同一云机运行执行端时加 `--with-worker`，安装器会登记回环地址上的 `center` 设备并启动执行端。
+用有公网地址、可通过 SSH 登录的 Linux 云服务器。Ubuntu 或 Debian 可按下例操作。在安全组和系统防火墙放行公网 TCP 443。使用域名自动签证书时还需按下文配置 DNS 与 TCP 80。中心自己的 8765 端口供本机使用。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
+
+在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.3)
+
+```sh
+scp ./crafting-table-0.2.3-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+ssh ubuntu@203.0.113.10
+```
+
+在服务器上解压并安装中心和执行端。安装器会为同一台云机登记 `center` 设备，并启用两项服务。
+
+```sh
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl python3
+tar -xzf ~/crafting-table-0.2.3-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-0.2.3-x86_64-unknown-linux-gnu
+sudo ./install-server.sh --with-worker
+systemctl is-active crafting-table-center crafting-table-worker
+curl -fsS http://127.0.0.1:8765/api/health
+```
+
+两项服务应显示 `active`，健康接口应返回 `"ok":true`。按[公网 HTTPS 入口](#公网-https-入口)接好域名或公网 IP。然后取出管理凭据，将它和公网 HTTPS 地址填入客户端。
+
+```sh
+sudo cat /var/lib/crafting-table/owner.key
+```
+
+## 升级中心
+
+先让执行端完成正在运行的任务。在新版服务包的解压目录运行安装器。已配置的同机执行端会一起更新。
 
 ```sh
 sudo ./install-server.sh
-# 新部署需要同机执行端时
-sudo ./install-server.sh --with-worker
 ```
 
-从 0.2.1 或更早版本升级时，先让执行端完成正在运行的任务，然后在新版解压目录运行相同命令。安装器停止旧服务，将 `/var/lib/antou` 中的数据库、原件、`owner.key`、设备配对和本地回执复制到新目录。已有的 `/etc/antou/worker.env` 会以 root 私有权限复制到 `/etc/crafting-table/worker.env`。如果已设置新版环境文件，会沿用该文件。旧服务的自定义 systemd drop-in 留在旧路径，可按新版 unit 名称和路径逐项核对后迁移。
+从 0.2.1 或更早版本升级时，安装器会停止旧服务，将 `/var/lib/antou` 中的数据库、原件、`owner.key`、设备配对和本地回执复制到新目录。已有的 `/etc/antou/worker.env` 会以 root 私有权限复制到 `/etc/crafting-table/worker.env`。如果已设置新版环境文件，会沿用该文件。旧服务的自定义 systemd drop-in 留在旧路径，可按新版 unit 名称和路径逐项核对后迁移。
 
 新服务通过检查后，安装器停用旧开机启动项。失败时安装器还原原有服务。迁移失败后已生成的新状态如存在，会留在安装器输出的 root 私有目录供排查。旧数据目录和原单位文件作为回退依据。已迁移的中心直接用新版包重复安装即可。已配置的同机执行端会一起更新。
 
@@ -25,6 +52,8 @@ sudo ./install-server.sh --with-worker
 在同一台服务器上用 HTTPS 反向代理接收远程访问，并将请求转发到 `127.0.0.1:8765`。服务器安全组和防火墙对外放行 HTTPS 端口，中心的 8765 端口只供本机使用。
 
 反向代理向中心设置 `X-Forwarded-For`，以便中心识别转发请求。同机执行端的 `center` 身份只通过直接回环连接使用。Caddy 默认设置此头部。[Caddy 转发头部](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)
+
+以下示例使用 Caddy。按 Debian 或 Ubuntu 的安装方法设置 Caddy，在 `/etc/caddy/Caddyfile` 写入你的站点配置。已有站点配置时，按站点补入新入口。[安装 Caddy](https://caddyserver.com/docs/install#debian-ubuntu-raspbian)
 
 使用域名时，先把 DNS 记录解析到服务器公网地址。下面以 Caddy 为例，把 `worktable.example.com` 换成自己的域名。使用此示例自动申请证书时，将公网 TCP 80 和 443 转到 Caddy。[Caddy 反向代理说明](https://caddyserver.com/docs/quick-starts/reverse-proxy)
 
@@ -56,6 +85,14 @@ https://203.0.113.10 {
 
 已有受客户端信任且覆盖该地址的证书链和私钥时，可以在站点内用 `tls <证书链路径> <私钥路径>` 加载，并安排续期后重新加载 Caddy。迁移期间如已有其他入口占用 443，先确认监听地址，再用 `bind` 将新入口限定在接收公网流量的本机地址。[Caddy 证书配置](https://caddyserver.com/docs/caddyfile/directives/tls) · [Caddy 监听地址](https://caddyserver.com/docs/caddyfile/directives/bind)
 
+写好站点配置后，校验配置并让服务生效。
+
+```sh
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl enable --now caddy
+sudo systemctl reload caddy
+```
+
 从服务器之外的设备访问健康接口，用自己的地址替换示例。证书校验应通过，响应应包含 `"service":"crafting-table"` 和 `"ok":true`。
 
 ```sh
@@ -66,7 +103,7 @@ Windows 和 Android 客户端首次打开时填入完整 HTTPS 地址，再用�
 
 ## 转图和备份
 
-需要让本机执行端转换 PDF 时，在 Debian 或 Ubuntu 安装 `poppler-utils`，重启执行端后在设备列表核对 PDF 能力。
+需要让本机执行端转换 PDF 时，在 Debian 或 Ubuntu 安装 `poppler-utils`，重启执行端后在设备列表核对 PDF 能力。要验证跨端同步，可在工作台新对话里附上两页 PDF，执行位置选「自动选择」，发送「把附件逐页转成 PNG」，再用另一台客户端打开同一对话查看回执。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.3/tests/two-pages.pdf)
 
 使用 Python 3.11 或更新版本运行随包安装的备份工具。备份含中心登录凭据和完整项目数据，应存入当前用户或管理员的私有目录。
 
