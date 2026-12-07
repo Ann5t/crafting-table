@@ -1,4 +1,5 @@
 mod api;
+mod attachments;
 mod auth;
 mod discovery;
 mod dot;

@@ -492,9 +492,8 @@ pub(crate) struct Connection {
 }
 
 pub(crate) enum UploadField {
-    Pdf,
     Material,
-    ChatAttachment,
+    Attachment,
 }
 
 impl Connection {
@@ -726,15 +725,11 @@ impl Connection {
             return Err("无法生成上传请求。".into());
         }
         let ending: &[u8] = match field {
-            UploadField::Pdf => {
-                prefix.extend_from_slice(b",\"pdf\":\"");
-                b"\"}"
-            }
             UploadField::Material => {
                 prefix.extend_from_slice(b",\"data\":\"");
                 b"\"}"
             }
-            UploadField::ChatAttachment => {
+            UploadField::Attachment => {
                 prefix.extend_from_slice(b",\"attachment\":{\"name\":");
                 serde_json::to_writer(&mut prefix, &file.name).map_err(|_| "无法生成上传请求。")?;
                 prefix.extend_from_slice(b",\"data\":\"");
@@ -906,8 +901,8 @@ pub(crate) struct PreparedFile {
 }
 
 impl PreparedFile {
-    pub fn new(platform: &dyn Platform, source: InputFile, pdf_only: bool) -> Result<Self, Error> {
-        Self::with_limit(platform, source, pdf_only, MAX_INPUT)
+    pub fn new(platform: &dyn Platform, source: InputFile) -> Result<Self, Error> {
+        Self::with_limit(platform, source, MAX_INPUT)
     }
 
     pub fn material(
@@ -918,17 +913,11 @@ impl PreparedFile {
         Self::with_limit(
             platform,
             source,
-            false,
             if streaming { MAX_MATERIAL } else { MAX_INPUT },
         )
     }
 
-    fn with_limit(
-        platform: &dyn Platform,
-        source: InputFile,
-        pdf_only: bool,
-        limit: u64,
-    ) -> Result<Self, Error> {
+    fn with_limit(platform: &dyn Platform, source: InputFile, limit: u64) -> Result<Self, Error> {
         if source.name.is_empty()
             || source.name.chars().count() > 220
             || source.name.contains(['/', '\\'])
@@ -944,17 +933,6 @@ impl PreparedFile {
             .map_err(|_| "无法读取选中的文件。")?;
         if size > limit {
             return Err(format!("原件大小超过单文件 {} MiB 限制。", limit / (1024 * 1024)).into());
-        }
-        if pdf_only {
-            content.rewind().map_err(|_| "无法读取选中的 PDF。")?;
-            let mut header = [0_u8; 1024];
-            let count = size.min(1024) as usize;
-            content
-                .read_exact(&mut header[..count])
-                .map_err(|_| "无法读取选中的 PDF。")?;
-            if !header[..count].windows(5).any(|window| window == b"%PDF-") {
-                return Err("所选文件不是可识别的 PDF。".into());
-            }
         }
         Ok(Self {
             name: source.name,

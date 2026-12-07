@@ -68,7 +68,7 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     /// Prompt for an original document, returning `None` if the user cancels.
-    fn pick_input(&self, pdf_only: bool) -> Result<Option<InputFile>, String>;
+    fn pick_input(&self) -> Result<Option<InputFile>, String>;
 
     /// Prompt for a destination, returning `None` if the user cancels.
     /// The writer is flushed once the complete download has been copied.

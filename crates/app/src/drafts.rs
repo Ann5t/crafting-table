@@ -349,7 +349,7 @@ mod tests {
             Ok(())
         }
 
-        fn pick_input(&self, _: bool) -> Result<Option<crate::InputFile>, String> {
+        fn pick_input(&self) -> Result<Option<crate::InputFile>, String> {
             unreachable!()
         }
 

@@ -2,7 +2,7 @@ import { AboutSlint, CheckBox, ComboBox, LineEdit, ScrollView, TextEdit } from "
 
 export enum Action {
     connect, sign-out, refresh, select-project, new-chat, select-chat, submit,
-    attach, attach-pdf, clear-attachment, download-attachment, create-project, upload, download-material,
+    attach, clear-attachment, download-attachment, create-project, upload, download-material,
     remove-draft-reference, open-citation, open-material-reference, open-lead-material, open-output,
     rename-material, trash-material, restore-material, set-access,
     download-zip, download-page, save-models, create-watch, archive-notice,
@@ -517,7 +517,6 @@ component Composer inherits Rectangle {
     in property <bool> allow-manage;
     in property <string> attachment;
     in property <bool> attachments-available;
-    in property <bool> pdf-conversion;
     in property <[string]> references;
     in property <[string]> targets;
     in property <[string]> providers;
@@ -572,7 +571,7 @@ component Composer inherits Rectangle {
         if root.attachment != "" : HorizontalLayout {
             spacing: 6px;
             Detail {
-                text: (root.pdf-conversion ? "PDF 转图  " : "附件  ") + root.attachment;
+                text: "附件  " + root.attachment;
                 horizontal-stretch: 1;
                 overflow: elide;
             }
@@ -632,7 +631,7 @@ component Composer inherits Rectangle {
                             height: 36px;
                         }
                     }
-                    if !root.pdf-conversion : VerticalLayout {
+                    VerticalLayout {
                         spacing: 4px;
                         Detail { text: "模型连接"; }
                         ComboBox {
@@ -645,21 +644,21 @@ component Composer inherits Rectangle {
                         }
                     }
                 }
-                if !root.pdf-conversion : LineEdit {
+                LineEdit {
                     text <=> root.override-model;
                     enabled: !root.busy;
                     placeholder-text: "本次模型 ID（可选）";
                     accessible-label: "本次模型 ID";
                     height: 35px;
                 }
-                if !root.pdf-conversion && root.codex-choice : LineEdit {
+                if root.codex-choice : LineEdit {
                     text <=> root.codex-session;
                     enabled: !root.busy;
                     placeholder-text: "本机已绑定的 Codex 会话 UUID（可选）";
                     accessible-label: "本机 Codex 会话 UUID";
                     height: 35px;
                 }
-                if !root.pdf-conversion && root.allow-manage : CheckBox {
+                if root.allow-manage : CheckBox {
                     text: "允许此任务整理项目资料";
                     enabled: !root.busy;
                     checked <=> root.manage;
@@ -668,20 +667,13 @@ component Composer inherits Rectangle {
         }
         HorizontalLayout {
             spacing: 5px;
-            ActionButton {
-                label: root.attachments-available ? (root.short-controls ? "附件" : "添加附件") : "添加 PDF";
-                side-padding: root.compact ? 6px : 12px;
-                button-height: root.compact ? 44px : 38px;
-                enabled: !root.busy;
-                pressed => { root.action(root.attachments-available ? Action.attach : Action.attach-pdf, "", 0); }
-            }
             if root.attachments-available : ActionButton {
-                label: root.short-controls ? "转图" : "PDF 转图";
-                accessible-label: "PDF 转图";
+                label: root.short-controls ? "附件" : "添加附件";
+                accessible-label: "添加附件";
                 side-padding: root.compact ? 6px : 12px;
                 button-height: root.compact ? 44px : 38px;
                 enabled: !root.busy;
-                pressed => { root.action(Action.attach-pdf, "", 0); }
+                pressed => { root.action(Action.attach, "", 0); }
             }
             ActionButton {
                 label: root.options ? (root.short-controls ? "收起" : "收起选项") :
@@ -696,8 +688,8 @@ component Composer inherits Rectangle {
             }
             Rectangle { horizontal-stretch: 1; }
             ActionButton {
-                label: root.pdf-conversion ? "转换" : "发送";
-                accessible-label: root.pdf-conversion ? "将 PDF 转成图片" : "发送消息";
+                label: "发送";
+                accessible-label: "发送消息";
                 side-padding: root.compact ? 8px : 12px;
                 button-height: root.compact ? 44px : 38px;
                 primary: true;
@@ -799,7 +791,6 @@ export component MainWindow inherits Window {
     in property <string> conversation-name;
     in property <string> connection-label: "未连接中心";
     in property <string> attachment;
-    in property <bool> pdf-conversion;
     in property <string> draft-status;
     in property <[string]> draft-references;
     in property <string> notice;
@@ -1238,7 +1229,7 @@ export component MainWindow inherits Window {
                                             compact: root.compact;
                                             color: Theme.muted;
                                             text: root.threads.length > 0 ? "选一段最近对话，或在这里开始新的任务。" :
-                                                root.attachments-available ? "写下问题、附上资料，或交给工作台转换 PDF。" :
+                                                root.attachments-available ? "写下问题、附上资料，或交代下一步。" :
                                                 "写下想问的问题，或添加一份待转换的 PDF。";
                                         }
                                         if root.compact && root.threads.length > 0 : HorizontalLayout {
@@ -1328,7 +1319,6 @@ export component MainWindow inherits Window {
                                 allow-manage: root.allow-manage && root.selected-project != "";
                                 attachment: root.attachment;
                                 attachments-available: root.attachments-available;
-                                pdf-conversion: root.pdf-conversion;
                                 references: root.draft-references;
                                 targets: root.target-labels;
                                 providers: root.provider-labels;

@@ -76,7 +76,7 @@ impl AndroidPlatform {
             })
     }
 
-    fn request_document(&self, name: Option<&str>, pdf_only: bool) -> DocumentResult {
+    fn request_document(&self, name: Option<&str>) -> DocumentResult {
         let (send, receive) = mpsc::sync_channel(1);
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         {
@@ -99,12 +99,8 @@ impl AndroidPlatform {
             env.call_method(
                 &self.activity,
                 jni_str!("requestDocument"),
-                jni_sig!((long, java.lang.String, boolean) -> void),
-                &[
-                    JValue::Long(ticket),
-                    JValue::Object(&name),
-                    JValue::Bool(pdf_only),
-                ],
+                jni_sig!((long, java.lang.String) -> void),
+                &[JValue::Long(ticket), JValue::Object(&name)],
             )?
             .v()
         });
@@ -152,8 +148,8 @@ impl Platform for AndroidPlatform {
         })
     }
 
-    fn pick_input(&self, pdf_only: bool) -> Result<Option<InputFile>, String> {
-        self.request_document(None, pdf_only).map(|picked| {
+    fn pick_input(&self) -> Result<Option<InputFile>, String> {
+        self.request_document(None).map(|picked| {
             picked.map(|(name, file)| InputFile {
                 name,
                 read: Box::new(file),
@@ -162,7 +158,7 @@ impl Platform for AndroidPlatform {
     }
 
     fn pick_output(&self, name: &str) -> Result<Option<Box<dyn Write + Send>>, String> {
-        self.request_document(Some(name), false)
+        self.request_document(Some(name))
             .map(|picked| picked.map(|(_, file)| Box::new(file) as Box<dyn Write + Send>))
     }
 

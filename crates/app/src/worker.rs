@@ -17,7 +17,7 @@ pub(crate) struct Draft {
     pub target: String,
     pub provider: String,
     pub model: String,
-    pub attachment: Option<AttachmentKind>,
+    pub attachment: Option<String>,
     pub manage_files: bool,
     pub codex_session: Option<String>,
     pub research: Option<ResearchOrder>,
@@ -42,12 +42,6 @@ impl Draft {
         .ok()?;
         Some(format!("{:x}", Sha256::digest(request)))
     }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum AttachmentKind {
-    Chat,
-    PdfConversion,
 }
 
 #[derive(Clone, PartialEq)]
@@ -86,7 +80,7 @@ pub(crate) enum Command {
     Connect(Settings),
     SignOut(String),
     Refresh(Option<String>),
-    PickAttachment(AttachmentKind),
+    PickAttachment,
     Submit(Box<Submission>),
     CreateProject {
         name: String,
@@ -188,10 +182,7 @@ pub(crate) enum Event {
     },
     SignedOut(Option<String>),
     Snapshot(StateUpdate),
-    Attached {
-        name: String,
-        kind: AttachmentKind,
-    },
+    Attached(String),
     Submitted {
         id: String,
         conversation: String,
@@ -243,7 +234,7 @@ pub(crate) enum Event {
 pub(crate) struct Worker<'a> {
     platform: &'a dyn Platform,
     connection: Option<Connection>,
-    attachment: Option<(AttachmentKind, PreparedFile)>,
+    attachment: Option<PreparedFile>,
 }
 
 impl<'a> Worker<'a> {
@@ -369,28 +360,21 @@ impl<'a> Worker<'a> {
         let connection = self.connection.as_ref().ok_or("请先连接工作台中心。")?;
         match command {
             Command::Refresh(cursor) => Ok(Event::Snapshot(connection.state(cursor.as_deref())?)),
-            Command::PickAttachment(kind) => {
-                let pdf = kind == AttachmentKind::PdfConversion;
-                let Some(source) = self.platform.pick_input(pdf)? else {
+            Command::PickAttachment => {
+                let Some(source) = self.platform.pick_input()? else {
                     return Ok(Event::Cancelled);
                 };
                 progress("正在读取所选附件…");
-                let file = PreparedFile::new(self.platform, source, pdf)?;
+                let file = PreparedFile::new(self.platform, source)?;
                 let name = file.name.clone();
-                self.attachment = Some((kind, file));
-                Ok(Event::Attached { name, kind })
+                self.attachment = Some(file);
+                Ok(Event::Attached(name))
             }
             Command::Submit(submission) => {
                 let fields = &submission.draft;
                 let mut value = json!({
                     "id": submission.id,
-                    "kind": if fields.attachment == Some(AttachmentKind::PdfConversion) {
-                        "pdf"
-                    } else if fields.research.is_some() {
-                        "research"
-                    } else {
-                        "chat"
-                    },
+                    "kind": if fields.research.is_some() { "research" } else { "chat" },
                     "prompt": fields.prompt,
                     "project": fields.project,
                     "conversation": fields.conversation,
@@ -412,21 +396,20 @@ impl<'a> Worker<'a> {
                 if !fields.references.is_empty() {
                     value["references"] = json!(fields.references);
                 }
-                if let Some(kind) = fields.attachment {
-                    let (_, file) = self
+                if let Some(name) = &fields.attachment {
+                    let file = self
                         .attachment
                         .as_mut()
-                        .filter(|(selected, _)| *selected == kind)
+                        .filter(|file| &file.name == name)
                         .ok_or("该附件已不可用，请重新选择。")?;
-                    let field = match kind {
-                        AttachmentKind::PdfConversion => {
-                            value["filename"] = json!(file.name);
-                            UploadField::Pdf
-                        }
-                        AttachmentKind::Chat => UploadField::ChatAttachment,
-                    };
                     progress("正在上传附件并提交任务…");
-                    connection.post_file(self.platform, &["api", "jobs"], value, field, file)?;
+                    connection.post_file(
+                        self.platform,
+                        &["api", "jobs"],
+                        value,
+                        UploadField::Attachment,
+                        file,
+                    )?;
                 } else {
                     connection.post(&["api", "jobs"], &value)?;
                 }
@@ -448,7 +431,7 @@ impl<'a> Worker<'a> {
                 previous,
                 streaming,
             } => {
-                let Some(source) = self.platform.pick_input(false)? else {
+                let Some(source) = self.platform.pick_input()? else {
                     return Ok(Event::Cancelled);
                 };
                 progress("正在读取所选资料…");

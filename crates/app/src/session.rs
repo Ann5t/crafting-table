@@ -8,8 +8,8 @@ use crate::view::{
     rows, safe_source_url,
 };
 use crate::worker::{
-    AttachmentKind, Command, Draft, Event, ExternalSourceChange, ModelConnectionChange,
-    ResearchOrder, SearchQuery, Submission, Worker,
+    Command, Draft, Event, ExternalSourceChange, ModelConnectionChange, ResearchOrder, SearchQuery,
+    Submission, Worker,
 };
 use crate::{Action, MainWindow, NameDialog, Pane, Platform, Settings, SettingsTab};
 use slint::{ComponentHandle, Image, Timer, TimerMode};
@@ -391,11 +391,9 @@ impl Session {
                 self.open_chat(ui, None, id);
                 return;
             }
-            Action::Attach => Command::PickAttachment(AttachmentKind::Chat),
-            Action::AttachPdf => Command::PickAttachment(AttachmentKind::PdfConversion),
+            Action::Attach => Command::PickAttachment,
             Action::ClearAttachment => {
                 ui.set_attachment("".into());
-                ui.set_pdf_conversion(false);
                 self.pending_submission = None;
                 self.update_dispatch_options(ui, None);
                 return;
@@ -872,25 +870,12 @@ impl Session {
 
     fn submission(&mut self, ui: &MainWindow) -> Option<Submission> {
         let attachment = ui.get_attachment();
-        let kind = (!attachment.is_empty()).then(|| {
-            if ui.get_pdf_conversion() {
-                AttachmentKind::PdfConversion
-            } else {
-                AttachmentKind::Chat
-            }
-        });
-        let pdf = kind == Some(AttachmentKind::PdfConversion);
-        if pdf && !self.draft_references.is_empty() {
-            notice(ui, "请在对话任务中使用引用，或先移除引用再转换 PDF。", true);
-            return None;
-        }
+        let attachment = nonempty(attachment.as_str());
         let prompt = ui.get_draft().trim().to_owned();
         let prompt = if prompt.is_empty() {
-            match kind {
-                Some(AttachmentKind::PdfConversion) => format!("将 {attachment} 逐页转为 PNG"),
-                Some(AttachmentKind::Chat) => format!("请概括附件「{attachment}」的主要内容。"),
-                None => prompt,
-            }
+            attachment
+                .as_ref()
+                .map_or(prompt, |name| format!("请概括附件「{name}」的主要内容。"))
         } else {
             prompt
         };
@@ -899,23 +884,15 @@ impl Session {
             return None;
         }
         let target = self.target_id(ui).unwrap_or("auto").to_owned();
-        let provider = if pdf {
-            ""
-        } else {
-            composer_provider(ui.get_provider_choice())
-        };
-        let model = if pdf {
-            String::new()
-        } else {
-            ui.get_override_model().trim().to_owned()
-        };
+        let provider = composer_provider(ui.get_provider_choice());
+        let model = ui.get_override_model().trim().to_owned();
         if model.chars().count() > 120 {
             notice(ui, "模型 ID 长度不能超过 120 个字符。", true);
             return None;
         }
         let codex_session = ui.get_codex_session();
         let use_codex =
-            !pdf && (provider == "codex" || (provider.is_empty() && self.state.default == "codex"));
+            provider == "codex" || (provider.is_empty() && self.state.default == "codex");
         let codex_session = if use_codex && !codex_session.trim().is_empty() {
             match Uuid::parse_str(codex_session.trim()) {
                 Ok(id) => Some(id.to_string()),
@@ -938,7 +915,7 @@ impl Session {
             target,
             provider: provider.to_owned(),
             model,
-            attachment: kind,
+            attachment,
             manage_files: ui.get_manage_files() && ui.get_allow_manage(),
             codex_session,
             research: None,
@@ -975,11 +952,8 @@ impl Session {
     }
 
     fn update_dispatch_options(&mut self, ui: &MainWindow, preserve: Option<&str>) {
-        let pdf = ui.get_pdf_conversion();
         let selected_provider = composer_provider(ui.get_provider_choice());
-        let capability = if pdf {
-            "pdf"
-        } else if selected_provider.is_empty() {
+        let capability = if selected_provider.is_empty() {
             &self.state.default
         } else {
             selected_provider
@@ -990,12 +964,14 @@ impl Session {
             .as_ref()
             .and_then(|connections| connections.get(capability))
             .filter(|item| item.configured);
+        let has_attachment = !ui.get_attachment().is_empty();
         self.targets = self
             .state
             .devices
             .iter()
             .filter(|device| {
-                self.state.connections.is_none() && capability != "codex"
+                has_attachment
+                    || self.state.connections.is_none() && capability != "codex"
                     || device.supports(capability)
                     || managed.is_some_and(|item| item.devices.contains(&device.id))
             })
@@ -1480,7 +1456,6 @@ impl Session {
         self.render_draft_references(ui);
         ui.set_draft("".into());
         ui.set_attachment("".into());
-        ui.set_pdf_conversion(false);
         ui.set_override_model("".into());
         ui.set_codex_session("".into());
         ui.set_target_choice(0);
@@ -1508,10 +1483,7 @@ impl Session {
                 Command::Refresh(_) => "正在同步…",
                 Command::Submit(_) => "正在提交任务…",
                 Command::Upload { .. } => "请选择要上传的资料。",
-                Command::PickAttachment(AttachmentKind::Chat) => "请选择要添加的附件。",
-                Command::PickAttachment(AttachmentKind::PdfConversion) => {
-                    "请选择要转成图片的 PDF。"
-                }
+                Command::PickAttachment => "请选择要添加的附件。",
                 Command::Download { .. } | Command::DownloadReference { .. } => "正在准备文件…",
                 Command::PreviewPage { .. } => "正在读取页图…",
                 Command::Search { .. } => "正在搜索…",
@@ -1590,7 +1562,6 @@ impl Session {
                     } else if !ui.get_attachment().is_empty() {
                         // Re-authentication discards the worker's open file handle.
                         ui.set_attachment("".into());
-                        ui.set_pdf_conversion(false);
                         self.pending_submission = None;
                     }
                     ui.set_connected(true);
@@ -1641,11 +1612,11 @@ impl Session {
                     notice(ui, "已同步。", false);
                 }
             }
-            Ok(Event::Attached { name, kind }) => {
+            Ok(Event::Attached(name)) => {
+                let target = self.target_id(ui).map(str::to_owned);
                 ui.set_attachment(name.into());
-                ui.set_pdf_conversion(kind == AttachmentKind::PdfConversion);
                 self.pending_submission = None;
-                self.update_dispatch_options(ui, None);
+                self.update_dispatch_options(ui, target.as_deref());
                 notice(ui, "", false);
             }
             Ok(Event::Submitted { id, conversation }) => {

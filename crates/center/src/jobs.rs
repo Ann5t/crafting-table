@@ -10,13 +10,14 @@ use sha2::{Digest, Sha256};
 use zip::{CompressionMethod, ZipArchive};
 
 use crate::{
+    attachments,
     auth::{self, Device},
     dot,
     error::{Problem, Result},
     library, references, search,
     storage::{Blob, StagedBlob, Store, now, select, write_transaction},
     synchronization::{Sections, section},
-    validate::{MAX_INPUT, MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
+    validate::{MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
     vault::{self, Vault},
 };
 
@@ -312,25 +313,21 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     }
     let conversation = optional_id(&body["conversation"])?.unwrap_or_else(|| id.clone());
     let mut project = optional_id(&body["project"])?;
-    let (filename, input, input_text) = if kind == "pdf" {
-        let filename = library::filename(&body["filename"])?;
-        let data = decode(&body["pdf"], MAX_INPUT)?;
-        if !data[..data.len().min(1024)]
-            .windows(5)
-            .any(|window| window == b"%PDF-")
-        {
-            return Err(Problem::bad("附件不是可识别的 PDF。"));
+    let mut kind = kind;
+    let (filename, input, input_text) = if let Some(file) = attachments::read(&body, kind, prompt)?
+    {
+        if file.convert_pages {
+            kind = "pdf";
         }
-        (Some(filename), Some(store.stage(&data)?), String::new())
-    } else if kind == "chat" && !body["attachment"].is_null() {
-        let attachment = &body["attachment"];
-        let filename = library::filename(&attachment["name"])?;
-        let data = decode(&attachment["data"], MAX_INPUT)?;
-        let text = library::extract_text(filename, &data)
-            .chars()
-            .take(ATTACHMENT_TEXT_LIMIT)
-            .collect();
-        (Some(filename), Some(store.stage(&data)?), text)
+        let text: String = if kind == "chat" {
+            library::extract_text(file.name, &file.bytes)
+                .chars()
+                .take(ATTACHMENT_TEXT_LIMIT)
+                .collect()
+        } else {
+            String::new()
+        };
+        (Some(file.name), Some(store.stage(&file.bytes)?), text)
     } else {
         (None, None, String::new())
     };

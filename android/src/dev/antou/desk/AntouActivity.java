@@ -53,11 +53,11 @@ public final class AntouActivity extends NativeActivity {
         return getCacheDir().getAbsolutePath();
     }
 
-    public void requestDocument(long ticket, String outputName, boolean pdfOnly) {
-        runOnUiThread(() -> launchPicker(ticket, outputName, pdfOnly));
+    public void requestDocument(long ticket, String outputName) {
+        runOnUiThread(() -> launchPicker(ticket, outputName));
     }
 
-    private void launchPicker(long ticket, String outputName, boolean pdfOnly) {
+    private void launchPicker(long ticket, String outputName) {
         if (isFinishing() || isDestroyed() || pickerTicket != 0) {
             documentResult(ticket, -1, null, "文件选择器暂不可用。");
             return;
@@ -69,7 +69,7 @@ public final class AntouActivity extends NativeActivity {
             intent.setType(mimeType(outputName));
             intent.putExtra(Intent.EXTRA_TITLE, outputName);
         } else {
-            intent.setType(pdfOnly ? "application/pdf" : "*/*");
+            intent.setType("*/*");
         }
         pickerTicket = ticket;
         pickerRequest = writing ? CREATE_DOCUMENT : OPEN_DOCUMENT;

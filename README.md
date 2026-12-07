@@ -2,22 +2,22 @@
 
 工作台的正式交互入口是 Windows 桌面软件和 Android 应用。一个自有服务端保存对话、模型配置、资料和任务。电脑或边缘设备还可运行执行端，在本机处理并回传结果。
 
-**0.2.0** 使用中文名「工作台」和英文名「Crafting Table」。已有安装可以覆盖升级，继续使用同一服务端、项目和设备配对。Windows 和 Android 客户端共用 Slint 界面，使用系统文件选择器。[个人设备部署](DEPLOYMENT.md) · [产品与设计基线](PRODUCT-BASELINE.md) · [验收记录](TEST-PLAN.md) · [短 PRD](docs/工作台-产品定义-v0.7.docx)
+**0.2.1** 使用中文名「工作台」和英文名「Crafting Table」。已有安装可以覆盖升级，继续使用同一服务端、项目和设备配对。Windows 和 Android 客户端共用 Slint 界面，使用系统文件选择器。[个人设备部署](DEPLOYMENT.md) · [产品与设计基线](PRODUCT-BASELINE.md) · [验收记录](TEST-PLAN.md) · [短 PRD](docs/工作台-产品定义-v0.7.docx)
 
 ## 安装原生应用
 
 | 设备 | 安装包 | 使用方式 |
 |---|---|---|
-| Windows x64 | [用户级安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.0/Crafting-Table-Setup-0.2.0-windows-x64.exe) | 安装后从开始菜单打开「工作台」。安装程序附带可独立运行的中心和执行端。 |
-| 华为 Android 10，arm64 | [0.2.0 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.0/Crafting-Table-0.2.0-android-arm64.apk) | 由本人在手机上确认安装，打开「工作台」，填写与电脑相同的中心地址和管理凭据。旧版可直接覆盖安装。 |
-| 树莓派 4B，64 位系统 | [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.0/crafting-table-0.2.0-aarch64-unknown-linux-gnu.tar.gz) | 在中心登记设备，板上用自己的配对文件启动执行端。 |
-| 阿里云 Linux | [x86-64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.0/crafting-table-0.2.0-x86_64-unknown-linux-gnu.tar.gz) · [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.0/crafting-table-0.2.0-aarch64-unknown-linux-gnu.tar.gz) | 用 `uname -m` 确认架构，再按包内说明运行中心与云端执行端。 |
+| Windows x64 | [用户级安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/Crafting-Table-Setup-0.2.1-windows-x64.exe) | 安装后从开始菜单打开「工作台」。安装程序附带可独立运行的中心和执行端。 |
+| 华为 Android 10，arm64 | [0.2.1 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/Crafting-Table-0.2.1-android-arm64.apk) | 由本人在手机上确认安装。旧版可直接覆盖安装并沿用登录。首次使用时填写与电脑相同的中心地址和管理凭据。 |
+| 树莓派 4B，64 位系统 | [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/crafting-table-0.2.1-aarch64-unknown-linux-gnu.tar.gz) | 在中心登记设备，板上用自己的配对文件启动执行端。 |
+| 阿里云 Linux | [x86-64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/crafting-table-0.2.1-x86_64-unknown-linux-gnu.tar.gz) · [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/crafting-table-0.2.1-aarch64-unknown-linux-gnu.tar.gz) | 用 `uname -m` 确认架构，再按包内说明运行中心与云端执行端。 |
 
-安装文件的完整性可对照 [SHA-256 清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.0/SHA256SUMS.txt)。本轮使用个人开发签名生成 Android 包，Windows 包为未签名的个人试用构建。
+安装文件的完整性可对照 [SHA-256 清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/SHA256SUMS.txt)。本轮使用个人开发签名生成 Android 包，Windows 包为未签名的个人试用构建。
 
 **先在 Windows 试用。** 打开开始菜单里的「启动本机测试中心」，保持其窗口运行。打开「工作台」，在「设置」中连接 `http://127.0.0.1:8765`，管理凭据见 `%LOCALAPPDATA%\Antou\center\owner.key`。这个中心的数据会保存在本机。首次登录后可新建项目或直接发起独立对话。
 
-**试一次两页 PDF。** 在独立对话点「添加 PDF」，选择[两页样本](tests/two-pages.pdf)，提交。任务完成后可保存两张 PNG 或一个 ZIP。执行 PDF 的节点需要 Poppler 的 `pdfinfo` 和 `pdftoppm` 在 PATH 中，也可以将环境变量 `ANTOU_POPPLER_BIN` 指向其目录。在执行端运行 `antou-worker --capabilities` 可以确认是否提供 `pdf` 能力。
+**使用附件。** 在对话里点「添加附件」，用文字说明要做什么。比如选择[两页样本](tests/two-pages.pdf)，写「把附件逐页转成 PNG」，点「发送」。中心会把这类明确的转换指令交给支持 PDF 的执行端，原件和结果都留在同一段对话。也可以选同一个附件，请模型概括内容。执行转换的节点需要 Poppler 中的 `pdfinfo` 和 `pdftoppm`，可以用 `antou-worker --capabilities` 检查 `pdf`。
 
 **使用自己的云中心。** 解压 Linux 服务包后，运行 `sudo sh ./install-server.sh --with-worker` 安装中心和云端执行端。安装程序会保留已有项目和设备配对。在阿里云 ECS 上，如果 Tailscale 拦截了云机自己的 DNS 应答，安装程序会检测并提供一次性修复。手机和 Windows 连接同一个私网 HTTPS 地址，各执行设备使用独立配对文件。重装客户端无需重新配置云机的 DNS。[网络准备](NETWORK-SETUP.md) · [Linux 安装与配对](packaging/linux/INSTALL.md)
 

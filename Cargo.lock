@@ -255,7 +255,7 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "antou-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "png",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "antou-center"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "antou-mobile-platform"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "antou-app",
  "jni 0.22.4",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "antou-worker"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

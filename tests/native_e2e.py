@@ -171,9 +171,29 @@ def main():
                 return record
 
             pdf = (ROOT / "tests" / "two-pages.pdf").read_bytes()
-            request = {"id": str(uuid4()), "kind": "pdf", "prompt": "转图片", "target": "center",
-                       "project": project, "filename": "two-pages.pdf", "pdf": base64.b64encode(pdf).decode()}
+            file = {"name": "two-pages.pdf", "data": base64.b64encode(pdf).decode()}
+            model_calls = len(fixture.requests)
+            request = {"id": str(uuid4()), "kind": "chat", "prompt": "请把附件 PDF 逐页转成 PNG。",
+                       "target": "center", "project": project, "attachment": file}
             result = run_job(request)
+            assert result["kind"] == "pdf" and len(fixture.requests) == model_calls
+            assert api(url, f"/api/jobs/{result['id']}/attachment", owner, raw=True) == pdf
+            legacy_request = {"id": str(uuid4()), "kind": "pdf", "prompt": "转图片", "target": "center",
+                              "project": project, "filename": file["name"], "pdf": file["data"]}
+            legacy_pdf = run_job(legacy_request)
+            assert legacy_pdf["pages"] == 2
+            try:
+                api(url, "/api/jobs", owner, {**request, "id": str(uuid4()), "attachment": {
+                    "name": "invalid.pdf", "data": base64.b64encode(b"not a PDF").decode(),
+                }})
+            except HTTPError as exc:
+                assert exc.code == 400
+            else:
+                raise AssertionError("an invalid PDF was accepted for page conversion")
+            reading = run_job({**request, "id": str(uuid4()), "prompt": "概括这个 PDF，解释如何逐页转成 PNG"})
+            assert reading["kind"] == "chat" and len(fixture.requests) == model_calls + 1
+            assert api(url, f"/api/jobs/{reading['id']}/attachment", owner, raw=True) == pdf
+            print("PASS same attachment submission for PDF conversion and model questions; legacy PDF request still works")
             archive_path = "/api/artifacts/" + result["id"] + "/pages.zip"
             archive = api(url, archive_path, owner, raw=True)
             with ZipFile(io.BytesIO(archive)) as z:

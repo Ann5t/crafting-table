@@ -52,8 +52,8 @@ mod windows {
             Ok(())
         }
 
-        fn pick_input(&self, pdf_only: bool) -> Result<Option<InputFile>, String> {
-            let Some(path) = dialog(None, pdf_only)? else {
+        fn pick_input(&self) -> Result<Option<InputFile>, String> {
+            let Some(path) = dialog(None)? else {
                 return Ok(None);
             };
             let name = path
@@ -69,7 +69,7 @@ mod windows {
         }
 
         fn pick_output(&self, name: &str) -> Result<Option<Box<dyn Write + Send>>, String> {
-            let Some(path) = dialog(Some(name), false)? else {
+            let Some(path) = dialog(Some(name))? else {
                 return Ok(None);
             };
             let parent = path.parent().ok_or("无法读取保存位置。")?;
@@ -135,14 +135,9 @@ mod windows {
         }
     }
 
-    fn dialog(save_as: Option<&str>, pdf_only: bool) -> Result<Option<PathBuf>, String> {
+    fn dialog(save_as: Option<&str>) -> Result<Option<PathBuf>, String> {
         let mut selected = vec![0_u16; 32768];
-        let filter = if pdf_only {
-            "PDF 文件\0*.pdf\0\0"
-        } else {
-            "全部文件\0*.*\0\0"
-        };
-        let filter: Vec<u16> = filter.encode_utf16().collect();
+        let filter: Vec<u16> = "全部文件\0*.*\0\0".encode_utf16().collect();
         let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST;
         let title = match save_as {
             Some(name) => {
@@ -155,11 +150,7 @@ mod windows {
             }
             None => {
                 flags |= OFN_FILEMUSTEXIST;
-                if pdf_only {
-                    "选择 PDF\0"
-                } else {
-                    "选择项目资料\0"
-                }
+                "选择文件\0"
             }
         };
         let title: Vec<u16> = title.encode_utf16().collect();
@@ -245,7 +236,7 @@ impl Platform for DesktopPlatform {
         Err("此平台仅在本次运行期间保留本机数据。".to_owned())
     }
 
-    fn pick_input(&self, _: bool) -> Result<Option<InputFile>, String> {
+    fn pick_input(&self) -> Result<Option<InputFile>, String> {
         Err("此平台的文件选择暂未接入。".to_owned())
     }
 
