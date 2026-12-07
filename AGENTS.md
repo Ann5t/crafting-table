@@ -1,6 +1,6 @@
 # 工作台开发约定
 
-产品定义见[短 PRD](docs/工作台-产品定义-v0.7.docx)。Rust 开发遵循[技术方案](TECHNICAL-PLAN.md)，验收以[测试方案](TEST-PLAN.md)为准。Windows 与 Android 的交互改动在独立应用中交付，Python 网页原型可用于对照业务行为。
+产品定义见[短 PRD](docs/工作台-产品定义-v0.7.docx)。Rust 开发遵循[产品与架构](docs/architecture.md)，验收以[验证记录](docs/verification.md)为准。Windows 与 Android 的交互改动在独立应用中交付。[Python 网页原型](legacy/python/README.md)用于对照旧版行为及复验数据迁移。
 
 需求用「用户在什么情况下想完成什么、怎样看出已完成」写入验收表。Rust 评审逐项检查所有权、复制、错误处理和涉及热路径的分配，并用发布构建测量。[Job Stories](https://github.com/phuryn/pm-skills/blob/main/pm-execution/skills/job-stories/SKILL.md) · [Rust Best Practices](https://github.com/apollographql/skills/blob/main/skills/rust-best-practices/SKILL.md)
 

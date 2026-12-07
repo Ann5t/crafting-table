@@ -59,7 +59,7 @@ Source: "{#BuildDir}\crafting-table-center.exe"; DestDir: "{app}"; Flags: ignore
 Source: "{#BuildDir}\crafting-table-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Start-LocalCenter.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\backup_center.py"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\NETWORK-SETUP.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\docs\network-setup.md"; DestDir: "{app}"; DestName: "NETWORK-SETUP.md"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{cm:ProductName}"; Filename: "{app}\crafting-table.exe"; WorkingDir: "{app}"; Check: CanWriteMenuShortcut

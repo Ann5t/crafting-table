@@ -4,6 +4,7 @@ state/
 *.device.json
 *.device.outbox/
 target/
+/dist/
 *.outbox/
 
 # Local credentials and device data

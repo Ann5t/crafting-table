@@ -23,8 +23,8 @@ from zipfile import ZipFile
 from PIL import Image
 import project_checks
 
-ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "tests" / "two-pages.pdf"
+PROTOTYPE = Path(__file__).resolve().parents[1]
+FIXTURE = PROTOTYPE.parents[1] / "tests" / "two-pages.pdf"
 BOOT = """
 import operations, os, runpy, sys, time
 from pathlib import Path
@@ -129,7 +129,7 @@ def run(temp, args, stack):
 
     def launch(label, argv, **env):
         log = stack.enter_context((temp / (label + ".log")).open("ab"))
-        proc = subprocess.Popen([sys.executable,"-c",BOOT,*map(str,argv)],cwd=ROOT,
+        proc = subprocess.Popen([sys.executable,"-c",BOOT,*map(str,argv)],cwd=PROTOTYPE,
                                 env={**base_env,**env},stdout=log,stderr=log)
         stack.callback(stop,proc)
         return proc
@@ -187,7 +187,7 @@ def run(temp, args, stack):
 
     def pair(name, path):
         subprocess.run([sys.executable,"server.py","--data",str(state_dir),"pair",name,"--out",str(path),"--server",url],
-                       check=True, cwd=ROOT, env=base_env, stdout=subprocess.PIPE)
+                       check=True, cwd=PROTOTYPE, env=base_env, stdout=subprocess.PIPE)
         cfg = json.loads(path.read_text())
         return {"Authorization":"Bearer " + cfg["token"],"X-Device":cfg["id"]}
 
@@ -249,12 +249,12 @@ def run(temp, args, stack):
     project_checks.exercise(call_owner,node_post,rejected,post,job,completed,probe,paired,FIXTURE)
 
     if args.browser_python:
-        argv = [str(args.browser_python.resolve()),str(ROOT/"tests"/"browser_smoke.py"),url,str(key_path),str(FIXTURE),str(closed_flag)]
+        argv = [str(args.browser_python.resolve()),str(PROTOTYPE/"tests"/"browser_smoke.py"),url,str(key_path),str(FIXTURE),str(closed_flag)]
         if args.browser_exe:
             argv.extend(["--browser-exe",str(args.browser_exe.resolve())])
         if args.screens:
             argv.extend(["--screens",str(args.screens.resolve())])
-        subprocess.run(argv,cwd=ROOT,env=base_env,check=True,timeout=85)
+        subprocess.run(argv,cwd=PROTOTYPE,env=base_env,check=True,timeout=85)
 
 
 if __name__ == "__main__":

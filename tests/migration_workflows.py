@@ -14,7 +14,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 from native_e2e import CENTER_BIN, HIDDEN, ROOT, api, free_port, healthy, stop, until
 
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "legacy" / "python"))
 import library
 from store import Store
 
