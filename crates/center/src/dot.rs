@@ -3,6 +3,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(crate) mod assistant;
 mod evidence;
 
 use crate::{
@@ -138,6 +139,7 @@ pub(crate) fn evidence(db: &Connection, project: &str, source: Evidence<'_>) -> 
     if source.text.is_empty() {
         return Ok(());
     }
+    assistant::observe(db, project, &source)?;
     let watches = select(
         db,
         "SELECT id,phrase FROM project_watches WHERE project=?1 AND seed_sha<>?2",

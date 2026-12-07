@@ -76,7 +76,11 @@ fn provider_authentication_and_quota_failures_keep_receipts() -> Result<()> {
         };
         let mut receipt = Receipt::default();
         let failure = api
-            .completion(&json!({"model":"fixture-model"}), &mut receipt)
+            .completion(
+                &mut json!({"model":"fixture-model"}),
+                &mut receipt,
+                &Reply::default(),
+            )
             .unwrap_err();
         finish.join().unwrap();
         let result = receipt.failure(failure.code, failure.message);
@@ -203,7 +207,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
         secret: &key,
     };
     let mut receipt = Receipt::default();
-    let message = conversation(&job, &remote, &api, &mut receipt).unwrap();
+    let message = conversation(&job, &remote, &api, &mut receipt, &Reply::default()).unwrap();
     finish.join().unwrap();
     let mut result = receipt.success(&message);
     result["id"] = job["id"].clone();

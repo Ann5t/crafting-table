@@ -3,15 +3,19 @@
 mod api;
 #[cfg(not(target_os = "android"))]
 mod desktop;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod dictation;
 mod drafts;
+mod media;
 mod platform;
+mod replies;
 mod session;
 mod view;
 mod worker;
 
 #[cfg(not(target_os = "android"))]
 pub use desktop::DesktopPlatform;
-pub use platform::{InputFile, LocalRecord, Platform, Settings};
+pub use platform::{FileDrop, FileDropHandler, InputFile, LocalRecord, Platform, Settings};
 
 slint::include_modules!();
 

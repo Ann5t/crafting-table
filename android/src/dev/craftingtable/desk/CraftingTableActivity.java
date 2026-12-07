@@ -2,16 +2,20 @@ package dev.craftingtable.desk;
 
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.util.Log;
+import android.view.DragAndDropPermissions;
+import android.view.DragEvent;
 import android.webkit.MimeTypeMap;
 
 import java.io.IOException;
@@ -28,7 +32,7 @@ import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
-/** Connects the native Rust window to Android's document picker and Keystore. */
+/** Connects the native Rust window to Android's file and credential services. */
 public final class CraftingTableActivity extends NativeActivity {
     private static final int OPEN_DOCUMENT = 1;
     private static final int CREATE_DOCUMENT = 2;
@@ -46,11 +50,87 @@ public final class CraftingTableActivity extends NativeActivity {
     private final ExecutorService documents = Executors.newSingleThreadExecutor();
     private int pickerRequest;
     private long pickerTicket;
+    private long nextDropTicket = 1;
+    private boolean openingDrop;
 
     private static native void documentResult(long ticket, int fd, String name, String error);
+    private static native void documentDragChanged(boolean active);
+    private static native void documentDropStarted(long ticket);
+    private static native void documentDropResult(long ticket, int fd, String name, String error);
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        getWindow().getDecorView().setOnDragListener((view, event) -> {
+            switch (event.getAction()) {
+                case DragEvent.ACTION_DRAG_STARTED:
+                    return event.getClipDescription() != null && !openingDrop;
+                case DragEvent.ACTION_DRAG_ENTERED:
+                    documentDragChanged(true);
+                    return true;
+                case DragEvent.ACTION_DRAG_EXITED:
+                case DragEvent.ACTION_DRAG_ENDED:
+                    documentDragChanged(false);
+                    return true;
+                case DragEvent.ACTION_DROP:
+                    return dropDocument(event);
+                default:
+                    return true;
+            }
+        });
+    }
+
+    private boolean dropDocument(DragEvent event) {
+        ClipData clip = event.getClipData();
+        if (openingDrop || clip == null || clip.getItemCount() == 0) {
+            return false;
+        }
+        long ticket = nextDropTicket++;
+        if (clip.getItemCount() != 1) {
+            documentDropStarted(ticket);
+            documentDropResult(ticket, -1, null, "一次可添加一个附件。");
+            return true;
+        }
+        Uri uri = clip.getItemAt(0).getUri();
+        if (uri == null || !"content".equals(uri.getScheme())) {
+            return false;
+        }
+        documentDropStarted(ticket);
+        DragAndDropPermissions permission = requestDragAndDropPermissions(event);
+        openingDrop = true;
+        documents.execute(() -> openDroppedDocument(ticket, uri, permission));
+        return true;
+    }
+
+    private void openDroppedDocument(long ticket, Uri uri, DragAndDropPermissions permission) {
+        try (ParcelFileDescriptor file = getContentResolver().openFileDescriptor(uri, "r")) {
+            if (file == null) {
+                throw new IOException("Document provider declined the request");
+            }
+            documentDropResult(ticket, file.getFd(), displayName(uri), null);
+        } catch (IOException | RuntimeException error) {
+            documentDropResult(ticket, -1, null, "无法读取拖入的文件。");
+        } finally {
+            runOnUiThread(() -> {
+                if (permission != null) {
+                    permission.release();
+                }
+                openingDrop = false;
+            });
+        }
+    }
 
     public String cachePath() {
         return getCacheDir().getAbsolutePath();
+    }
+
+    public boolean openBrowser(String address) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address)));
+            return true;
+        } catch (ActivityNotFoundException | SecurityException error) {
+            return false;
+        }
     }
 
     public void requestDocument(long ticket, String outputName) {
@@ -143,6 +223,15 @@ public final class CraftingTableActivity extends NativeActivity {
             }
         } catch (RuntimeException ignored) {
             // Some providers grant access to file data without providing metadata.
+        }
+        try {
+            String mime = getContentResolver().getType(uri);
+            String extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+            if (extension != null) {
+                return "文件." + extension;
+            }
+        } catch (RuntimeException ignored) {
+            // An external provider may only grant access to file data.
         }
         return "文件";
     }

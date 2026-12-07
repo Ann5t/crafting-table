@@ -1,10 +1,10 @@
 //! JNI bridge between the shared app and Android's document and credential APIs.
 
-use crafting_table_app::{InputFile, LocalRecord, Platform};
+use crafting_table_app::{FileDrop, FileDropHandler, InputFile, LocalRecord, Platform};
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::refs::Global;
-use jni::sys::{jint, jlong};
+use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
 use slint::android::AndroidApp;
 use std::fs::File;
@@ -26,6 +26,7 @@ struct PendingDocument {
 
 static NEXT_TICKET: AtomicI64 = AtomicI64::new(1);
 static DOCUMENT_REQUEST: Mutex<Option<PendingDocument>> = Mutex::new(None);
+static FILE_DROPS: Mutex<Option<FileDropHandler>> = Mutex::new(None);
 
 struct AndroidPlatform {
     vm: JavaVM,
@@ -115,6 +116,24 @@ impl AndroidPlatform {
 }
 
 impl Platform for AndroidPlatform {
+    fn open_browser(&self, url: &str) -> Result<(), String> {
+        let opened = self.call("无法打开系统浏览器。", |env| {
+            let url = JString::from_str(env, url)?;
+            env.call_method(
+                &self.activity,
+                jni_str!("openBrowser"),
+                jni_sig!((java.lang.String) -> boolean),
+                &[JValue::Object(&url)],
+            )?
+            .z()
+        })?;
+        if opened {
+            Ok(())
+        } else {
+            Err("无法打开系统浏览器，请在浏览器访问 auth.openai.com/codex/device。".into())
+        }
+    }
+
     fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         self.call("无法读取本机保存的数据。", |env| {
             let name = JString::from_str(env, record.name())?;
@@ -157,6 +176,12 @@ impl Platform for AndroidPlatform {
         })
     }
 
+    fn set_file_drop_handler(&self, handler: FileDropHandler) {
+        if let Ok(mut current) = FILE_DROPS.lock() {
+            *current = Some(handler);
+        }
+    }
+
     fn pick_output(&self, name: &str) -> Result<Option<Box<dyn Write + Send>>, String> {
         self.request_document(Some(name))
             .map(|picked| picked.map(|(_, file)| Box::new(file) as Box<dyn Write + Send>))
@@ -175,6 +200,75 @@ fn take_request(ticket: i64) -> Option<PendingDocument> {
     None
 }
 
+fn read_document<'caller>(
+    env: &mut Env<'caller>,
+    fd: jint,
+    name: &JString<'caller>,
+    error: &JString<'caller>,
+) -> jni::errors::Result<DocumentResult> {
+    Ok(if !error.is_null() {
+        Err(error.try_to_string(env)?)
+    } else if fd < 0 {
+        Ok(None)
+    } else {
+        // Java keeps its descriptor open until this call returns.
+        let descriptor = unsafe { BorrowedFd::borrow_raw(fd) };
+        let name = name.try_to_string(env)?;
+        descriptor
+            .try_clone_to_owned()
+            .map(|owned| Some((name, File::from(owned))))
+            .map_err(|error| format!("无法打开所选文件 · {error}"))
+    })
+}
+
+fn file_drop(event: FileDrop) {
+    let handler = FILE_DROPS.lock().ok().and_then(|current| current.clone());
+    if let Some(handler) = handler {
+        handler(event);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentDragChanged(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    active: jboolean,
+) {
+    file_drop(FileDrop::Hover(active));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentDropStarted(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    ticket: jlong,
+) {
+    file_drop(FileDrop::Started(ticket));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentDropResult<'caller>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    ticket: jlong,
+    fd: jint,
+    name: JString<'caller>,
+    error: JString<'caller>,
+) {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let input = read_document(env, fd, &name, &error)?
+                .and_then(|document| document.ok_or_else(|| "无法读取拖入的文件。".to_owned()))
+                .map(|(name, file)| InputFile {
+                    name,
+                    read: Box::new(file),
+                });
+            file_drop(FileDrop::Finished(ticket, input));
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentResult<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
@@ -189,20 +283,7 @@ extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentRes
     };
     unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
-            let result = if !error.is_null() {
-                Err(error.try_to_string(env)?)
-            } else if fd < 0 {
-                Ok(None)
-            } else {
-                // Java keeps this ParcelFileDescriptor open until the call returns.
-                // Clone it so Rust can stream after Java closes its copy.
-                let descriptor = unsafe { BorrowedFd::borrow_raw(fd) };
-                let name = name.try_to_string(env)?;
-                descriptor
-                    .try_clone_to_owned()
-                    .map(|owned| Some((name, File::from(owned))))
-                    .map_err(|error| format!("无法打开所选文件 · {error}"))
-            };
+            let result = read_document(env, fd, &name, &error)?;
             let _ = pending.result.send(result);
             Ok(())
         })
@@ -219,6 +300,9 @@ fn android_main(app: AndroidApp) {
 fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let platform = AndroidPlatform::new(&app)?;
     slint::android::init(app)?;
-    crafting_table_app::run(Arc::new(platform))?;
-    Ok(())
+    let result = crafting_table_app::run(Arc::new(platform));
+    if let Ok(mut handler) = FILE_DROPS.lock() {
+        *handler = None;
+    }
+    Ok(result?)
 }

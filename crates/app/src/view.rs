@@ -1,13 +1,14 @@
+use crate::MediaKind;
 use crate::api::{
     Device, ExternalSources, Job, JobReference, Material, MaterialHistory, ProjectEvent, SearchHit,
     Source, State,
 };
 use crate::{
-    Action, ActivityItem, CitationItem, DocumentItem, Entry, EvidenceItem, LeadItem, MainWindow,
-    SearchItem, TimelineItem,
+    Action, ActivityItem, CitationItem, DocumentItem, Entry, EvidenceItem, MainWindow, SearchItem,
+    SourceItem, TimelineItem,
 };
 use reqwest::Url;
-use slint::{ModelRc, VecModel};
+use slint::{Model, ModelRc, VecModel};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,12 +17,24 @@ pub(crate) fn rows<T: Clone + 'static>(values: Vec<T>) -> ModelRc<T> {
 }
 
 pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversation: &str) {
+    let thumbnails: HashMap<_, _> = ui
+        .get_turns()
+        .iter()
+        .filter(|row| row.thumbnail_requested)
+        .map(|row| (row.id, (row.media, row.media_pages, row.thumbnail)))
+        .collect();
     let project = state
         .projects
         .iter()
         .find(|project| project.id == project_id);
     ui.set_selected_project(project_id.into());
     ui.set_selected_thread(conversation.into());
+    let dot = state
+        .dot
+        .as_ref()
+        .map_or("", |dot| dot.conversation.as_str());
+    ui.set_dot_conversation(dot.into());
+    ui.set_dot_unread(state.dot.as_ref().is_some_and(|dot| dot.unread.is_some()));
     ui.set_version_history_available(state.supports("material_history"));
     ui.set_timeline_available(state.supports("project_timeline"));
     ui.set_sources_available(state.supports("dot_sources"));
@@ -57,19 +70,9 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
             })
             .collect(),
     ));
-    ui.set_device_status(rows(
-        state
-            .devices
-            .iter()
-            .map(|device| Entry {
-                id: device.id.as_str().into(),
-                label: format!(
-                    "{} · {}",
-                    device_name(&device.id),
-                    if device.online { "在线" } else { "离线" }
-                )
-                .into(),
-            })
+    ui.set_dot_project_labels(rows(
+        std::iter::once("跟进项目".into())
+            .chain(state.projects.iter().map(|item| item.name.as_str().into()))
             .collect(),
     ));
 
@@ -97,7 +100,8 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
             .get(id)
             .copied()
             .unwrap_or_else(|| job.project.as_deref().unwrap_or_default());
-        if job.archived != archived
+        if id == dot
+            || job.archived != archived
             || (placement != project_id && !placement.is_empty())
             || !displayed.insert(id)
         {
@@ -116,12 +120,14 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
     }
     ui.set_threads(rows(threads));
     ui.set_independent_threads(rows(independent));
-    ui.set_conversation_name(
+    ui.set_conversation_name(if !dot.is_empty() && conversation == dot {
+        "Dot".into()
+    } else {
         titles
             .get(conversation)
             .map_or_else(String::new, |text| title(text))
-            .into(),
-    );
+            .into()
+    });
     let available: HashMap<_, _> = state
         .materials
         .iter()
@@ -141,22 +147,24 @@ pub(crate) fn render(ui: &MainWindow, state: &State, project_id: &str, conversat
     ui.set_turns(rows(
         visible_jobs
             .iter()
-            .map(|job| turn(state, job, &available))
+            .map(|job| {
+                let mut row = turn(state, job, &available);
+                if let Some((kind, pages, thumbnail)) = thumbnails.get(&row.id)
+                    && row.media == *kind
+                {
+                    row.thumbnail_requested = true;
+                    row.thumbnail = thumbnail.clone();
+                    if row.media == MediaKind::Pdf {
+                        row.media_pages = *pages;
+                    }
+                }
+                row
+            })
             .collect(),
     ));
     ui.set_evidence(rows(evidence(state, &visible_jobs, &available)));
-    ui.set_tasks(rows(
-        state
-            .jobs
-            .iter()
-            .filter(|job| {
-                job.project.as_deref().unwrap_or_default() == project_id && job.archived == archived
-            })
-            .map(|job| summary(state, job))
-            .collect(),
-    ));
     render_materials(ui, state, project_id);
-    render_leads(ui, state, project_id);
+    render_notice_source(ui, state, project_id);
 }
 
 fn evidence(
@@ -254,72 +262,52 @@ pub(crate) fn render_search(ui: &MainWindow, hits: &[SearchHit], has_more: bool)
     ui.set_search_has_more(has_more);
 }
 
-pub(crate) fn render_leads(ui: &MainWindow, state: &State, project_id: &str) {
-    ui.set_dot_available(state.watches.is_some() && state.notices.is_some());
-    let watches = state.watches.as_deref().unwrap_or_default();
-    ui.set_watches(rows(
-        watches
-            .iter()
-            .filter(|watch| watch.project == project_id)
-            .map(|watch| Entry {
-                id: watch.id.as_str().into(),
-                label: watch.phrase.as_str().into(),
-            })
-            .collect(),
-    ));
-    let archived = ui.get_archived_open();
+pub(crate) fn render_notice_source(ui: &MainWindow, state: &State, project_id: &str) {
     let focus = ui.get_focused_notice();
-    let notices = state.notices.as_deref().unwrap_or_default();
-    ui.set_leads(rows(
-        notices
-            .iter()
-            .filter(|notice| {
-                notice.project == project_id
-                    && notice.archived == archived
-                    && (focus.is_empty() || focus == notice.id.as_str())
-            })
-            .map(|notice| {
-                let available = state.materials.iter().any(|material| {
-                    notice.material.as_deref() == Some(material.id.as_str())
-                        && material.project == project_id
-                        && material.sha == notice.sha
-                        && material.status == "active"
-                });
-                LeadItem {
-                    id: notice.id.as_str().into(),
-                    phrase: notice.phrase.as_str().into(),
-                    source: if notice.name.is_empty() {
-                        match notice.source_kind.as_deref() {
-                            Some("result") => "任务结果",
-                            Some("feed") => "外部来源",
-                            _ => "项目资料",
-                        }
-                        .into()
-                    } else {
-                        notice.name.as_str().into()
-                    },
-                    excerpt: notice.excerpt.as_str().into(),
-                    source_url: safe_source_url(notice.source_url.as_deref().unwrap_or(""))
-                        .unwrap_or("")
-                        .into(),
-                    job_id: notice
-                        .source_url
-                        .as_deref()
-                        .and_then(|url| url.strip_prefix("job:"))
-                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                        .map_or_else(String::new, |id| id.to_string())
-                        .into(),
-                    reason: notice.reason.as_deref().unwrap_or("").into(),
-                    next_step: notice.next_step.as_deref().unwrap_or("").into(),
-                    material: if available || state.supports("material_history") {
-                        notice.material.as_deref().unwrap_or("").into()
-                    } else {
-                        "".into()
-                    },
-                }
-            })
-            .collect(),
-    ));
+    let Some(notice) = state
+        .notices
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|notice| notice.project == project_id && focus == notice.id.as_str())
+    else {
+        ui.set_notice_source(SourceItem::default());
+        return;
+    };
+    let available = state.supports("material_history")
+        || state.materials.iter().any(|material| {
+            notice.material.as_deref() == Some(material.id.as_str())
+                && material.project == project_id
+                && material.sha == notice.sha
+                && material.status == "active"
+        });
+    let url = notice.source_url.as_deref().unwrap_or("");
+    ui.set_notice_source(SourceItem {
+        id: notice.id.as_str().into(),
+        name: if notice.name.is_empty() {
+            match notice.source_kind.as_deref() {
+                Some("result") => "执行结果",
+                Some("feed") => "外部来源",
+                _ => "项目资料",
+            }
+            .into()
+        } else {
+            notice.name.as_str().into()
+        },
+        excerpt: notice.excerpt.as_str().into(),
+        source_url: safe_source_url(url).unwrap_or("").into(),
+        job_id: url
+            .strip_prefix("job:")
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map_or_else(String::new, |id| id.to_string())
+            .into(),
+        material: notice
+            .material
+            .as_deref()
+            .filter(|_| available)
+            .unwrap_or("")
+            .into(),
+    });
 }
 
 pub(crate) fn render_materials(ui: &MainWindow, state: &State, project_id: &str) {
@@ -372,11 +360,11 @@ fn device_label(device: &Device) -> String {
 }
 
 pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: &str) {
-    let mut choices = vec!["DeepSeek API".into(), "MiniMax API".into()];
-    if state.has_codex() {
-        choices.push("Codex 订阅".into());
-    }
-    ui.set_model_settings_labels(rows(choices));
+    ui.set_model_settings_labels(rows(vec![
+        "DeepSeek".into(),
+        "MiniMax".into(),
+        "Codex 订阅".into(),
+    ]));
     let connection = state
         .connections
         .as_ref()
@@ -619,7 +607,9 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
         || format!("分派给 {target}"),
         |node| format!("执行端 {node}"),
     );
-    let detail = if job.kind == "pdf" {
+    let detail = if job.kind == "dot" {
+        String::new()
+    } else if job.kind == "pdf" {
         format!("{location} · PDF 转 PNG")
     } else if job.kind == "research" {
         let operation = job.operation.as_deref().unwrap_or("");
@@ -653,7 +643,7 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
 }
 
 fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> TimelineItem {
-    let pages = job.pages.unwrap_or(0).min(512);
+    let pages = job.pages.unwrap_or(0);
     let credential = match job.credential_source.as_deref() {
         Some("managed") => Some("中心配置的密钥"),
         Some("environment") => Some("设备配置的密钥"),
@@ -691,6 +681,19 @@ fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> Timel
         }
     }
     let attachment = attachment_name(state, job);
+    let (media, media_title) = if pages > 0 {
+        (MediaKind::Pages, "转换页面")
+    } else if let Some(name) = attachment.filter(|_| state.supports("attachment_preview")) {
+        let extension = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        let kind = match extension.to_ascii_lowercase().as_str() {
+            "pdf" => MediaKind::Pdf,
+            "png" | "jpg" | "jpeg" | "webp" | "gif" => MediaKind::Image,
+            _ => MediaKind::None,
+        };
+        (kind, name)
+    } else {
+        (MediaKind::None, "")
+    };
     TimelineItem {
         prompt: job.prompt.as_str().into(),
         result: job
@@ -704,11 +707,9 @@ fn turn(state: &State, job: &Job, available: &HashMap<&str, &Material>) -> Timel
         attachment_detail: attachment
             .map_or_else(String::new, |_| attachment_detail(job))
             .into(),
-        page_labels: rows(
-            (1..=pages)
-                .map(|number| format!("第 {number} 页").into())
-                .collect(),
-        ),
+        media,
+        media_title: media_title.into(),
+        media_pages: i32::from(pages),
         sources: rows(
             job.sources
                 .iter()

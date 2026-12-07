@@ -1,4 +1,5 @@
 use super::{command, executable, process, process_output};
+use crate::replies::Reply;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -11,6 +12,9 @@ use std::{
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+mod cloud;
+pub(crate) use cloud::run as cloud_codex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,8 +47,11 @@ fn parse_login(success: bool, output: &[u8]) -> Login {
 
 fn login_state(exe: &Path) -> Login {
     let mut status = command(exe.as_os_str());
-    status.args(["login", "status"]);
-    match process_output(status, None, Duration::from_secs(4), true) {
+    status
+        .args(["login", "status"])
+        .env_remove("CODEX_API_KEY")
+        .env_remove("OPENAI_API_KEY");
+    match process_output(status, None, Duration::from_secs(4), true, None) {
         Ok((exit, bytes)) => parse_login(exit.success(), &Zeroizing::new(bytes)),
         Err(_) => Login::Unavailable,
     }
@@ -264,20 +271,11 @@ pub(crate) fn bind(dir: &Path, id: &str) -> Result<()> {
         Err(e) => Err(e.error.into()),
     }
 }
-pub(crate) fn chat(job: &Value) -> Result<Value> {
+pub(crate) fn chat(job: &Value, reply: &Reply) -> Result<Value> {
     let dir = workspace().context("此设备尚未选择 Codex 工作目录")?;
     ensure!(available(), "请在执行设备的官方 Codex 中登录 ChatGPT");
-    let requested = job["model"]
-        .as_str()
-        .filter(|m| !m.is_empty())
-        .unwrap_or("gpt-6.2-sol");
-    ensure!(
-        requested.len() <= 100
-            && requested
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
-        "模型名无效"
-    );
+    let requested = job["model"].as_str().filter(|model| !model.is_empty());
+    ensure!(requested.is_none_or(valid_model), "模型名无效");
     let previous = job["session"].as_str().map(Uuid::parse_str).transpose()?;
     let previous_turn = if let Some(id) = previous {
         ensure!(
@@ -324,23 +322,23 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
         "computer_use",
         "--disable",
         "multi_agent",
-        "-m",
-        requested,
     ]);
+    if let Some(model) = requested {
+        cmd.args(["-m", model]);
+    }
     cmd.env_remove("CODEX_API_KEY").env_remove("OPENAI_API_KEY");
     if let Some(id) = previous {
         cmd.arg("resume").arg(id.to_string());
     }
     cmd.arg("-");
     let prompt = job["prompt"].as_str().context("缺少本次消息")?;
-    let (ok, events) = process(cmd, Some(prompt.as_bytes()), Duration::from_secs(240))?;
     let mut thread = None;
     let mut response = None;
     let mut completed = false;
     let mut failure = None;
-    for line in events.split(|b| *b == b'\n') {
+    let mut event_line = |line: &[u8]| {
         let Ok(event) = serde_json::from_slice::<Value>(line) else {
-            continue;
+            return;
         };
         match event["type"].as_str() {
             Some("thread.started") => {
@@ -348,8 +346,13 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
                     .as_str()
                     .and_then(|s| Uuid::parse_str(s).ok())
             }
-            Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                response = event["item"]["text"].as_str().map(str::to_owned)
+            Some("item.updated" | "item.completed") if event["item"]["type"] == "agent_message" => {
+                if let Some(text) = event["item"]["text"].as_str() {
+                    reply.replace(text);
+                    if event["type"] == "item.completed" {
+                        response = Some(text.to_owned());
+                    }
+                }
             }
             Some("turn.completed") => completed = true,
             Some("error" | "turn.failed") => {
@@ -364,7 +367,14 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
             }
             _ => {}
         }
-    }
+    };
+    let (ok, _) = process_output(
+        cmd,
+        Some(prompt.as_bytes()),
+        Duration::from_secs(240),
+        false,
+        Some(&mut event_line),
+    )?;
     if !ok.success() || !completed {
         let (code, message) = failure.unwrap_or((
             "provider",
@@ -405,6 +415,14 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
         json!({"message":text,"session":id.to_string(),"workspace":dir.to_string_lossy(),"workspace_revision":workspace_revision(&dir),
         "actual_model":model,"provider_request":turn,"request_attempted":true}),
     )
+}
+
+fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 100
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
 }
 
 fn workspace_revision(dir: &Path) -> String {

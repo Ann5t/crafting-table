@@ -40,7 +40,7 @@ pub(crate) struct State {
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(default)]
-    pub watches: Option<Vec<Watch>>,
+    pub dot: Option<Dot>,
     #[serde(default)]
     pub notices: Option<Vec<Notice>>,
     #[serde(default)]
@@ -49,6 +49,9 @@ pub(crate) struct State {
 
 impl State {
     pub fn conversation_project(&self, id: &str) -> Option<&str> {
+        if self.dot.as_ref().is_some_and(|dot| dot.conversation == id) {
+            return Some("");
+        }
         if let Some(conversation) = self
             .conversations
             .as_deref()
@@ -96,7 +99,7 @@ pub(crate) struct StatePatch {
     #[serde(deserialize_with = "present")]
     connections: Option<Option<BTreeMap<String, ModelConnection>>>,
     #[serde(deserialize_with = "present")]
-    watches: Option<Option<Vec<Watch>>>,
+    dot: Option<Option<Dot>>,
     #[serde(deserialize_with = "present")]
     notices: Option<Option<Vec<Notice>>>,
     #[serde(deserialize_with = "present")]
@@ -129,7 +132,7 @@ impl StatePatch {
             models,
             features,
             connections,
-            watches,
+            dot,
             notices,
             conversations,
         );
@@ -188,30 +191,23 @@ pub(crate) struct JobReference {
 }
 
 #[derive(Deserialize, PartialEq)]
-pub(crate) struct Watch {
-    pub id: String,
-    pub project: String,
-    pub phrase: String,
+pub(crate) struct Dot {
+    pub conversation: String,
+    pub unread: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct Notice {
     pub id: String,
     pub project: String,
-    pub phrase: String,
     pub material: Option<String>,
     pub name: String,
     pub sha: String,
     pub excerpt: String,
-    pub archived: bool,
     #[serde(default)]
     pub source_kind: Option<String>,
     #[serde(default)]
     pub source_url: Option<String>,
-    #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
-    pub next_step: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize, PartialEq)]
@@ -231,6 +227,27 @@ pub(crate) struct ModelConnection {
 pub(crate) struct ModelCatalog {
     pub ids: Vec<String>,
     pub source: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CloudCodexModel {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct CloudCodex {
+    pub worker: String,
+    pub models: Vec<CloudCodexModel>,
+    pub phase: String,
+    pub code: String,
+    pub attempt: Option<String>,
+}
+
+impl CloudCodex {
+    pub fn pending(&self) -> bool {
+        matches!(self.phase.as_str(), "waiting" | "verify")
+    }
 }
 
 impl Models {
@@ -300,6 +317,8 @@ pub(crate) struct Job {
     pub id: String,
     pub conversation: String,
     pub project: Option<String>,
+    #[serde(default)]
+    pub dot_project: Option<String>,
     pub kind: String,
     #[serde(default)]
     pub operation: Option<String>,
@@ -572,6 +591,16 @@ impl Connection {
         self.get(&["api", "state"])
     }
 
+    pub(crate) fn replies(&self, cursor: Option<&str>) -> Result<crate::replies::Updates, Error> {
+        let mut request = self
+            .request("GET", &["api", "replies"])?
+            .timeout(Duration::from_secs(20));
+        if let Some(cursor) = cursor {
+            request = request.query(&[("cursor", cursor)]);
+        }
+        read_json(checked(request.send()?)?)
+    }
+
     pub fn state(&self, cursor: Option<&str>) -> Result<StateUpdate, Error> {
         let route = ["api", "state"];
         let request = self
@@ -614,16 +643,29 @@ impl Connection {
         read_json(checked(response)?)
     }
 
-    pub fn preview_png(
+    pub fn preview(
         &self,
         job: &str,
         page: u16,
-    ) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
-        let filename = format!("page-{page:04}.png");
-        let response = checked(
+        original: bool,
+        thumbnail: bool,
+        modern: bool,
+    ) -> Result<(SharedPixelBuffer<Rgba8Pixel>, Option<u16>), Error> {
+        let request = if modern {
+            let source = if original { "attachment" } else { "result" };
+            self.request("GET", &["api", "previews", job, source, &page.to_string()])?
+                .query(&[("thumbnail", thumbnail)])
+        } else {
+            let filename = format!("page-{page:04}.png");
             self.request("GET", &["api", "artifacts", job, &filename])?
-                .send()?,
-        )?;
+        };
+        let timeout = if thumbnail { 4 } else { 20 };
+        let response = checked(request.timeout(Duration::from_secs(timeout)).send()?)?;
+        let pages = response
+            .headers()
+            .get("x-crafting-table-pages")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok());
         let mut bytes = Vec::new();
         response
             .take(MAX_PREVIEW_BYTES + 1)
@@ -632,11 +674,26 @@ impl Connection {
         if bytes.len() as u64 > MAX_PREVIEW_BYTES {
             return Err("页图超过预览上限，可保存到设备查看。".into());
         }
-        decode_preview(&bytes)
+        Ok((decode_preview(&bytes)?, pages))
     }
 
     pub fn model_catalog(&self, provider: &str) -> Result<ModelCatalog, Error> {
         self.get(&["api", "connections", provider, "models"])
+    }
+
+    pub fn cloud_codex(&self, method: &str, attempt: Option<&str>) -> Result<CloudCodex, Error> {
+        let scope = ["api", "codex"];
+        let cancel = ["api", "codex", attempt.unwrap_or_default()];
+        let path = if attempt.is_some() {
+            cancel.as_slice()
+        } else {
+            scope.as_slice()
+        };
+        let response = self
+            .request(method, path)?
+            .timeout(Duration::from_secs(5))
+            .send()?;
+        read_json(checked(response)?)
     }
 
     pub fn save_model_connection(

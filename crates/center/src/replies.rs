@@ -1,0 +1,199 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
+
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use tokio::{sync::watch, time};
+use uuid::Uuid;
+
+use crate::error::{Problem, Result};
+
+pub(crate) const MAX_TEXT: usize = 256 * 1024;
+const MAX_ACTIVE: usize = 16;
+const MAX_EVENTS: usize = 256;
+const MAX_EVENT_BYTES: usize = 512 * 1024;
+
+#[derive(Clone)]
+pub(crate) struct Replies(watch::Sender<Feed>);
+
+struct Feed {
+    epoch: Uuid,
+    sequence: u64,
+    oldest: u64,
+    refresh: u64,
+    active: HashMap<String, ActiveReply>,
+    events: VecDeque<(u64, Change)>,
+    event_bytes: usize,
+}
+
+struct ActiveReply {
+    sequence: u64,
+    text: String,
+    touched: time::Instant,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Write {
+    pub(crate) sequence: u64,
+    pub(crate) offset: Option<usize>,
+    pub(crate) text: String,
+}
+
+#[derive(Clone, Serialize)]
+struct Change {
+    id: String,
+    offset: Option<usize>,
+    text: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Updates {
+    cursor: String,
+    reset: bool,
+    refresh: bool,
+    changes: Vec<Change>,
+}
+
+impl Replies {
+    pub(crate) fn new() -> Self {
+        Self(watch::Sender::new(Feed {
+            epoch: Uuid::new_v4(),
+            sequence: 0,
+            oldest: 0,
+            refresh: 0,
+            active: HashMap::new(),
+            events: VecDeque::new(),
+            event_bytes: 0,
+        }))
+    }
+
+    pub(crate) fn publish(&self, id: String, write: Write) -> Result<()> {
+        if write.text.len() > MAX_TEXT || write.text.contains('\0') || write.sequence == 0 {
+            return Err(Problem::bad("回复片段格式无效或过长。"));
+        }
+        let mut result = Ok(());
+        self.0.send_if_modified(|feed| {
+            result = feed.publish(id, write);
+            result.is_ok()
+        });
+        result
+    }
+
+    pub(crate) fn refresh(&self, finished: Option<&str>) {
+        self.0.send_modify(|feed| {
+            if let Some(id) = finished {
+                feed.active.remove(id);
+            }
+            feed.sequence += 1;
+            feed.refresh = feed.sequence;
+        });
+    }
+
+    pub(crate) async fn wait(&self, cursor: Option<&str>) -> Updates {
+        let mut receiver = self.0.subscribe();
+        let after = {
+            let feed = receiver.borrow_and_update();
+            let after = feed.cursor(cursor);
+            if after != Some(feed.sequence) {
+                return feed.updates(after);
+            }
+            after
+        };
+        let _ = time::timeout(Duration::from_secs(15), receiver.changed()).await;
+        receiver.borrow().updates(after)
+    }
+}
+
+impl Feed {
+    fn publish(&mut self, id: String, write: Write) -> Result<()> {
+        if !self.active.contains_key(&id) {
+            self.active
+                .retain(|_, reply| reply.touched.elapsed() < Duration::from_secs(360));
+            if self.active.len() == MAX_ACTIVE {
+                return Err(Problem::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "正在接收较多实时回复。",
+                ));
+            }
+            if write.offset.is_some() {
+                return Err(Problem::conflict("请从头同步当前回复。"));
+            }
+        }
+        let reply = self
+            .active
+            .entry(id.clone())
+            .or_insert_with(|| ActiveReply {
+                sequence: 0,
+                text: String::new(),
+                touched: time::Instant::now(),
+            });
+        if write.sequence <= reply.sequence {
+            return Ok(());
+        }
+        match write.offset {
+            Some(offset) if offset == reply.text.len() && offset + write.text.len() <= MAX_TEXT => {
+                reply.text.push_str(&write.text);
+            }
+            Some(_) => return Err(Problem::conflict("请从头同步当前回复。")),
+            None => reply.text.clone_from(&write.text),
+        }
+        reply.sequence = write.sequence;
+        reply.touched = time::Instant::now();
+        self.sequence += 1;
+        self.event_bytes += write.text.len();
+        self.events.push_back((
+            self.sequence,
+            Change {
+                id,
+                offset: write.offset,
+                text: write.text,
+            },
+        ));
+        while self.events.len() > MAX_EVENTS || self.event_bytes > MAX_EVENT_BYTES {
+            if let Some((sequence, change)) = self.events.pop_front() {
+                self.oldest = sequence;
+                self.event_bytes -= change.text.len();
+            }
+        }
+        Ok(())
+    }
+
+    fn cursor(&self, cursor: Option<&str>) -> Option<u64> {
+        let (epoch, sequence) = cursor?.split_once(':')?;
+        let sequence = sequence.parse().ok()?;
+        (Uuid::parse_str(epoch).ok() == Some(self.epoch)
+            && (self.oldest..=self.sequence).contains(&sequence))
+        .then_some(sequence)
+    }
+
+    fn updates(&self, after: Option<u64>) -> Updates {
+        let after = after.filter(|after| *after >= self.oldest);
+        let changes = if let Some(after) = after {
+            self.events
+                .iter()
+                .filter(|(sequence, change)| {
+                    *sequence > after && self.active.contains_key(&change.id)
+                })
+                .map(|(_, change)| change.clone())
+                .collect()
+        } else {
+            self.active
+                .iter()
+                .filter(|(_, reply)| reply.touched.elapsed() < Duration::from_secs(360))
+                .map(|(id, reply)| Change {
+                    id: id.clone(),
+                    offset: None,
+                    text: reply.text.clone(),
+                })
+                .collect()
+        };
+        Updates {
+            cursor: format!("{}:{}", self.epoch, self.sequence),
+            reset: after.is_none(),
+            refresh: after.is_none_or(|after| after < self.refresh),
+            changes,
+        }
+    }
+}

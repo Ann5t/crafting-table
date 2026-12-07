@@ -2,16 +2,16 @@
 
 `crafting-table-<版本>-<目标>.tar.gz` 包含 `crafting-table-center` 和 `crafting-table-worker`、同名 systemd 服务以及备份和安装工具。服务使用 `crafting-table` 账号和组，数据存放在 `/var/lib/crafting-table`。
 
-运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。安装需要 systemd 和 Python 3.8 或更高版本。执行 PDF 任务的机器需安装 `pdfinfo` 与 `pdftoppm`，Debian 和 Ubuntu 可用 `sudo apt install poppler-utils`。运行 `crafting-table-worker --capabilities` 可查看当前进程的执行能力。
+运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。安装需要 systemd 和 Python 3.8 或更高版本。提供 PDF 预览的中心和执行 PDF 转图的机器都使用 `pdfinfo` 与 `pdftoppm`，Debian 和 Ubuntu 可用 `sudo apt install poppler-utils`。运行 `crafting-table-worker --capabilities` 可查看当前进程的执行能力。
 
 ## 首次部署
 
 用有公网地址、可通过 SSH 登录的 Linux 云服务器。Ubuntu 或 Debian 可按下例操作。在安全组和系统防火墙放行公网 TCP 443。使用域名自动签证书时还需按下文配置 DNS 与 TCP 80。中心自己的 8765 端口供本机使用。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
 
-在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.3)
+在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.4)
 
 ```sh
-scp ./crafting-table-0.2.3-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+scp ./crafting-table-0.2.4-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
 ssh ubuntu@203.0.113.10
 ```
 
@@ -20,8 +20,8 @@ ssh ubuntu@203.0.113.10
 ```sh
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl python3
-tar -xzf ~/crafting-table-0.2.3-x86_64-unknown-linux-gnu.tar.gz
-cd ~/crafting-table-0.2.3-x86_64-unknown-linux-gnu
+tar -xzf ~/crafting-table-0.2.4-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-0.2.4-x86_64-unknown-linux-gnu
 sudo ./install-server.sh --with-worker
 systemctl is-active crafting-table-center crafting-table-worker
 curl -fsS http://127.0.0.1:8765/api/health
@@ -103,7 +103,7 @@ Windows 和 Android 客户端首次打开时填入完整 HTTPS 地址，再用�
 
 ## 转图和备份
 
-需要让本机执行端转换 PDF 时，在 Debian 或 Ubuntu 安装 `poppler-utils`，重启执行端后在设备列表核对 PDF 能力。要验证跨端同步，可在工作台新对话里附上两页 PDF，执行位置选「自动选择」，发送「把附件逐页转成 PNG」，再用另一台客户端打开同一对话查看回执。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.3/tests/two-pages.pdf)
+需要让本机执行端转换 PDF 时，在 Debian 或 Ubuntu 安装 `poppler-utils`，重启执行端后在对话内核对 PDF 结果。要验证跨端同步，可在工作台新对话里附上两页 PDF，执行位置选「自动选择」，发送「把附件逐页转成 PNG」，再用另一台客户端打开同一对话查看回执。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.4/tests/two-pages.pdf)
 
 使用 Python 3.11 或更新版本运行随包安装的备份工具。备份含中心登录凭据和完整项目数据，应存入当前用户或管理员的私有目录。
 

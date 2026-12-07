@@ -2,6 +2,7 @@ mod model;
 mod net;
 mod nexus;
 mod pdf;
+mod replies;
 mod research;
 mod transport;
 
@@ -14,7 +15,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -151,7 +152,7 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
     flush(remote, dir)?;
     let job = remote.post(
         "claim",
-        &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true}),
+        &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true,"live_replies":true}),
     )?;
     if job.is_null() {
         return Ok(false);
@@ -178,7 +179,14 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
                 .context("任务缺少 PDF")
                 .and_then(pdf::convert)
                 .map(|receipt| (receipt, None)),
-            Some("chat") => model::chat(&job, remote).map(|receipt| (receipt, None)),
+            Some("chat") => {
+                let reply = if job["live_replies"] == true {
+                    replies::Reply::start(scope, remote, identity)
+                } else {
+                    replies::Reply::default()
+                };
+                model::chat(&job, remote, &reply).map(|receipt| (receipt, None))
+            }
             Some("research") => (|| {
                 let input =
                     transport::download_input(remote, dir, identity, &job["research"]["input"])?;
@@ -267,8 +275,14 @@ fn main() -> Result<()> {
         [path] | [path, _] if args.len() == 1 || once => Path::new(path),
         _ => bail!("{USAGE}"),
     };
-    let remote = NodeClient::connect(config)?;
+    let remote = Arc::new(NodeClient::connect(config)?);
     let (dir, _lock) = private_spool(config)?;
+    if !once && remote.pair.id == "center" {
+        let remote = remote.clone();
+        thread::Builder::new()
+            .name("crafting-table-cloud-codex".into())
+            .spawn(move || research::cloud_codex(&remote))?;
+    }
     const CAPABILITY_REFRESH: Duration = Duration::from_secs(15);
     let mut caps = capabilities();
     let mut refresh = Instant::now() + CAPABILITY_REFRESH;

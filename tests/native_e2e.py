@@ -56,6 +56,17 @@ def api(url, path, token=None, payload=None, raw=False):
         return result if raw else json.loads(result)
 
 
+def preview(url, path, owner, longest_edge, pages):
+    with HTTP.open(Request(url + path, headers={"Authorization": "Bearer " + owner}), timeout=20) as response:
+        assert response.headers["Content-Type"] == "image/png"
+        assert response.headers["X-Crafting-Table-Pages"] == str(pages)
+        assert response.headers["Cache-Control"] == "no-store"
+        image = response.read()
+    assert image[:8] == bytes.fromhex("89504e470d0a1a0a")
+    assert max(int.from_bytes(image[16:20], "big"), int.from_bytes(image[20:24], "big")) == longest_edge
+    return image
+
+
 def healthy(url):
     return api(url, "/api/health") == {"service": "crafting-table", "protocol": 1, "ok": True}
 
@@ -89,17 +100,226 @@ class ModelFixture(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert body["messages"][-1]["role"] in ("user", "tool")
         self.server.requests.append(body)
+        prompt = body["messages"][-1]["content"]
+        if body["messages"][0]["content"].startswith("你是 Dot 的只读证据审查"):
+            assert "tools" not in body and not body["stream"]
+            review = json.loads(prompt)
+            source = review["new_source"]
+            quote = "重新安装后，目标支架合格。"
+            finding = None
+            if quote in source:
+                finding = {"question": 0, "quote": quote, "answer": "这次重新装配的目标支架已经验收合格。"}
+            elif "虚构出处测试" in source:
+                finding = {"question": 0, "quote": "没有出现在文档里的引用", "answer": "不能送达的内容"}
+            self.json_response(200, {"choices": [{"message": {"content": json.dumps(finding, ensure_ascii=False)}}]})
+            return
+        if body["messages"][-1]["role"] == "user" and "验证 Dot 读取资料 " in prompt:
+            material_id = prompt.rsplit("验证 Dot 读取资料 ", 1)[1]
+            assert {tool["function"]["name"] for tool in body["tools"]} == {"find_materials", "read_material"}
+            self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "dot-project-read", "type": "function",
+                "function": {"name": "read_material", "arguments": json.dumps({"id": material_id})},
+            }]}}]})
+            return
+        if prompt == "验证逐段回复":
+            assert body["stream"] is True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for delta in [{"reasoning_content": "fixture-internal-reasoning"}, {"content": "第一段"}]:
+                self.sse({"id": "stream-1", "model": body["model"], "choices": [{"index": 0, "delta": delta}]})
+            assert self.server.release_stream.wait(12)
+            self.sse({"id": "stream-1", "model": body["model"], "choices": [
+                {"index": 0, "delta": {"content": "和第二段"}, "finish_reason": "stop"},
+            ]})
+            return
+        if prompt == "验证完整回复":
+            assert body["stream"] is True
+            self.server.single_started.set()
+            assert self.server.release_single.wait(12)
+        if prompt == "验证流式兼容" and body["stream"] is True:
+            self.json_response(400, {"error": {"param": "stream", "code": "stream_not_supported"}})
+            return
         reply = {"id": "fixture-receipt", "model": body["model"], "choices": [
             {"message": {"role": "assistant", "content": "已收到本地测试提问"}}]}
-        data = json.dumps(reply).encode()
-        self.send_response(200)
+        self.json_response(200, reply)
+
+    def json_response(self, status, value):
+        data = json.dumps(value).encode()
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
 
+    def sse(self, event):
+        self.wfile.write(b"data: " + json.dumps(event, ensure_ascii=False).encode() + b"\n\n")
+        self.wfile.flush()
+
     def log_message(self, *args):
         pass
+
+
+def verify_live_replies(url, owner, fixture, worker_config):
+    def updates(cursor=None):
+        query = "?" + urlencode({"cursor": cursor}) if cursor else ""
+        return api(url, "/api/replies" + query, owner)
+
+    def submit(prompt):
+        id = str(uuid4())
+        api(url, "/api/jobs", owner, {"id": id, "kind": "chat", "prompt": prompt,
+                                     "target": "center", "provider": "deepseek"})
+        return id
+
+    def job(id):
+        return next((row for row in api(url, "/api/state", owner)["jobs"] if row["id"] == id), None)
+
+    try:
+        api(url, "/api/replies")
+    except HTTPError as error:
+        assert error.code == 401
+    else:
+        raise AssertionError("private live replies exposed without authorization")
+
+    fixture.release_stream = threading.Event()
+    cursor = updates()["cursor"]
+    try:
+        streaming = submit("验证逐段回复")
+        while True:
+            update = updates(cursor)
+            cursor = update["cursor"]
+            if update["changes"]:
+                break
+        assert job(streaming)["status"] == "running"
+        assert update["changes"] == [{"id": streaming, "offset": None, "text": "第一段"}]
+        reconnect = updates()
+        assert reconnect["reset"] is True and reconnect["changes"] == update["changes"]
+        credentials = json.loads(worker_config.read_text())
+        invalid = {"id": streaming, "lease": "wrong-lease", "sequence": 2, "offset": None, "text": "wrong"}
+        denied = Request(url + "/node/reply", json.dumps(invalid).encode(),
+                         {"Authorization": "Bearer " + credentials["token"],
+                          "X-Device": credentials["id"], "Content-Type": "application/json"})
+        try:
+            HTTP.open(denied, timeout=4)
+        except HTTPError as error:
+            assert error.code == 403
+        else:
+            raise AssertionError("a device without the live task lease published text")
+    finally:
+        fixture.release_stream.set()
+    finished = until(lambda: (value if (value := job(streaming)) and value["status"] == "done" else None))
+    assert finished["message"] == "第一段和第二段"
+    assert finished["provider_request"] == "stream-1"
+
+    fixture.single_started = threading.Event()
+    fixture.release_single = threading.Event()
+    try:
+        single = submit("验证完整回复")
+        assert fixture.single_started.wait(8)
+        cursor = updates()["cursor"]
+        start = time.monotonic()
+        fixture.release_single.set()
+        update = updates(cursor)
+        assert update["refresh"] and not update["changes"] and time.monotonic() - start < 2.5
+        assert job(single)["message"] == "已收到本地测试提问"
+    finally:
+        fixture.release_single.set()
+    before = len(fixture.requests)
+    fallback = submit("验证流式兼容")
+    assert until(lambda: (value if (value := job(fallback)) and value["status"] == "done" else None))
+    assert [body["stream"] for body in fixture.requests[before:]] == [True, False]
+    print("PASS live text before completion, reconnect snapshot, lease checks, prompt final sync and explicit non-stream fallback")
+
+
+def verify_dot(url, owner, fixture, project, other_project, run_job, restart):
+    def state():
+        return api(url, "/api/state", owner)
+
+    def material(project_id, text):
+        id = str(uuid4())
+        api(url, f"/api/projects/{project_id}/materials", owner, {
+            "action": "upload", "id": id, "name": "装配结果.txt",
+            "data": base64.b64encode(text.encode()).decode(),
+        })
+        return id
+
+    def ask(prompt, selected=project):
+        body = {"id": str(uuid4()), "kind": "chat", "prompt": prompt,
+                "conversation": dot, "dot_project": selected}
+        assert api(url, "/api/jobs", owner, body)["id"] == body["id"]
+        assert api(url, "/api/jobs", owner, body)["id"] == body["id"]
+        turns = [turn for turn in state()["jobs"] if turn["id"] == body["id"]]
+        assert len(turns) == 1 and turns[0]["kind"] == "dot" and turns[0]["status"] == "done"
+        return turns[0]["message"]
+
+    def background_reviews():
+        return [json.loads(body["messages"][-1]["content"]) for body in fixture.requests
+                if body["messages"][0]["content"].startswith("你是 Dot 的只读证据审查")]
+
+    def pushes():
+        return [job for job in state()["jobs"] if job["conversation"] == dot and job["prompt"] == ""]
+
+    dot = state()["dot"]["conversation"]
+    chat = run_job({"id": str(uuid4()), "kind": "chat", "conversation": dot, "prompt": "Dot，你好"})
+    assert chat["conversation"] == dot and chat["project"] is None
+    project_file = material(project, "Dot 项目范围的资料。")
+    scoped = run_job({"id": str(uuid4()), "kind": "chat", "conversation": dot,
+                      "dot_project": project, "prompt": "验证 Dot 读取资料 " + project_file})
+    assert scoped["project"] is None and scoped["dot_project"] == project
+    assert [read["id"] for read in scoped["sources"]] == [project_file]
+    question = "重新装配后靶架是否通过验收"
+    assert "我会" in ask("帮我跟进" + question)
+    assert question in ask("你在跟进什么")
+    second_client = "/api/state?" + urlencode({"cursor": state()["cursor"]})
+    restart()
+
+    material(other_project, "跨项目私有资料：重新安装后，目标支架合格。")
+    material(project, "正在安排重新装配后靶架的验收，尚未验收。")
+    material(project, "虚构出处测试。")
+    started = time.monotonic()
+    original = material(project, "重新安装后，目标支架合格。")
+    message = until(lambda: state()["dot"]["unread"], 25)
+    elapsed = time.monotonic() - started
+    update, = pushes()
+    assert update["id"] == message and update["kind"] == "dot"
+    source, = update["references"]
+    assert source["id"] == original and source["project"] == project and source["revision"] == 1
+    assert source["excerpt"] == "重新安装后，目标支架合格。"
+    delta = api(url, second_client, owner)["patch"]
+    assert delta["dot"] == {"conversation": dot, "unread": message}
+    assert any(turn["id"] == message for turn in delta["jobs"])
+    assert any("尚未验收" in item["new_source"] for item in background_reviews())
+    assert all("跨项目私有资料" not in item["new_source"] for item in background_reviews())
+    assert api(url, f"/api/projects/{project}/materials/{original}/versions/1", owner, raw=True).decode() == source["excerpt"]
+    try:
+        api(url, "/api/dot/read", payload={"message": message})
+    except HTTPError as error:
+        assert error.code == 401
+    else:
+        raise AssertionError("Dot read marker was writable without owner authentication")
+    api(url, "/api/dot/read", owner, {"message": message})
+    assert state()["dot"]["unread"] is None
+
+    prior_count = len([item for item in background_reviews() if item["new_source"] == source["excerpt"]])
+    material(project, source["excerpt"])
+    material(project, "来源复印件。重新安装后，目标支架合格。")
+    until(lambda: any("来源复印件" in item["new_source"] for item in background_reviews()))
+    assert len([item for item in background_reviews() if item["new_source"] == source["excerpt"]]) == prior_count
+    assert [turn["id"] for turn in pushes()] == [message]
+
+    assert "停止跟进" in ask("停止跟进" + question)
+    assert "还没有" in ask("你在跟进什么")
+    api(url, "/api/config", owner, {"default": "codex", "models": {"codex": ""}})
+    assert "我会" in ask("帮我跟进热板温差的实测值")
+    material(project, "预计复测热板温差为 5.1 °C。")
+    offline = material(project, "复测结果显示，热板温差为 2.7 °C。")
+    latest = until(lambda: state()["dot"]["unread"])
+    assert latest != message
+    api(url, "/api/dot/read", owner, {"message": message})
+    assert state()["dot"]["unread"] == latest
+    assert next(turn for turn in pushes() if turn["id"] == latest)["references"][0]["id"] == offline
+    assert len(pushes()) == 2
+    print(f"PASS single Dot: scoped review, exact citation, durable follow-up, cross-client unread and offline evidence ({elapsed:.2f}s for first update)")
 
 
 def main():
@@ -186,6 +406,7 @@ def main():
             assert after["id"] == notice["id"] and after["archived"]
             config = {"default": "deepseek", "models": {"deepseek": "fixture-model", "minimax": "fixture-mini"}}
             api(url, "/api/config", owner, config)
+            verify_live_replies(url, owner, fixture, node_cfg)
 
             def run_job(job):
                 sent = api(url, "/api/jobs", owner, job)
@@ -277,13 +498,40 @@ def main():
                     assert (int.from_bytes(image[16:20], "big"), int.from_bytes(image[20:24], "big")) == (440, 320)
                     assert image == api(url, "/api/artifacts/" + result["id"] + "/" + page, owner, raw=True)
                 assert z.read(z.namelist()[0]) != z.read(z.namelist()[1])
+            pdf_preview = f"/api/previews/{reading['id']}/attachment"
+            first = preview(url, pdf_preview + "/1", owner, 1600, 2)
+            second = preview(url, pdf_preview + "/2", owner, 1600, 2)
+            assert first != second
+            thumbnail = preview(url, pdf_preview + "/1?thumbnail=true", owner, 320, 2)
+            assert len(thumbnail) < len(first)
+            for address, token, code in [
+                (pdf_preview + "/1", None, 401),
+                (pdf_preview + "/0", owner, 404),
+                (pdf_preview + "/3", owner, 404),
+            ]:
+                try:
+                    api(url, address, token, raw=True)
+                except HTTPError as error:
+                    assert error.code == code
+                else:
+                    raise AssertionError("invalid preview request succeeded")
+            preview(url, f"/api/previews/{result['id']}/result/2?thumbnail=true", owner, 320, 1)
+            image_job = run_job({**request, "id": str(uuid4()), "prompt": "查看图片",
+                                 "provider": "deepseek", "attachment": {
+                                     "name": "page.png", "data": base64.b64encode(first).decode(),
+                                 }})
+            image_preview = f"/api/previews/{image_job['id']}/attachment/1"
+            preview(url, image_preview, owner, 1600, 1)
+            preview(url, image_preview + "?thumbnail=true", owner, 320, 1)
+            assert api(url, f"/api/jobs/{image_job['id']}/attachment", owner, raw=True) == first
+            print("PASS PDF page previews, bounded thumbnails, original image preview and owner-only access")
             chat = run_job({"id": str(uuid4()), "kind": "chat", "prompt": "复查样本 A", "target": "center",
                             "project": project, "provider": "deepseek"})
             assert chat["actual_model"] == "fixture-model" and chat["provider_request"] == "fixture-receipt"
             archive_chat = f"/api/conversations/{chat['conversation']}/archive"
             api(url, archive_chat, owner, {"archived": True})
             stop(hub)
-            launch_center()
+            hub = launch_center()
             assert hashlib.sha256(api(url, archive_path, owner, raw=True)).digest() == hashlib.sha256(archive).digest()
             assert len([item for item in state()["jobs"] if item["id"] == result["id"]]) == 1
             hits = api(url, "/api/search?" + urlencode({"q": "样本 A", "project": project}), owner)["results"]
@@ -330,6 +578,12 @@ def main():
             assert source["excerpt"] == excerpt and source["conversation"] == chat["conversation"]
             assert excerpt in json.dumps(fixture.requests[-1], ensure_ascii=False)
             print("PASS ordinary chat attachment, authorized original download, and archived cross-project reference")
+
+            def restart_dot_center():
+                stop(hub)
+                launch_center()
+
+            verify_dot(url, owner, fixture, project, other_project, run_job, restart_dot_center)
             if args.nexus:
                 legacy = root / "legacy"
                 legacy.mkdir()

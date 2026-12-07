@@ -4,7 +4,7 @@
 
 ## Windows 本机试用
 
-从开始菜单打开「启动本机测试中心」，再打开「工作台」。中心地址填 `http://127.0.0.1:8765`，管理凭据使用启动窗口提示的 `owner.key`。要试一次文件任务，可在对话里附上两页 PDF 并发送「把附件逐页转成 PNG」。实际执行设备需要安装 Poppler。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.3/tests/two-pages.pdf)
+从开始菜单打开「启动本机测试中心」，再打开「工作台」。中心地址填 `http://127.0.0.1:8765`，管理凭据使用启动窗口提示的 `owner.key`。要试一次文件任务，可在对话里附上两页 PDF 并发送「把附件逐页转成 PNG」。实际执行设备需要安装 Poppler。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.4/tests/two-pages.pdf)
 
 ## 接入独立执行端
 
@@ -29,11 +29,11 @@
    & "$env:LOCALAPPDATA\Programs\Crafting Table\crafting-table-worker.exe" "$env:USERPROFILE\windows.device.json"
    ```
 
-3. 在已连接中心的工作台检查设备在线，再从对话输入框旁的选项选择该设备。迁移公网地址时修改已有配对文件的 `server` 并重启执行端，可沿用设备身份和凭据。[Linux 执行端升级与撤销](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.3/packaging/linux/INSTALL.md#独立执行端)
+3. 在已连接中心的工作台检查设备在线，再从对话输入框旁的选项选择该设备。迁移公网地址时修改已有配对文件的 `server` 并重启执行端，可沿用设备身份和凭据。[Linux 执行端升级与撤销](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.4/packaging/linux/INSTALL.md#独立执行端)
 
 ## 云端 Codex 授权
 
-Windows 工作台里的「登录 ChatGPT」为 Windows 本机执行端授权。要由云服务器调用 Codex，在云机发起下文的设备授权，再用 Windows 或手机浏览器完成。其他客户端连到同一个工作台中心即可提交任务和接收结果。
+工作台可以从 Windows 或 Android 发起云端 ChatGPT 登录。浏览器确认后，官方 Codex 把授权保存在云端执行端。连到同一个中心的客户端都可以提交任务和接收结果。
 
 在云机安装官方 Codex CLI，并让 `crafting-table` 服务账号能从 `PATH` 找到 `codex`。在 Ubuntu 或 Debian 可安装 `bubblewrap`，供 Codex 的 Linux 沙箱使用。ChatGPT 设备授权由你在浏览器完成。若账号需要开启设备登录，按官方指引启用。[Codex CLI 安装](https://learn.chatgpt.com/docs/codex/cli) · [OpenAI 设备授权](https://learn.chatgpt.com/docs/auth)
 
@@ -69,21 +69,11 @@ NO_PROXY=127.0.0.1,localhost,::1
 CRAFTING_TABLE_OUTBOUND_PROXY=http://127.0.0.1:17890
 ```
 
-### 登录并验证
+### 在客户端登录
 
-用执行端的服务身份及同一套环境变量发起登录。依照终端提示，在自己的浏览器打开 OpenAI 的设备登录页并输入一次性代码。
+保存服务环境后，运行 `sudo systemctl restart crafting-table-worker` 应用配置。更新中心及云端执行端后，在「设置 → 模型连接」选「Codex 订阅」。在「云端 ChatGPT」点「登录 ChatGPT」，复制设备码并打开 OpenAI 授权页。用自己的 ChatGPT 账号登录，输入设备码。若页面提示设备码登录未开启，可在 ChatGPT 的安全设置启用。[OpenAI 设备授权](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
 
-```sh
-sudo systemd-run --collect --pty --uid=crafting-table --gid=crafting-table \
-  --property=EnvironmentFile=/etc/crafting-table/worker.env \
-  /usr/local/bin/crafting-table-worker codex-login --device-auth
-sudo systemd-run --collect --pipe --wait --uid=crafting-table --gid=crafting-table \
-  --property=EnvironmentFile=/etc/crafting-table/worker.env \
-  /usr/local/bin/crafting-table-worker codex-status
-sudo systemctl restart crafting-table-worker
-```
-
-状态应包含 `"login":"chatgpt"` 和 `"workspace_ready":true`。在 Windows 或 Android 打开新对话，选择 Codex，执行位置保留「自动选择」。用一条短消息检查回执是否显示「中心」与「ChatGPT 订阅计费」。若已有对话关联到其他执行端上的 Codex 会话，该对话会继续使用原执行端。
+返回工作台后，从云端 Codex 给出的列表里选择「默认模型」，也可以选「跟随 Codex 默认」。保存后新开对话，执行位置保留「自动选择」。发一条短消息后，回执应显示「中心」与「ChatGPT 订阅计费」。若已有对话关联到其他执行端上的 Codex 会话，该对话会继续使用原执行端。
 
 ## 常见连接问题
 

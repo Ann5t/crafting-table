@@ -4,7 +4,7 @@ mod matlab;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 pub(super) use codex::{
-    available as codex_available, bind, chat as codex_chat, login as codex_login,
+    available as codex_available, bind, chat as codex_chat, cloud_codex, login as codex_login,
     status as codex_status,
 };
 use serde_json::{Value, json};
@@ -98,24 +98,30 @@ pub(super) fn process(
     input: Option<&[u8]>,
     limit: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-    process_output(cmd, input, limit, false)
+    process_output(cmd, input, limit, false, None)
 }
+
+type OutputLine<'a> = &'a mut dyn FnMut(&[u8]);
 
 fn process_output(
     mut cmd: Command,
     input: Option<&[u8]>,
     limit: Duration,
     capture_stderr: bool,
+    mut on_line: Option<OutputLine<'_>>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-    let mut output = tempfile::tempfile()?;
+    const MAX_OUTPUT: usize = 4_000_000;
+    let output = tempfile::NamedTempFile::new()?;
+    // Use an independent file position while the child writes stdout.
+    let mut reader = output.reopen()?;
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
     })
-    .stdout(Stdio::from(output.try_clone()?))
+    .stdout(Stdio::from(output.as_file().try_clone()?))
     .stderr(if capture_stderr {
-        Stdio::from(output.try_clone()?)
+        Stdio::from(output.as_file().try_clone()?)
     } else {
         Stdio::null()
     });
@@ -132,23 +138,42 @@ fn process_output(
         return Err(e.into());
     }
     let end = Instant::now() + limit;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() > end || output.metadata()?.len() > 4_000_000 {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("本机工具执行超时或输出超过限制");
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    use std::io::Seek;
-    output.rewind()?;
     let mut bytes = Vec::new();
-    output.take(4_000_001).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 4_000_000, "本机工具输出超过限制");
-    Ok((status, bytes))
+    let mut delivered = 0;
+    let result = (|| {
+        loop {
+            let finished = child.try_wait()?;
+            if on_line.is_some() || finished.is_some() {
+                std::io::Read::by_ref(&mut reader)
+                    .take((MAX_OUTPUT + 1 - bytes.len()) as u64)
+                    .read_to_end(&mut bytes)?;
+            }
+            ensure!(
+                bytes.len() <= MAX_OUTPUT
+                    && output.as_file().metadata()?.len() <= MAX_OUTPUT as u64,
+                "本机工具输出超过限制"
+            );
+            if let Some(report) = on_line.as_deref_mut() {
+                for line in bytes[delivered..].split_inclusive(|byte| *byte == b'\n') {
+                    if finished.is_none() && !line.ends_with(b"\n") {
+                        break;
+                    }
+                    report(line);
+                    delivered += line.len();
+                }
+            }
+            if let Some(status) = finished {
+                return Ok((status, bytes));
+            }
+            ensure!(Instant::now() <= end, "本机工具执行超时");
+            thread::sleep(Duration::from_millis(100));
+        }
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 fn json_output(name: &str, message: &str, data: Value) -> Result<Value> {
     Ok(output(name, message, &serde_json::to_vec_pretty(&data)?))

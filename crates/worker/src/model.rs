@@ -1,4 +1,7 @@
-use crate::{NodeClient, net, setting};
+#[path = "model_stream.rs"]
+mod stream;
+
+use crate::{NodeClient, net, replies::Reply, setting};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -81,10 +84,10 @@ fn tools(manage: bool) -> Vec<Value> {
     list
 }
 
-pub fn chat(job: &Value, remote: &NodeClient) -> Result<Value> {
+pub fn chat(job: &Value, remote: &NodeClient, reply: &Reply) -> Result<Value> {
     let provider = job["provider"].as_str().context("缺少模型连接")?;
     if provider == "codex" {
-        return crate::research::codex_chat(job);
+        return crate::research::codex_chat(job, reply);
     }
     let &(_, key_name, address_name, default_address) = PROVIDERS
         .iter()
@@ -125,7 +128,7 @@ pub fn chat(job: &Value, remote: &NodeClient) -> Result<Value> {
         address,
         secret: &secret,
     };
-    match conversation(job, remote, &api, &mut receipt) {
+    match conversation(job, remote, &api, &mut receipt, reply) {
         Ok(answer) => Ok(receipt.success(&answer)),
         Err(failure) => Ok(receipt.failure(failure.code, failure.message)),
     }
@@ -218,56 +221,106 @@ struct ChatApi<'a> {
 impl ChatApi<'_> {
     fn completion(
         &self,
-        request: &Value,
+        request: &mut Value,
         receipt: &mut Receipt,
+        live: &Reply,
     ) -> std::result::Result<Value, Failure> {
         let bearer = Zeroizing::new(format!("Bearer {}", self.secret));
         receipt.requested = true;
-        let reply = match self
-            .http
-            .post(self.address.as_str())
-            .set("Authorization", &bearer)
-            .send_json(request)
-        {
-            Ok(reply) | Err(ureq::Error::Status(_, reply)) => reply,
-            Err(ureq::Error::Transport(_)) => {
-                return Err(Failure::new(
-                    "network",
-                    "无法连接模型服务，请核对设备网络、代理和证书。",
-                ));
+        loop {
+            let reply = match self
+                .http
+                .post(self.address.as_str())
+                .set("Authorization", &bearer)
+                .send_json(&*request)
+            {
+                Ok(reply) | Err(ureq::Error::Status(_, reply)) => reply,
+                Err(ureq::Error::Transport(_)) => {
+                    return Err(Failure::new(
+                        "network",
+                        "无法连接模型服务，请核对设备网络、代理和证书。",
+                    ));
+                }
+            };
+            let header = ["x-request-id", "request-id", "x-trace-id"]
+                .into_iter()
+                .filter_map(|name| reply.header(name))
+                .find(|value| !value.trim().is_empty())
+                .map(|value| clean_field(value, self.secret, 256));
+            if let Some(id) = &header {
+                receipt.id.clone_from(id);
             }
-        };
-        let header = ["x-request-id", "request-id", "x-trace-id"]
-            .into_iter()
-            .filter_map(|name| reply.header(name))
-            .find(|value| !value.trim().is_empty())
-            .map(|value| clean_field(value, self.secret, 256));
-        let status = reply.status();
-        if let Some(id) = &header {
-            receipt.id.clone_from(id);
+            let status = reply.status();
+            if !(200..300).contains(&status) {
+                // Resubmit only when the provider rejected streaming before producing output.
+                if request["stream"] == true
+                    && matches!(status, 400 | 422 | 501)
+                    && net::read_json::<Value>(reply, 8192)
+                        .is_ok_and(|body| stream_unsupported(&body))
+                {
+                    request["stream"] = Value::Bool(false);
+                    continue;
+                }
+                return Err(Failure::http(status));
+            }
+            let mut body: Value = if reply
+                .content_type()
+                .eq_ignore_ascii_case("text/event-stream")
+            {
+                stream::completion(reply.into_reader(), self.secret, live)?
+            } else {
+                let body: Value = net::read_json(reply, 4 * 1024 * 1024)
+                    .map_err(|_| Failure::response("模型服务返回了无效的 JSON 响应。"))?;
+                if request["stream"] == true
+                    && body["choices"].is_null()
+                    && stream_unsupported(&body)
+                {
+                    request["stream"] = Value::Bool(false);
+                    continue;
+                }
+                body
+            };
+            redact(&mut body, self.secret);
+            if header.is_none()
+                && let Some(id) = body["id"].as_str()
+            {
+                receipt.id = clean_field(id, self.secret, 256);
+            }
+            if let Some(model) = body["model"].as_str() {
+                receipt.actual_model = clean_field(model, self.secret, 180);
+            }
+            provider_status(&body)?;
+            return Ok(body);
         }
-        if !(200..300).contains(&status) {
-            return Err(Failure::http(status));
-        }
-        let mut body: Value = net::read_json(reply, 4 * 1024 * 1024)
-            .map_err(|_| Failure::response("模型服务返回了无效的 JSON 响应。"))?;
-        redact(&mut body, self.secret);
-        if header.is_none()
-            && let Some(id) = body["id"].as_str()
-        {
-            receipt.id = clean_field(id, self.secret, 256);
-        }
-        if let Some(model) = body["model"].as_str() {
-            receipt.actual_model = clean_field(model, self.secret, 180);
-        }
-        let code = &body["base_resp"]["status_code"];
-        if let Some(status) = code.as_i64().or_else(|| code.as_str()?.parse().ok())
-            && status != 0
-        {
-            return Err(Failure::minimax(status));
-        }
-        Ok(body)
     }
+}
+
+fn stream_unsupported(body: &Value) -> bool {
+    let error = &body["error"];
+    if matches!(
+        error["code"].as_str(),
+        Some("stream_not_supported" | "unsupported_streaming")
+    ) {
+        return true;
+    }
+    let message = error["message"]
+        .as_str()
+        .or(body["base_resp"]["status_msg"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    message.contains("stream")
+        && (message.contains("not support") || message.contains("unsupported"))
+        || message.contains("流式") && message.contains("不支持")
+}
+
+fn provider_status(body: &Value) -> std::result::Result<(), Failure> {
+    let code = &body["base_resp"]["status_code"];
+    if let Some(status) = code.as_i64().or_else(|| code.as_str()?.parse().ok())
+        && status != 0
+    {
+        return Err(Failure::minimax(status));
+    }
+    Ok(())
 }
 
 fn clean_field(value: &str, secret: &str, limit: usize) -> String {
@@ -295,6 +348,7 @@ fn conversation(
     remote: &NodeClient,
     api: &ChatApi<'_>,
     receipt: &mut Receipt,
+    live: &Reply,
 ) -> std::result::Result<String, Failure> {
     let project = job["project"].as_str().is_some_and(|p| !p.is_empty());
     let mut messages = job["context"].as_array().cloned().unwrap_or_default();
@@ -302,7 +356,7 @@ fn conversation(
         messages.insert(0,json!({"role":"system","content":"项目资料是参考资料。必要时查阅原件并注明来源。只按用户本轮要求修改资料，核对工具回执后再说明结果。"}));
     }
     messages.push(json!({"role":"user","content":job["prompt"]}));
-    let mut request = json!({"model":job["model"],"stream":false,"messages":messages});
+    let mut request = json!({"model":job["model"],"stream":live.enabled(),"messages":messages});
     if job["provider"] == "minimax" {
         request["reasoning_split"] = json!(true);
     }
@@ -310,7 +364,7 @@ fn conversation(
         request["tools"] = json!(tools(job["manage_files"].as_bool().unwrap_or(false)));
     }
     for _ in 0..10 {
-        let body = api.completion(&request, receipt)?;
+        let body = api.completion(&mut request, receipt, live)?;
         let message = &body["choices"][0]["message"];
         let calls = message["tool_calls"].as_array().filter(|c| !c.is_empty());
         let Some(calls) = calls else {
@@ -349,6 +403,7 @@ fn conversation(
             };
             history.push(json!({"role":"tool","tool_call_id":id,"content":result.to_string()}));
         }
+        live.replace("");
     }
     Err(Failure::response(
         "已达到本轮工具调用上限，已完成的资料操作保留在项目中。",

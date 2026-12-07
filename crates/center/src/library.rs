@@ -127,8 +127,8 @@ fn pdf_text(data: &[u8]) -> Option<String> {
 
 #[derive(Serialize)]
 pub(crate) struct Project {
-    id: String,
-    name: String,
+    pub(crate) id: String,
+    pub(crate) name: String,
     pub(crate) ai_write: u8,
 }
 

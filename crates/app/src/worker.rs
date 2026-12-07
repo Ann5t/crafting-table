@@ -1,11 +1,14 @@
 use crate::api::{
-    Connection, Error, ExternalSources, MaterialHistory, ModelCatalog, Models, PreparedFile,
-    ProjectTimeline, ReferenceInput, SearchPage, State, StateUpdate, UploadField,
+    CloudCodex, Connection, Error, ExternalSources, MaterialHistory, ModelCatalog, Models,
+    PreparedFile, ProjectTimeline, ReferenceInput, SearchPage, State, StateUpdate, UploadField,
 };
-use crate::{Platform, Settings};
+use crate::{InputFile, Platform, Settings};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
+use std::sync::Arc;
+#[cfg(not(target_os = "android"))]
+use std::{fs::File, path::PathBuf};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -13,6 +16,7 @@ use zeroize::Zeroizing;
 pub(crate) struct Draft {
     pub prompt: String,
     pub project: Option<String>,
+    pub dot_project: Option<String>,
     pub conversation: Option<String>,
     pub target: String,
     pub provider: String,
@@ -40,7 +44,13 @@ impl Draft {
             &self.codex_session,
         ))
         .ok()?;
-        Some(format!("{:x}", Sha256::digest(request)))
+        let mut digest = Sha256::new();
+        digest.update(request);
+        if let Some(project) = &self.dot_project {
+            digest.update([0]);
+            digest.update(project);
+        }
+        Some(format!("{:x}", digest.finalize()))
     }
 }
 
@@ -72,14 +82,47 @@ pub(crate) enum ExternalSourceChange {
     Remove(String),
 }
 
+pub(crate) enum AttachmentInput {
+    Picker,
+    #[cfg(not(target_os = "android"))]
+    Path(PathBuf),
+    Stream(InputFile),
+}
+
+impl AttachmentInput {
+    fn open(self, platform: &dyn Platform) -> Result<Option<InputFile>, Error> {
+        match self {
+            Self::Picker => Ok(platform.pick_input()?),
+            Self::Stream(file) => Ok(Some(file)),
+            #[cfg(not(target_os = "android"))]
+            Self::Path(path) => {
+                let error = "无法读取拖入的文件。";
+                if !path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                    return Err("请选择一个文件。".into());
+                }
+                let file = File::open(&path).map_err(|_| error)?;
+                let name = path
+                    .file_name()
+                    .ok_or(error)?
+                    .to_string_lossy()
+                    .into_owned();
+                Ok(Some(InputFile {
+                    name,
+                    read: Box::new(file),
+                }))
+            }
+        }
+    }
+}
+
 pub(crate) enum Command {
     Restore {
         url: Option<String>,
     },
     Connect(Settings),
     SignOut(String),
-    Refresh(Option<String>),
-    PickAttachment,
+    Refresh(Option<String>, Option<String>),
+    Attach(AttachmentInput),
     Submit(Box<Submission>),
     CreateProject {
         name: String,
@@ -111,6 +154,9 @@ pub(crate) enum Command {
         legacy: Option<Models>,
     },
     ReadModels(&'static str),
+    ReadCloudCodex,
+    StartCloudCodex,
+    CancelCloudCodex(String),
     ChangeModelConnection {
         provider: &'static str,
         change: ModelConnectionChange,
@@ -137,9 +183,12 @@ pub(crate) enum Command {
         title: String,
         detail: String,
     },
-    PreviewPage {
+    Preview {
         job: String,
         page: u16,
+        original: bool,
+        thumbnail: bool,
+        modern: bool,
     },
     RetryJob {
         previous: String,
@@ -153,14 +202,6 @@ pub(crate) enum Command {
     ChangeExternalSource {
         project: String,
         change: ExternalSourceChange,
-    },
-    CreateWatch {
-        project: String,
-        phrase: String,
-    },
-    ArchiveNotice {
-        id: String,
-        archived: bool,
     },
     ArchiveConversation {
         id: String,
@@ -177,6 +218,7 @@ pub(crate) enum Event {
         url: String,
         saved: bool,
         snapshot: Option<(State, String)>,
+        replies: Option<Arc<Connection>>,
         notice: Option<Error>,
     },
     SignedOut(Option<String>),
@@ -202,8 +244,8 @@ pub(crate) enum Event {
         timeline: ProjectTimeline,
     },
     TimelineRecorded(String),
-    PagePreview {
-        page: u16,
+    Preview {
+        pages: Option<u16>,
         image: SharedPixelBuffer<Rgba8Pixel>,
     },
     Retried(String),
@@ -219,11 +261,11 @@ pub(crate) enum Event {
         project: String,
         message: &'static str,
     },
-    CreatedWatch,
     ModelCatalog {
         provider: &'static str,
         catalog: ModelCatalog,
     },
+    CloudCodex(CloudCodex),
     ModelConnectionChanged {
         provider: &'static str,
         message: &'static str,
@@ -240,7 +282,7 @@ pub(crate) enum Event {
 
 pub(crate) struct Worker<'a> {
     platform: &'a dyn Platform,
-    connection: Option<Connection>,
+    connection: Option<Arc<Connection>>,
     attachment: Option<PreparedFile>,
 }
 
@@ -266,15 +308,13 @@ impl<'a> Worker<'a> {
                 settings.url = settings.url.trim().to_owned();
                 let url = settings.url.clone();
                 let warning = self.platform.store_settings(&settings).err();
-                let scope = connection.draft_scope();
-                self.connection = Some(connection);
-                self.attachment = None;
-                Ok(Event::Link {
+                Ok(self.linked(
+                    connection,
+                    state,
                     url,
-                    saved: warning.is_none(),
-                    notice: warning.map(Error::from),
-                    snapshot: Some((state, scope)),
-                })
+                    warning.is_none(),
+                    warning.map(Error::from),
+                ))
             }
             Command::SignOut(url) => {
                 self.connection = None;
@@ -306,6 +346,7 @@ impl<'a> Worker<'a> {
                     url: String::new(),
                     saved: false,
                     snapshot: None,
+                    replies: None,
                     notice: None,
                 })
             };
@@ -318,21 +359,14 @@ impl<'a> Worker<'a> {
             }
             let connection = Connection::new(&settings)?;
             let state = connection.verify()?;
-            let scope = connection.draft_scope();
-            self.connection = Some(connection);
-            self.attachment = None;
-            return Ok(Event::Link {
-                url,
-                saved: true,
-                snapshot: Some((state, scope)),
-                notice: None,
-            });
+            return Ok(self.linked(connection, state, url, true, None));
         }
         if !saved {
             return Ok(Event::Link {
                 url,
                 saved,
                 snapshot: None,
+                replies: None,
                 notice: None,
             });
         }
@@ -340,22 +374,36 @@ impl<'a> Worker<'a> {
             let state = connection.verify()?;
             Ok((connection, state))
         }) {
-            Ok((connection, state)) => {
-                let scope = connection.draft_scope();
-                self.connection = Some(connection);
-                Ok(Event::Link {
-                    url,
-                    saved,
-                    snapshot: Some((state, scope)),
-                    notice: None,
-                })
-            }
+            Ok((connection, state)) => Ok(self.linked(connection, state, url, saved, None)),
             Err(error) => Ok(Event::Link {
                 url,
                 saved,
                 snapshot: None,
+                replies: None,
                 notice: Some(error),
             }),
+        }
+    }
+
+    fn linked(
+        &mut self,
+        connection: Connection,
+        state: State,
+        url: String,
+        saved: bool,
+        notice: Option<Error>,
+    ) -> Event {
+        let scope = connection.draft_scope();
+        let connection = Arc::new(connection);
+        let replies = state.supports("live_replies").then(|| connection.clone());
+        self.connection = Some(connection);
+        self.attachment = None;
+        Event::Link {
+            url,
+            saved,
+            snapshot: Some((state, scope)),
+            replies,
+            notice,
         }
     }
 
@@ -364,11 +412,16 @@ impl<'a> Worker<'a> {
         command: Command,
         progress: &dyn Fn(&'static str),
     ) -> Result<Event, Error> {
-        let connection = self.connection.as_ref().ok_or("请先连接工作台中心。")?;
+        let connection = self.connection.as_deref().ok_or("请先连接工作台中心。")?;
         match command {
-            Command::Refresh(cursor) => Ok(Event::Snapshot(connection.state(cursor.as_deref())?)),
-            Command::PickAttachment => {
-                let Some(source) = self.platform.pick_input()? else {
+            Command::Refresh(cursor, read_dot) => {
+                if let Some(message) = read_dot {
+                    connection.post(&["api", "dot", "read"], &json!({"message":message}))?;
+                }
+                Ok(Event::Snapshot(connection.state(cursor.as_deref())?))
+            }
+            Command::Attach(input) => {
+                let Some(source) = input.open(self.platform)? else {
                     return Ok(Event::Cancelled);
                 };
                 progress("正在读取所选附件…");
@@ -392,6 +445,9 @@ impl<'a> Worker<'a> {
                 });
                 if let Some(session) = &fields.codex_session {
                     value["session"] = json!(session);
+                }
+                if let Some(project) = &fields.dot_project {
+                    value["dot_project"] = json!(project);
                 }
                 if let Some(research) = &fields.research {
                     value["operation"] = json!(research.operation);
@@ -522,6 +578,13 @@ impl<'a> Worker<'a> {
                 provider,
                 catalog: connection.model_catalog(provider)?,
             }),
+            Command::ReadCloudCodex => Ok(Event::CloudCodex(connection.cloud_codex("GET", None)?)),
+            Command::StartCloudCodex => {
+                Ok(Event::CloudCodex(connection.cloud_codex("POST", None)?))
+            }
+            Command::CancelCloudCodex(attempt) => Ok(Event::CloudCodex(
+                connection.cloud_codex("DELETE", Some(&attempt))?,
+            )),
             Command::ChangeModelConnection { provider, change } => {
                 let message = match change {
                     ModelConnectionChange::Save(key) => {
@@ -607,9 +670,15 @@ impl<'a> Worker<'a> {
                 )?;
                 Ok(Event::TimelineRecorded(project))
             }
-            Command::PreviewPage { job, page } => {
-                let image = connection.preview_png(&job, page)?;
-                Ok(Event::PagePreview { page, image })
+            Command::Preview {
+                job,
+                page,
+                original,
+                thumbnail,
+                modern,
+            } => {
+                let (image, pages) = connection.preview(&job, page, original, thumbnail, modern)?;
+                Ok(Event::Preview { pages, image })
             }
             Command::RetryJob { previous, id } => {
                 #[derive(serde::Deserialize)]
@@ -647,24 +716,6 @@ impl<'a> Worker<'a> {
                 };
                 connection.post(&["api", "projects", &project, "sources"], &body)?;
                 Ok(Event::ExternalSourcesChanged { project, message })
-            }
-            Command::CreateWatch { project, phrase } => {
-                connection.post(
-                    &["api", "projects", &project, "watches"],
-                    &json!({"phrase": phrase}),
-                )?;
-                Ok(Event::CreatedWatch)
-            }
-            Command::ArchiveNotice { id, archived } => {
-                connection.post(
-                    &["api", "notices", &id, "archive"],
-                    &json!({"archived": archived}),
-                )?;
-                Ok(Event::Changed(if archived {
-                    "线索已归档。"
-                } else {
-                    "线索已恢复。"
-                }))
             }
             Command::ArchiveConversation { id, archived } => {
                 connection.post(

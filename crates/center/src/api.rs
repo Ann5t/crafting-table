@@ -24,12 +24,12 @@ use tokio_util::io::ReaderStream;
 
 use crate::{
     auth::{self, Device},
-    dot,
+    cloud_codex, dot,
     error::{Problem, Result},
     jobs::{self, Artifact},
-    library, model_catalog, research,
+    library, model_catalog, previews, replies, research,
     search::{self, Criteria},
-    storage::{Blob, StagedBlob, Store},
+    storage::{Blob, StagedBlob, Store, write_transaction},
     synchronization,
     validate::{MAX_INPUT, MAX_MATERIAL, MAX_RESULT, identifier},
     vault,
@@ -46,6 +46,9 @@ struct App {
     store: Store,
     owner: [u8; 32],
     uploads: Arc<Semaphore>,
+    previews: Arc<Semaphore>,
+    replies: replies::Replies,
+    cloud_codex: cloud_codex::CloudCodex,
 }
 
 pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
@@ -53,10 +56,18 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         store,
         owner,
         uploads: Arc::new(Semaphore::new(4)),
+        previews: Arc::new(Semaphore::new(2)),
+        replies: replies::Replies::new(),
+        cloud_codex: cloud_codex::CloudCodex::default(),
     };
     let owner_routes = Router::new()
         .merge(project_routes::routes())
         .route("/api/state", get(get_state))
+        .route(
+            "/api/dot/read",
+            post(mark_dot_read).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route("/api/replies", get(live_replies))
         .route("/api/search", get(search_records))
         .route(
             "/api/conversations/{conversation}/archive",
@@ -94,6 +105,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         )
         .route("/api/artifacts/{job}/{name}", get(artifact))
         .route("/api/jobs/{job}/attachment", get(job_attachment))
+        .route("/api/previews/{job}/{source}/{page}", get(media_preview))
         .route(
             "/api/config",
             post(configure).layer(DefaultBodyLimit::max(SMALL_JSON)),
@@ -105,6 +117,8 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/connections/{provider}/models", get(list_models))
+        .route("/api/codex", get(codex_status).post(codex_start))
+        .route("/api/codex/{attempt}", axum::routing::delete(codex_cancel))
         .route(
             "/api/jobs/{job}/retry",
             post(retry_task).layer(DefaultBodyLimit::max(SMALL_JSON)),
@@ -118,6 +132,14 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), owner_required));
 
     let node_routes = Router::new()
+        .route(
+            "/node/codex",
+            post(codex_exchange).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
+        .route(
+            "/node/reply",
+            post(publish_reply).layer(DefaultBodyLimit::max(replies::MAX_TEXT * 6 + 1024)),
+        )
         .route(
             "/node/claim",
             post(claim).layer(DefaultBodyLimit::max(SMALL_JSON)),
@@ -304,6 +326,31 @@ async fn list_models(
     model_catalog::list(&app.store, provider).await.map(Json)
 }
 
+async fn codex_status(State(app): State<App>) -> Result<Json<Value>> {
+    app.cloud_codex.status().map(Json)
+}
+
+async fn codex_start(State(app): State<App>) -> Result<Json<Value>> {
+    app.cloud_codex.start().map(Json)
+}
+
+async fn codex_cancel(State(app): State<App>, Path(attempt): Path<String>) -> Result<Json<Value>> {
+    let attempt = uuid::Uuid::parse_str(&attempt).map_err(|_| Problem::bad("授权编号无效。"))?;
+    app.cloud_codex.cancel(attempt).map(Json)
+}
+
+async fn codex_exchange(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    input: std::result::Result<Json<cloud_codex::Report>, JsonRejection>,
+) -> Result<Json<Value>> {
+    if device.id != "center" {
+        return Err(auth::device_unauthorized());
+    }
+    let Json(report) = input.map_err(|_| Problem::bad("云端 Codex 状态格式无效。"))?;
+    app.cloud_codex.exchange(report).map(Json)
+}
+
 async fn node_connection(
     State(app): State<App>,
     Extension(device): Extension<Device>,
@@ -388,16 +435,26 @@ async fn archive_notice(
         .map(Json)
 }
 
+async fn mark_dot_read(State(app): State<App>, input: JsonInput) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| dot::assistant::mark_read(db, &body))
+        .await
+        .map(Json)
+}
+
 async fn material_action(
     State(app): State<App>,
     Path(project): Path<String>,
     input: JsonInput,
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
-    app.store
+    let result = app
+        .store
         .run(move |store, db| library::material_action(store, db, &project, &body))
-        .await
-        .map(Json)
+        .await?;
+    app.store.dot_changed().notify_one();
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -423,10 +480,12 @@ async fn upload_content(
         })
         .await?;
     let staged = stage_original(&app.store, &headers, body).await?;
-    app.store
+    let result = app
+        .store
         .run(move |store, db| upload.commit(store, db, staged))
-        .await
-        .map(Json)
+        .await?;
+    app.store.dot_changed().notify_one();
+    Ok(Json(result))
 }
 
 async fn stage_original(store: &Store, headers: &HeaderMap, body: Body) -> Result<StagedBlob> {
@@ -482,6 +541,42 @@ async fn job_attachment(State(app): State<App>, Path(job): Path<String>) -> Resu
     download(artifact).await
 }
 
+#[derive(Deserialize)]
+struct PreviewQuery {
+    #[serde(default)]
+    thumbnail: bool,
+}
+
+async fn media_preview(
+    State(app): State<App>,
+    Path((job, source, page)): Path<(String, String, u16)>,
+    Query(query): Query<PreviewQuery>,
+) -> Result<Response> {
+    if page == 0 || !matches!(source.as_str(), "attachment" | "result") {
+        return Err(Problem::missing("未找到该预览页。"));
+    }
+    let permit = app
+        .previews
+        .try_acquire_owned()
+        .map_err(|_| Problem::new(StatusCode::TOO_MANY_REQUESTS, "预览正在处理，请稍后再试。"))?;
+    let artifact = app
+        .store
+        .run(move |store, db| match source.as_str() {
+            "attachment" => jobs::attachment(store, db, &job),
+            _ => jobs::artifact(store, db, &job, format!("page-{page:04}.png")),
+        })
+        .await?;
+    let (image, pages) = previews::render(artifact, page, query.thumbnail, permit).await?;
+    Ok((
+        [
+            ("content-type", "image/png"),
+            ("x-crafting-table-pages", pages.as_str()),
+        ],
+        image,
+    )
+        .into_response())
+}
+
 async fn configure(State(app): State<App>, input: JsonInput) -> Result<Json<Value>> {
     let body = payload(input)?;
     app.store
@@ -508,7 +603,43 @@ async fn submit(State(app): State<App>, input: JsonInput) -> Result<(StatusCode,
         .store
         .run(move |store, db| jobs::submit(store, db, body))
         .await?;
+    app.replies.refresh(None);
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Deserialize)]
+struct ReplyQuery {
+    cursor: Option<String>,
+}
+
+async fn live_replies(
+    State(app): State<App>,
+    Query(query): Query<ReplyQuery>,
+) -> Json<replies::Updates> {
+    Json(app.replies.wait(query.cursor.as_deref()).await)
+}
+
+async fn publish_reply(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    input: JsonInput,
+) -> Result<StatusCode> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| {
+            // Serialize lease validation and publication against job completion.
+            let tx = write_transaction(db)?;
+            device.authenticate(&tx)?;
+            let job = jobs::live_job(&tx, &device, &body)?;
+            if job.kind != "chat" {
+                return Err(Problem::forbidden("此任务不接收实时回复。"));
+            }
+            let write =
+                serde_json::from_value(body).map_err(|_| Problem::bad("回复片段格式无效。"))?;
+            app.replies.publish(job.id, write)?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 async fn claim(
@@ -553,10 +684,14 @@ async fn finish(
     input: JsonInput,
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
-    app.store
+    let finished = crate::validate::uuid(&body["id"])?;
+    let result = app
+        .store
         .run(move |store, db| jobs::finish(store, db, &device, &body))
-        .await
-        .map(Json)
+        .await?;
+    app.replies.refresh(Some(&finished));
+    app.store.dot_changed().notify_one();
+    Ok(Json(result))
 }
 
 async fn node_input(

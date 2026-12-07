@@ -1,6 +1,7 @@
 mod api;
 mod attachments;
 mod auth;
+mod cloud_codex;
 mod discovery;
 mod dispatch;
 mod dot;
@@ -8,8 +9,10 @@ mod error;
 mod jobs;
 mod library;
 mod model_catalog;
+mod previews;
 mod project_history;
 mod references;
+mod replies;
 mod research;
 mod search;
 mod storage;
@@ -151,6 +154,7 @@ async fn main() -> Result<()> {
             }
             let key_path = folder.join("owner.key");
             discovery::start(store.clone());
+            dot::assistant::start(store.clone());
             let owner = auth::owner_hash(&key_path)?;
             let listener = tokio::net::TcpListener::bind((bind, port))
                 .await

@@ -112,6 +112,8 @@ struct Job {
     status: String,
     touched: Option<f64>,
     project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dot_project: Option<String>,
     filename: Option<String>,
     attachment_sha256: Option<String>,
     attachment_text_length: u32,
@@ -220,7 +222,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
     let jobs = select(&tx, "SELECT j.id,j.conversation,j.created,j.prompt,j.kind,j.target,j.provider,j.model,j.status,j.touched,
             j.project,j.filename,j.message,j.actual_model,j.provider_request,j.pages,j.result_sha256,a.id IS NOT NULL,
             j.credential_source,j.model_requested,j.failure_code,s.session,s.workspace,s.workspace_revision,
-            prior.original,next.retry,j.input_sha,length(j.input_text)
+            prior.original,next.retry,j.input_sha,length(j.input_text),j.dot_project
             FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
             LEFT JOIN session_receipts s ON s.job=j.id
             LEFT JOIN job_retries prior ON prior.retry=j.id
@@ -253,7 +255,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
             session:row.get(21)?,workspace:row.get(22)?,workspace_revision:row.get(23)?,
             id, conversation: row.get(1)?, created: row.get(2)?, prompt: row.get(3)?, kind,
             target, provider, model: row.get(7)?, status, touched,
-            project: row.get(10)?, filename: row.get(11)?, message: row.get(12)?, actual_model: row.get(13)?,
+            project: row.get(10)?, dot_project:row.get(28)?, filename: row.get(11)?, message: row.get(12)?, actual_model: row.get(13)?,
             attachment_sha256:row.get(26)?, attachment_text_length:row.get(27)?,
             provider_request, pages: row.get(15)?, result_sha256: row.get(16)?, archived: row.get(17)?,
             credential_source, billing_source, request_node, failure_code: row.get(20)?,
@@ -269,6 +271,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         section("jobs", &jobs)?,
         section("watches", &watches)?,
         section("notices", &notices)?,
+        section("dot", &dot::assistant::status(&tx)?)?,
         section("conversations", &conversations)?,
         section("connections", &connections)?,
         section(
@@ -285,7 +288,10 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "model_connections",
                 "model_catalog",
                 "codex",
+                "cloud_codex",
                 "chat_attachments",
+                "attachment_preview",
+                "live_replies",
                 "structured_references",
                 "state_cursor",
             ],
@@ -312,6 +318,15 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     }
     let conversation = optional_id(&body["conversation"])?.unwrap_or_else(|| id.clone());
     let mut project = optional_id(&body["project"])?;
+    let is_dot = conversation == dot::assistant::CONVERSATION;
+    if is_dot && (project.is_some() || kind != "chat") {
+        return Err(Problem::bad("Dot 的对话独立于项目。"));
+    }
+    let dot_project = if is_dot {
+        optional_id(&body["dot_project"])?
+    } else {
+        None
+    };
     let addressed = if kind == "chat" && !body["attachment"].is_null() {
         dispatch::addressed(db, prompt)?
     } else {
@@ -340,7 +355,12 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     if previously_submitted(&tx, &id, &fingerprint)? {
         return Ok(json!({"id":id}));
     }
-    if let Some(parent) = search::conversation_project(&tx, &conversation)? {
+    if is_dot {
+        if dot::assistant::respond(&tx, &id, &fingerprint, prompt, &body)? {
+            tx.commit()?;
+            return Ok(json!({"id":id}));
+        }
+    } else if let Some(parent) = search::conversation_project(&tx, &conversation)? {
         if body.get("project").is_some() && project != parent {
             return Err(Problem::conflict("这段对话属于另一个工作空间。"));
         }
@@ -401,9 +421,9 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         capability,
     )?;
     let input_sha = input.as_ref().map(|input| &input.sha);
-    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
-        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text])?;
+    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text,dot_project)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text,dot_project])?;
     crate::research::attach(&tx, &id, project.as_deref(), &body, kind, &provider)?;
     references::capture(&tx, &id, &body["references"])?;
     if kind == "chat"
@@ -461,8 +481,8 @@ pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result
     }
     let inserted = tx.execute(
         "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,
-                         context,filename,input,input_sha,project,manage_files,input_text)
-         SELECT ?1,?2,conversation,?3,prompt,kind,target,provider,model,context,filename,input,input_sha,project,manage_files,input_text
+                         context,filename,input,input_sha,project,manage_files,input_text,dot_project)
+         SELECT ?1,?2,conversation,?3,prompt,kind,target,provider,model,context,filename,input,input_sha,project,manage_files,input_text,dot_project
          FROM jobs WHERE id=?4 ON CONFLICT(id) DO NOTHING",
         params![id,format!("retry:{previous}"),now(),previous],
     )?;
@@ -513,6 +533,7 @@ fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result
         db,
         "SELECT id,prompt,substr(message,1,12000),filename,input_sha,input_text,kind
          FROM jobs WHERE conversation=?1 AND project IS ?2 AND status='done'
+         AND (kind<>'dot' OR prompt<>'')
          ORDER BY created DESC,id DESC LIMIT 24",
         &[&conversation, &project],
         |row| {
@@ -598,6 +619,7 @@ fn target(
 
 struct Claim {
     id: String,
+    conversation: String,
     kind: String,
     prompt: String,
     provider: String,
@@ -663,12 +685,13 @@ pub(crate) fn claim(
         return Ok(Value::Null);
     }
     let caps = serde_json::to_string(&capabilities)?;
-    let result = tx.query_row("SELECT id,kind,prompt,provider,model,context,project,manage_files,filename,input_sha,input,input_text
+    let result = tx.query_row("SELECT id,kind,prompt,provider,model,context,coalesce(project,dot_project),manage_files,filename,input_sha,input,input_text,conversation
         FROM jobs WHERE target=?1 AND status='queued' AND (CASE WHEN kind='pdf' THEN 'pdf'
         WHEN kind='research' THEN (SELECT operation FROM research_jobs r WHERE r.job=jobs.id) ELSE provider END)
         IN (SELECT value FROM json_each(?2)) ORDER BY created,id LIMIT 1", params![device.id,caps], |row| {
         Ok(Claim { id: row.get(0)?, kind: row.get(1)?, prompt: row.get(2)?, provider: row.get(3)?, model: row.get(4)?,
-            context: row.get(5)?, project: row.get(6)?, manage_files: row.get(7)?, filename: row.get(8)?, input_sha: row.get(9)?, input: row.get(10)?, input_text:row.get(11)? })
+            context: row.get(5)?, project: row.get(6)?, manage_files: row.get(7)?, filename: row.get(8)?, input_sha: row.get(9)?, input: row.get(10)?, input_text:row.get(11)?,
+            conversation: row.get(12)? })
     }).optional()?;
     let Some(job) = result else {
         tx.commit()?;
@@ -717,13 +740,18 @@ pub(crate) fn claim(
         Value::Null
     };
     let references = references::for_job(&tx, &job.id)?;
+    let prompt = if job.kind == "chat" && job.conversation == dot::assistant::CONVERSATION {
+        dot::assistant::chat_prompt(&tx, &job.prompt, job.project.as_deref())?
+    } else {
+        job.prompt
+    };
     tx.execute(
-        "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3,lease_device=?4,lease_project=project WHERE id=?5",
-        params![clock, lease, source, device.hash, job.id],
+        "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3,lease_device=?4,lease_project=?5 WHERE id=?6",
+        params![clock, lease, source, device.hash, job.project, job.id],
     )?;
     tx.commit()?;
     let mut prompt = model_prompt(
-        job.prompt,
+        prompt,
         job.filename.as_deref(),
         job.input_sha.as_deref(),
         &job.input_text,
@@ -734,6 +762,9 @@ pub(crate) fn claim(
         "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
         "credential_source":source});
     response["pdf"] = pdf.map_or(Value::Null, Value::String);
+    if job.kind == "chat" && body["live_replies"] == true {
+        response["live_replies"] = Value::Bool(true);
+    }
     if !detail.is_null() {
         response["research"] = detail;
     }
@@ -837,14 +868,15 @@ pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Resul
 
 struct OutcomeJob {
     kind: String,
+    project: Option<String>,
     terminal: bool,
 }
 
 fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Result<OutcomeJob> {
     let invalid = || Problem::conflict("执行凭据与任务不一致。");
-    let (kind, terminal, saved_lease) = db
+    let (kind, terminal, saved_lease, project) = db
         .query_row(
-            "SELECT kind,status IN ('done','error') OR EXISTS(SELECT 1 FROM job_retries WHERE original=?1),lease
+            "SELECT kind,status IN ('done','error') OR EXISTS(SELECT 1 FROM job_retries WHERE original=?1),lease,project
              FROM jobs WHERE id=?1 AND target=?2 AND (lease_device IS NULL OR lease_device=?3)",
             params![id, device.id, device.hash],
             |row| {
@@ -852,6 +884,7 @@ fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Resul
                     row.get::<_, String>(0)?,
                     row.get::<_, bool>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             },
         )
@@ -860,7 +893,11 @@ fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Resul
     if !saved_lease.is_some_and(|saved| auth::equal(saved.as_bytes(), lease.as_bytes())) {
         return Err(invalid());
     }
-    Ok(OutcomeJob { kind, terminal })
+    Ok(OutcomeJob {
+        kind,
+        project,
+        terminal,
+    })
 }
 
 pub(crate) fn authorize_output(
@@ -972,7 +1009,8 @@ pub(crate) fn finish(
     };
     let tx = write_transaction(db)?;
     device.authenticate(&tx)?;
-    if !outcome_job(&tx, device, &id, lease)?.terminal {
+    let job = outcome_job(&tx, device, &id, lease)?;
+    if !job.terminal {
         let status = if error.is_empty() { "done" } else { "error" };
         crate::research::complete(store, &tx, &id, body, error.is_empty())?;
         let sha = blob
@@ -987,6 +1025,24 @@ pub(crate) fn finish(
                 status, clock, message, model, request, pages, sha, requested, failure, id
             ],
         )?;
+        if error.is_empty()
+            && job.kind == "chat"
+            && let Some(project) = &job.project
+        {
+            dot::assistant::observe(
+                &tx,
+                project,
+                &dot::Evidence {
+                    kind: "result",
+                    material: "",
+                    name: "",
+                    sha: &auth::digest(message.as_bytes()),
+                    text: message,
+                    url: &format!("job:{id}"),
+                    revision: None,
+                },
+            )?;
+        }
         tx.execute(
             "UPDATE devices SET seen=?1 WHERE id=?2",
             params![clock, device.id],

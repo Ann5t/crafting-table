@@ -32,5 +32,19 @@ CREATE TABLE IF NOT EXISTS dot_notices (
     sha TEXT NOT NULL, excerpt TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
     UNIQUE(watch,sha)
 );
+CREATE TABLE IF NOT EXISTS dot_follows (
+    project TEXT NOT NULL, question TEXT NOT NULL, created REAL NOT NULL,
+    PRIMARY KEY(project,question)
+);
+CREATE TABLE IF NOT EXISTS dot_checks (
+    id INTEGER PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL,
+    sha TEXT NOT NULL, revision INTEGER, created REAL NOT NULL, due REAL,
+    attempt INTEGER NOT NULL DEFAULT 0, UNIQUE(project,kind,sha)
+);
+CREATE INDEX IF NOT EXISTS dot_due ON dot_checks(due,id) WHERE due IS NOT NULL;
+CREATE TABLE IF NOT EXISTS dot_updates (
+    seq INTEGER PRIMARY KEY, job TEXT NOT NULL UNIQUE, project TEXT NOT NULL,
+    question TEXT NOT NULL, evidence_key TEXT NOT NULL, UNIQUE(project,question,evidence_key)
+);
 INSERT OR IGNORE INTO settings VALUES ('models','{"deepseek":"deepseek-flash","minimax":"MiniMax-M4","codex":""}');
 INSERT OR IGNORE INTO settings VALUES ('default','minimax');

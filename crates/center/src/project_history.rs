@@ -101,6 +101,9 @@ pub(crate) fn decision(db: &Connection, project: &str, note: &str) -> Result<Val
 
 pub(crate) fn associate(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {
     let id = identifier(conversation)?;
+    if id == crate::dot::assistant::CONVERSATION {
+        return Err(Problem::bad("Dot 是工作台固定对话。"));
+    }
     let project = match body.get("project") {
         Some(Value::Null) => None,
         Some(value) => Some(crate::validate::uuid(value)?),

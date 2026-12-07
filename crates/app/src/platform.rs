@@ -25,6 +25,19 @@ pub struct InputFile {
     pub read: Box<dyn Read + Send>,
 }
 
+/// Notifications from an operating system file drag.
+pub enum FileDrop {
+    /// The drag pointer entered or left the application's window.
+    Hover(bool),
+    /// An external file provider started opening a dropped file.
+    Started(i64),
+    /// The provider finished opening the file with this ticket.
+    Finished(i64, Result<InputFile, String>),
+}
+
+/// Callback safe to invoke outside the native client event loop.
+pub type FileDropHandler = std::sync::Arc<dyn Fn(FileDrop) + Send + Sync>;
+
 /// Records kept in the platform's protected local storage.
 #[derive(Clone, Copy)]
 pub enum LocalRecord {
@@ -77,8 +90,16 @@ pub trait Platform: Send + Sync + 'static {
         Err("请在执行设备上登录官方 Codex。".to_owned())
     }
 
+    /// Open a browser from platforms whose UI backend lacks a URL launcher.
+    fn open_browser(&self, _url: &str) -> Result<(), String> {
+        Err("无法打开系统浏览器。".into())
+    }
+
     /// Prompt for an original document, returning `None` if the user cancels.
     fn pick_input(&self) -> Result<Option<InputFile>, String>;
+
+    /// Connect a platform-specific file drop source to the application's event loop.
+    fn set_file_drop_handler(&self, _handler: FileDropHandler) {}
 
     /// Prompt for a destination, returning `None` if the user cancels.
     /// The writer is flushed once the complete download has been copied.

@@ -35,6 +35,7 @@ struct StoreInner {
     blobs: PathBuf,
     provider_vault: PathBuf,
     pending: Arc<Semaphore>,
+    dot_changed: tokio::sync::Notify,
 }
 
 impl Store {
@@ -52,6 +53,7 @@ impl Store {
                 blobs,
                 provider_vault: folder.join("provider-vault"),
                 pending: Arc::new(Semaphore::new(8)),
+                dot_changed: tokio::sync::Notify::new(),
             }),
         };
         let mut db = store.connect()?;
@@ -62,6 +64,7 @@ impl Store {
         ensure_column(&tx, "jobs", "manage_files", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "jobs", "input_sha", "TEXT")?;
         ensure_column(&tx, "jobs", "input_text", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&tx, "jobs", "dot_project", "TEXT")?;
         if !has_column(&tx, "jobs", "lease_device")? {
             tx.execute_batch(
                 "ALTER TABLE jobs ADD COLUMN lease_device TEXT;
@@ -130,6 +133,10 @@ impl Store {
 
     pub(crate) fn provider_vault(&self) -> &Path {
         &self.inner.provider_vault
+    }
+
+    pub(crate) fn dot_changed(&self) -> &tokio::sync::Notify {
+        &self.inner.dot_changed
     }
 
     pub(crate) async fn run<F, R>(&self, operation: F) -> Result<R>

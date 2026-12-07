@@ -57,6 +57,9 @@ pub(crate) fn conversation_project(
 
 pub(crate) fn archive(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {
     let id = identifier(conversation)?;
+    if id == crate::dot::assistant::CONVERSATION {
+        return Err(Problem::bad("Dot 是工作台固定对话。"));
+    }
     let archived = body["archived"]
         .as_bool()
         .ok_or_else(|| Problem::bad("请选择对话归档状态。"))?;

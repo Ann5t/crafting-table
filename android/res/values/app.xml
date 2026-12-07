@@ -2,11 +2,11 @@
 <resources>
     <string name="app_name">Crafting Table</string>
     <style name="CraftingTableTheme" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:colorAccent">#365D4B</item>
-        <item name="android:windowBackground">#F6F4EF</item>
+        <item name="android:colorAccent">#2E5141</item>
+        <item name="android:windowBackground">#F8F7F3</item>
         <item name="android:windowLightStatusBar">true</item>
-        <item name="android:statusBarColor">#F6F4EF</item>
+        <item name="android:statusBarColor">#F8F7F3</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:navigationBarColor">#F6F4EF</item>
+        <item name="android:navigationBarColor">#F8F7F3</item>
     </style>
 </resources>

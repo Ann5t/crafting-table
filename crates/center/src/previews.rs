@@ -1,0 +1,172 @@
+use std::{
+    fs::File,
+    io::{self, Cursor, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
+
+use axum::http::StatusCode;
+use image::{ImageFormat, ImageReader, Limits};
+use tokio::{process::Command, sync::OwnedSemaphorePermit, task, time};
+
+use crate::{
+    error::{Problem, Result},
+    jobs::Artifact,
+    storage::Blob,
+};
+
+const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) async fn render(
+    artifact: Artifact,
+    page: u16,
+    thumbnail: bool,
+    permit: OwnedSemaphorePermit,
+) -> Result<(Vec<u8>, String)> {
+    let size = if thumbnail { 320 } else { 1600 };
+    let pdf = artifact.mime == "application/pdf"
+        || artifact
+            .name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"));
+    if pdf {
+        let (mut file, _permit) =
+            task::spawn_blocking(move || pdf_input(artifact.blob).map(|file| (file, permit)))
+                .await
+                .map_err(Problem::internal)??;
+        let info = poppler("pdfinfo", &["-"], file.try_clone()?).await?;
+        let count = String::from_utf8_lossy(&info)
+            .lines()
+            .find_map(|line| line.strip_prefix("Pages:")?.trim().parse::<u16>().ok())
+            .ok_or_else(invalid_pdf)?;
+        if page > count {
+            return Err(Problem::missing("未找到该 PDF 页。"));
+        }
+        file.rewind()?;
+        let page = page.to_string();
+        let size = size.to_string();
+        let image = poppler(
+            "pdftoppm",
+            &[
+                "-f",
+                &page,
+                "-l",
+                &page,
+                "-singlefile",
+                "-scale-to",
+                &size,
+                "-png",
+                "-",
+            ],
+            file,
+        )
+        .await?;
+        Ok((image, count.to_string()))
+    } else {
+        if page != 1 && artifact.mime != "image/png" {
+            return Err(Problem::missing("未找到该图片。"));
+        }
+        task::spawn_blocking(move || {
+            let _permit = permit;
+            Ok((image(artifact, size)?, "1".to_owned()))
+        })
+        .await
+        .map_err(Problem::internal)?
+    }
+}
+
+fn pdf_input(blob: Blob) -> io::Result<File> {
+    match blob {
+        Blob::Disk(file) => Ok(file),
+        Blob::Legacy(bytes) => {
+            let mut file = tempfile::tempfile()?;
+            file.write_all(&bytes)?;
+            file.rewind()?;
+            Ok(file)
+        }
+    }
+}
+
+async fn poppler(tool: &str, args: &[&str], input: File) -> Result<Vec<u8>> {
+    let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("CRAFTING_TABLE_POPPLER_BIN").map_or_else(
+        || PathBuf::from(&name),
+        |folder| PathBuf::from(folder).join(&name),
+    );
+    let child = Command::new(path)
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::from(input))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                Problem::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "中心尚未启用 PDF 预览。可以保存原件。",
+                )
+            } else {
+                Problem::internal(error)
+            }
+        })?;
+    let output = time::timeout(Duration::from_secs(8), child.wait_with_output())
+        .await
+        .map_err(|_| Problem::new(StatusCode::REQUEST_TIMEOUT, "PDF 预览超时。可以保存原件。"))??;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(invalid_pdf());
+    }
+    Ok(output.stdout)
+}
+
+fn invalid_pdf() -> Problem {
+    Problem::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "无法预览这份 PDF。可以保存原件。",
+    )
+}
+
+fn image(artifact: Artifact, size: u32) -> Result<Vec<u8>> {
+    let Artifact {
+        blob,
+        start,
+        length,
+        ..
+    } = artifact;
+    if length > MAX_IMAGE_BYTES {
+        return Err(Problem::bad("图片超过预览上限。可以保存原件。"));
+    }
+    let mut bytes = Vec::new();
+    let bytes = match blob {
+        Blob::Disk(mut file) => {
+            file.seek(SeekFrom::Start(start))?;
+            file.take(length).read_to_end(&mut bytes)?;
+            &bytes
+        }
+        Blob::Legacy(ref blob) => &blob[start as usize..(start + length) as usize],
+    };
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(80 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| {
+        Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "无法预览这张图片。可以保存原件。",
+        )
+    })?;
+    let image = if image.width() > size || image.height() > size {
+        image.thumbnail(size, size)
+    } else {
+        image
+    };
+    let mut output = Cursor::new(Vec::new());
+    image
+        .write_to(&mut output, ImageFormat::Png)
+        .map_err(Problem::internal)?;
+    Ok(output.into_inner())
+}

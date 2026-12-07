@@ -1,18 +1,20 @@
 use crate::api::{
-    Error, MaterialHistory, ModelCatalog, Models, ProjectEvent, ReferenceInput, SearchHit, State,
-    StateUpdate,
+    CloudCodex, Error, MaterialHistory, ModelCatalog, Models, ProjectEvent, ReferenceInput,
+    SearchHit, State, StateUpdate,
 };
 use crate::drafts::{Attempt, Drafts, Location};
+use crate::media::{self, Gallery, MediaItem};
+use crate::replies::Replies;
 use crate::view::{
-    device_options, provider_name, render, render_external_sources, render_history, render_leads,
+    device_options, provider_name, render, render_external_sources, render_history,
     render_materials, render_model_connection, render_search, render_timeline, rows,
     safe_source_url,
 };
 use crate::worker::{
-    Command, Draft, Event, ExternalSourceChange, ModelConnectionChange, ResearchOrder, SearchQuery,
-    Submission, Worker,
+    AttachmentInput, Command, Draft, Event, ExternalSourceChange, ModelConnectionChange,
+    ResearchOrder, SearchQuery, Submission, Worker,
 };
-use crate::{Action, MainWindow, NameDialog, Pane, Platform, Settings, SettingsTab};
+use crate::{Action, FileDrop, MainWindow, NameDialog, Pane, Platform, Settings, SettingsTab};
 use slint::{ComponentHandle, Image, Timer, TimerMode};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -121,6 +123,9 @@ enum Flight {
     User,
     Poll,
     ModelCatalog(&'static str),
+    CloudCodex,
+    Preview(u64),
+    Thumbnail,
 }
 
 struct Session {
@@ -128,6 +133,8 @@ struct Session {
     active: Option<Flight>,
     deferred: Option<(Command, Flight)>,
     next_poll: Instant,
+    replies: Replies,
+    replies_refresh: bool,
     state: State,
     drafts: Drafts,
     draft_scope: Option<String>,
@@ -145,6 +152,8 @@ struct Session {
     search_offset: Option<u64>,
     targets: Vec<String>,
     model_catalogs: BTreeMap<&'static str, Option<ModelCatalog>>,
+    cloud_codex: CloudCodex,
+    next_cloud_poll: Instant,
     request_model_catalogs: bool,
     material_history: Option<(String, MaterialHistory)>,
     research_targets: Vec<String>,
@@ -154,6 +163,11 @@ struct Session {
     timeline_before: Option<f64>,
     timeline_next_offset: Option<u32>,
     pending_timeline: Option<TimelineDraft>,
+    dot_project: Option<String>,
+    gallery: Option<Gallery>,
+    preview_version: u64,
+    pending_thumbnail: Option<MediaItem>,
+    pending_drop: Option<(i64, Location)>,
 }
 
 pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformError> {
@@ -171,6 +185,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     let (send, commands) = mpsc::sync_channel(1);
     let (report, events) = mpsc::sync_channel(1);
     let (progress, updates) = mpsc::sync_channel(1);
+    let (drop_events, dropped) = mpsc::sync_channel(8);
     let wake_ui = {
         let weak = ui.as_weak();
         move || {
@@ -179,6 +194,15 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     };
     let drafts = Drafts::start(platform.clone(), wake_ui.clone())
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
+    let replies = Replies::new(wake_ui.clone());
+    platform.set_file_drop_handler(Arc::new({
+        let wake_ui = wake_ui.clone();
+        move |event| {
+            if drop_events.try_send(event).is_ok() {
+                wake_ui();
+            }
+        }
+    }));
     let codex_platform = platform.clone();
     std::thread::Builder::new()
         .name("crafting-table-network".into())
@@ -202,6 +226,8 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         active: None,
         deferred: None,
         next_poll: Instant::now(),
+        replies,
+        replies_refresh: false,
         state: State::default(),
         drafts,
         draft_scope: None,
@@ -219,6 +245,8 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         search_offset: None,
         targets: Vec::new(),
         model_catalogs: BTreeMap::new(),
+        cloud_codex: CloudCodex::default(),
+        next_cloud_poll: Instant::now(),
         request_model_catalogs: false,
         material_history: None,
         research_targets: Vec::new(),
@@ -228,20 +256,37 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         timeline_before: None,
         timeline_next_offset: None,
         pending_timeline: None,
+        dot_project: None,
+        gallery: None,
+        preview_version: 0,
+        pending_thumbnail: None,
+        pending_drop: None,
     }));
 
     let timer = Rc::new(Timer::default());
+    #[cfg(not(target_os = "android"))]
+    watch_desktop_events(&ui, session.clone(), timer.clone());
     let weak = ui.as_weak();
     let owner = session.clone();
     let deadline = timer.clone();
     ui.on_action(move |action, id, arg| {
         if let Some(ui) = weak.upgrade() {
+            if action == Action::CloudCodexOpen {
+                if !ui.get_cloud_codex_code().is_empty()
+                    && let Err(error) =
+                        codex_platform.open_browser("https://auth.openai.com/codex/device")
+                {
+                    notice(&ui, &error, true);
+                }
+                return;
+            }
             if matches!(action, Action::CodexLogin | Action::CodexStatus) {
                 local_codex(&ui, codex_platform.clone(), action == Action::CodexLogin);
                 return;
             }
             let mut session = owner.borrow_mut();
             session.action(&ui, action, id.as_str(), arg);
+            session.load_thumbnail(&ui);
             session.arm_timer(&ui, &deadline);
         }
     });
@@ -255,6 +300,11 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             session.arm_timer(&ui, &deadline);
         }
     });
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let dictation = crate::dictation::bind(&ui, {
+        let session = session.clone();
+        move || session.borrow().draft_location()
+    });
     let weak = ui.as_weak();
     let owner = session.clone();
     ui.on_toggle_trash(move || {
@@ -266,20 +316,11 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     });
     let weak = ui.as_weak();
     let owner = session.clone();
-    ui.on_toggle_archived(move || {
-        if let Some(ui) = weak.upgrade() {
-            let session = owner.borrow();
-            ui.set_archived_open(!ui.get_archived_open());
-            render_leads(&ui, &session.state, &session.project);
-        }
-    });
-    let weak = ui.as_weak();
-    let owner = session.clone();
     ui.on_toggle_history(move || {
         if let Some(ui) = weak.upgrade() {
             let session = owner.borrow();
             ui.set_history_archived(!ui.get_history_archived());
-            render(&ui, &session.state, &session.project, &session.conversation);
+            session.render(&ui);
         }
     });
 
@@ -305,19 +346,59 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
+        for event in dropped.try_iter() {
+            session.file_drop(&ui, event);
+        }
+        session.receive_replies(&ui);
         session.drafts.flush_due();
         session.resume_submission(&ui);
         session.render_draft_status(&ui);
-        if session.can_poll(&ui) && Instant::now() >= session.next_poll {
-            session.dispatch(&ui, Command::Refresh(None), Flight::Poll);
+        if session.can_poll(&ui) && (session.replies_refresh || Instant::now() >= session.next_poll)
+        {
+            session.replies_refresh = false;
+            session.dispatch(&ui, Command::Refresh(None, None), Flight::Poll);
+        } else {
+            session.poll_cloud_codex(&ui);
         }
+        session.load_thumbnail(&ui);
         session.arm_timer(&ui, &timer);
     });
 
     ui.set_busy(true);
     let result = ui.run();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    drop(dictation);
     session.borrow_mut().drafts.finish();
     result
+}
+
+#[cfg(not(target_os = "android"))]
+fn watch_desktop_events(ui: &MainWindow, session: Rc<RefCell<Session>>, timer: Rc<Timer>) {
+    use slint::winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::event::{Ime, WindowEvent},
+    };
+
+    let weak = ui.as_weak();
+    ui.window().on_winit_window_event(move |_, event| {
+        if let Some(ui) = weak.upgrade() {
+            match event {
+                WindowEvent::Ime(Ime::Preedit(text, _)) => ui.set_ime_composing(!text.is_empty()),
+                WindowEvent::Ime(Ime::Commit(_) | Ime::Disabled) | WindowEvent::Focused(false) => {
+                    ui.set_ime_composing(false);
+                }
+                WindowEvent::HoveredFile(_) => ui.set_file_hovered(true),
+                WindowEvent::HoveredFileCancelled => ui.set_file_hovered(false),
+                WindowEvent::DroppedFile(path) => {
+                    let mut session = session.borrow_mut();
+                    session.attach_dropped(&ui, Ok(AttachmentInput::Path(path.clone())));
+                    session.arm_timer(&ui, &timer);
+                }
+                _ => {}
+            }
+        }
+        EventResult::Propagate
+    });
 }
 
 fn local_codex(ui: &MainWindow, platform: Arc<dyn Platform>, login: bool) {
@@ -353,13 +434,99 @@ fn local_codex(ui: &MainWindow, platform: Arc<dyn Platform>, login: bool) {
 }
 
 impl Session {
+    fn render(&self, ui: &MainWindow) {
+        render(ui, &self.state, &self.project, &self.conversation);
+        let index = self.dot_project.as_ref().and_then(|id| {
+            self.state
+                .projects
+                .iter()
+                .position(|project| &project.id == id)
+        });
+        ui.set_dot_project_choice(combo_index(index));
+        self.replies.render(ui);
+    }
+
+    fn receive_replies(&mut self, ui: &MainWindow) {
+        self.replies_refresh |= self.replies.receive(&self.state, ui);
+    }
+
+    fn file_drop(&mut self, ui: &MainWindow, event: FileDrop) {
+        match event {
+            FileDrop::Hover(active) => ui.set_file_hovered(active),
+            FileDrop::Started(ticket) => {
+                self.pending_drop = self
+                    .draft_location()
+                    .filter(|_| ui.get_can_drop_attachment())
+                    .map(|location| (ticket, location));
+            }
+            FileDrop::Finished(ticket, file) => {
+                if self
+                    .pending_drop
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == ticket)
+                    && self.pending_drop.take().map(|(_, location)| location)
+                        == self.draft_location()
+                {
+                    self.attach_dropped(ui, file.map(AttachmentInput::Stream));
+                }
+            }
+        }
+    }
+
+    fn attach_dropped(&mut self, ui: &MainWindow, file: Result<AttachmentInput, String>) {
+        ui.set_file_hovered(false);
+        if !ui.get_can_drop_attachment() {
+            return;
+        }
+        if !ui.get_attachment().is_empty() {
+            notice(ui, "一次可添加一个附件，请先移除当前附件。", true);
+            return;
+        }
+        match file {
+            Ok(input) => self.dispatch(ui, Command::Attach(input), Flight::User),
+            Err(error) => notice(ui, &error, true),
+        }
+    }
+
+    fn load_thumbnail(&mut self, ui: &MainWindow) {
+        if self.can_poll(ui)
+            && !self.replies_refresh
+            && !ui.get_settings_open()
+            && !ui.get_nav_open()
+            && ui.get_pane() == Pane::Conversation
+            && !ui.get_preview_open()
+            && self.state.supports("attachment_preview")
+            && let Some((item, command)) = media::next_thumbnail(ui)
+        {
+            self.pending_thumbnail = Some(item);
+            self.dispatch(ui, command, Flight::Thumbnail);
+        }
+    }
+
+    fn request_preview(&mut self, ui: &MainWindow) {
+        if let Some(gallery) = &self.gallery {
+            self.preview_version = self.preview_version.wrapping_add(1);
+            let command = gallery.request(ui, self.state.supports("attachment_preview"));
+            ui.set_preview_open(true);
+            self.dispatch(ui, command, Flight::Preview(self.preview_version));
+        }
+    }
+
     fn can_poll(&self, ui: &MainWindow) -> bool {
         self.active.is_none() && self.submit_after_draft.is_none() && ui.get_connected()
     }
 
     fn arm_timer(&self, ui: &MainWindow, timer: &Timer) {
-        let next = self.can_poll(ui).then_some(self.next_poll);
-        if let Some(due) = self.drafts.due().into_iter().chain(next).min() {
+        let next = self.can_poll(ui).then(|| {
+            if self.replies_refresh {
+                Instant::now()
+            } else {
+                self.next_poll
+            }
+        });
+        let cloud =
+            (self.can_poll(ui) && self.cloud_codex_visible(ui)).then_some(self.next_cloud_poll);
+        if let Some(due) = self.drafts.due().into_iter().chain(next).chain(cloud).min() {
             let weak = ui.as_weak();
             timer.start(
                 TimerMode::SingleShot,
@@ -412,7 +579,7 @@ impl Session {
             return;
         }
         let command = match action {
-            Action::CodexLogin | Action::CodexStatus => return,
+            Action::CodexLogin | Action::CodexStatus | Action::CloudCodexOpen => return,
             Action::Connect => {
                 let url = ui.get_center_url().trim().to_owned();
                 let token = ui.get_center_token().trim().to_owned();
@@ -425,7 +592,28 @@ impl Session {
                 return;
             }
             Action::SignOut => Command::SignOut(self.last_url.clone()),
-            Action::Refresh => Command::Refresh(None),
+            Action::Refresh => Command::Refresh(None, None),
+            Action::OpenDot => {
+                let Some(dot) = &self.state.dot else { return };
+                let conversation = dot.conversation.clone();
+                if !self.project.is_empty() {
+                    self.dot_project = Some(self.project.clone());
+                } else if self.dot_project.is_none() && self.state.projects.len() == 1 {
+                    self.dot_project = Some(self.state.projects[0].id.clone());
+                }
+                ui.set_settings_open(false);
+                ui.set_history_archived(false);
+                self.open_chat(ui, Some(String::new()), &conversation);
+                self.next_poll = Instant::now();
+                return;
+            }
+            Action::ChooseDotProject => {
+                self.dot_project =
+                    selected(&self.state.projects, arg - 1).map(|project| project.id.clone());
+                ui.set_dot_project_choice(arg);
+                self.pending_submission = None;
+                return;
+            }
             Action::SelectProject => {
                 self.open_chat(ui, Some(id.to_owned()), "");
                 return;
@@ -444,7 +632,7 @@ impl Session {
                 self.open_chat(ui, None, id);
                 return;
             }
-            Action::Attach => Command::PickAttachment,
+            Action::Attach => Command::Attach(AttachmentInput::Picker),
             Action::ClearAttachment => {
                 ui.set_attachment("".into());
                 self.pending_submission = None;
@@ -564,18 +752,31 @@ impl Session {
                 project: self.project.clone(),
                 granted: arg == 1,
             },
-            Action::PreviewPage => {
-                let Some(job) = self.state.jobs.iter().find(|job| job.id == id) else {
-                    return;
-                };
-                let Ok(page) = u16::try_from(arg) else { return };
-                if !(1..=job.pages.unwrap_or(0)).contains(&page) {
-                    return;
+            Action::PreviewMedia => {
+                if let Some(gallery) = Gallery::open(ui, id) {
+                    self.gallery = Some(gallery);
+                    self.request_preview(ui);
                 }
-                Command::PreviewPage {
-                    job: job.id.clone(),
-                    page,
+                return;
+            }
+            Action::TurnPreview => {
+                if ui.get_preview_open()
+                    && !ui.get_preview_loading()
+                    && let Some(gallery) = &mut self.gallery
+                    && gallery.step(arg)
+                {
+                    self.request_preview(ui);
                 }
+                return;
+            }
+            Action::SavePreview => {
+                if ui.get_preview_open()
+                    && let Some(gallery) = &self.gallery
+                {
+                    let (action, id, page) = gallery.download();
+                    self.action(ui, action, id.as_str(), page);
+                }
+                return;
             }
             Action::DownloadZip | Action::DownloadPage => {
                 let Some(job) = self.state.jobs.iter().find(|job| job.id == id) else {
@@ -618,7 +819,7 @@ impl Session {
                 let provider = setting_provider(ui.get_default_provider());
                 let model = selected_model(ui, provider).trim().to_owned();
                 if (model.is_empty() && provider != "codex") || model.chars().count() > 120 {
-                    notice(ui, "请选择型号或填写 120 个字符以内的模型 ID。", true);
+                    notice(ui, "请选择模型或填写 120 个字符以内的模型 ID。", true);
                     return;
                 }
                 Command::SaveModels {
@@ -632,6 +833,7 @@ impl Session {
                 ui.set_default_provider(arg);
                 ui.set_model_key("".into());
                 ui.set_custom_model(false);
+                self.next_cloud_poll = Instant::now();
                 self.render_connection(ui);
                 self.load_model_catalog(ui, false);
                 return;
@@ -650,6 +852,18 @@ impl Session {
             Action::RefreshModels => {
                 self.load_model_catalog(ui, arg == 0);
                 return;
+            }
+            Action::CloudCodexLogin => {
+                if !self.cloud_codex_visible(ui) || self.cloud_codex.pending() {
+                    return;
+                }
+                Command::StartCloudCodex
+            }
+            Action::CloudCodexCancel => {
+                let Some(attempt) = self.cloud_codex.attempt.clone() else {
+                    return;
+                };
+                Command::CancelCloudCodex(attempt)
             }
             Action::SaveModelKey | Action::ClearModelKey => {
                 let Some(change) = self.model_connection_change(ui, action) else {
@@ -730,7 +944,7 @@ impl Session {
             }
             Action::OpenMaterialReference | Action::OpenOutput => {
                 if let Some(job) = self.state.jobs.iter().find(|job| job.id == id)
-                    && let Some(project) = &job.project
+                    && let Some(project) = job.project.as_ref().or(job.dot_project.as_ref())
                     && let Some(source) = selected(
                         if action == Action::OpenOutput {
                             &job.outputs
@@ -806,7 +1020,7 @@ impl Session {
             }
             Action::ShowFullChat => {
                 ui.set_focused_job("".into());
-                render(ui, &self.state, &self.project, &self.conversation);
+                self.render(ui);
                 return;
             }
             Action::ProjectTimeline => {
@@ -895,12 +1109,6 @@ impl Session {
                 };
                 Command::Submit(Box::new(submission))
             }
-            Action::ShowLeads => {
-                ui.set_focused_notice("".into());
-                ui.set_pane(Pane::Leads);
-                render_leads(ui, &self.state, &self.project);
-                return;
-            }
             Action::BrowseExternalSources => Command::ReadExternalSources(self.project.clone()),
             Action::AddExternalSource => {
                 let url = ui.get_external_source_url();
@@ -916,21 +1124,6 @@ impl Session {
             Action::RemoveExternalSource => Command::ChangeExternalSource {
                 project: self.project.clone(),
                 change: ExternalSourceChange::Remove(id.to_owned()),
-            },
-            Action::CreateWatch => {
-                let phrase = ui.get_watch_phrase().trim().to_owned();
-                if phrase.is_empty() {
-                    notice(ui, "请输入要关注的词组。", true);
-                    return;
-                }
-                Command::CreateWatch {
-                    project: self.project.clone(),
-                    phrase,
-                }
-            }
-            Action::ArchiveNotice => Command::ArchiveNotice {
-                id: id.to_owned(),
-                archived: arg == 1,
             },
             Action::ArchiveConversation => Command::ArchiveConversation {
                 id: id.to_owned(),
@@ -1011,6 +1204,13 @@ impl Session {
         let draft = Draft {
             prompt,
             project: nonempty(&self.project),
+            dot_project: self
+                .state
+                .dot
+                .as_ref()
+                .filter(|dot| dot.conversation == self.conversation)
+                .and_then(|_| self.dot_project.clone())
+                .filter(|id| self.state.projects.iter().any(|project| &project.id == id)),
             conversation: nonempty(&self.conversation),
             target,
             provider: provider.to_owned(),
@@ -1109,16 +1309,36 @@ impl Session {
     }
 
     fn provider_models(&self, provider: &str) -> Vec<String> {
-        let mut ids = self
-            .model_catalogs
-            .get(provider)
-            .and_then(Option::as_ref)
-            .map_or_else(Vec::new, |catalog| catalog.ids.clone());
+        let mut ids = if provider == "codex" {
+            self.cloud_codex
+                .models
+                .iter()
+                .map(|model| model.id.clone())
+                .collect()
+        } else {
+            self.model_catalogs
+                .get(provider)
+                .and_then(Option::as_ref)
+                .map_or_else(Vec::new, |catalog| catalog.ids.clone())
+        };
         let saved = self.state.models.get(provider);
-        if (!saved.is_empty() || provider == "codex") && !ids.iter().any(|id| id == saved) {
+        if (!saved.is_empty() || provider == "codex")
+            && let Some(index) = ids.iter().position(|id| id == saved)
+        {
+            ids[..=index].rotate_right(1);
+        } else if !saved.is_empty() || provider == "codex" {
             ids.insert(0, saved.to_owned());
         }
         ids
+    }
+
+    fn model_label<'a>(&'a self, provider: &str, id: &'a str) -> &'a str {
+        if provider == "codex"
+            && let Some(model) = self.cloud_codex.models.iter().find(|model| model.id == id)
+        {
+            return &model.name;
+        }
+        model_name(provider, id)
     }
 
     fn request_models(&self, ui: &MainWindow) -> Vec<(&'static str, String)> {
@@ -1159,13 +1379,17 @@ impl Session {
                     if provider.is_empty() && default_model.is_empty() {
                         "使用默认模型".into()
                     } else if provider.is_empty() {
-                        format!("默认 · {}", model_name(&self.state.default, default_model)).into()
+                        format!(
+                            "默认 · {}",
+                            self.model_label(&self.state.default, default_model)
+                        )
+                        .into()
                     } else {
                         let name = provider_name(provider);
                         let model = if id.is_empty() {
-                            "执行端默认型号"
+                            "跟随 Codex 默认"
                         } else {
-                            model_name(provider, &id)
+                            self.model_label(provider, &id)
                         };
                         format!("{name} · {model}").into()
                     }
@@ -1190,7 +1414,7 @@ impl Session {
                 .iter()
                 .any(|device| device.supports(connection));
         let status = if matches!(self.active, Some(Flight::ModelCatalog(_))) {
-            "正在更新可选型号…".into()
+            "正在更新可选模型…".into()
         } else if needs_key {
             format!(
                 "请在模型连接中保存 {} 的 API 密钥。",
@@ -1211,10 +1435,6 @@ impl Session {
     }
 
     fn render_connection(&self, ui: &MainWindow) {
-        if ui.get_default_provider() == 2 && !self.state.has_codex() {
-            ui.set_default_provider(0);
-            ui.set_custom_model(false);
-        }
         let provider = setting_provider(ui.get_default_provider());
         render_model_connection(ui, &self.state, provider);
         let ids = self.setting_models(provider);
@@ -1224,16 +1444,13 @@ impl Session {
         ui.set_default_model_labels(rows(
             ids.iter()
                 .map(|id| {
-                    let name = model_name(provider, id);
                     if id.is_empty() {
-                        "执行端默认型号".into()
-                    } else if id == name {
-                        name.into()
+                        "跟随 Codex 默认".into()
                     } else {
-                        format!("{name} · {id}").into()
+                        self.model_label(provider, id).into()
                     }
                 })
-                .chain(["自定义型号".into()])
+                .chain(["手动填写".into()])
                 .collect(),
         ));
         ui.set_custom_model(custom);
@@ -1243,20 +1460,89 @@ impl Session {
             choice.unwrap_or(0)
         } as i32);
         ui.set_model_catalog_available(provider != "codex" && self.state.supports("model_catalog"));
-        let status = match self.model_catalogs.get(provider) {
-            Some(Some(catalog)) => match catalog.source.as_str() {
-                "provider" => "已从服务商读取型号。",
-                "official" => "型号来自官方文档。保存密钥后可以读取实时列表。",
-                "fallback" => "暂时无法读取服务商列表，已显示官方文档型号。",
-                _ => "",
-            },
-            Some(None) if self.active == Some(Flight::ModelCatalog(provider)) || ui.get_busy() => {
-                "正在更新型号…"
+        let status = if provider == "codex" {
+            if self.cloud_codex.worker == "ready" && self.cloud_codex.models.is_empty() {
+                "正在等待云端 Codex 的模型列表。"
+            } else {
+                ""
             }
-            Some(None) => "未能更新型号，可重试或继续使用当前型号。",
-            None => "",
+        } else {
+            match self.model_catalogs.get(provider) {
+                Some(Some(catalog)) => match catalog.source.as_str() {
+                    "provider" => "",
+                    "official" => "保存密钥后可读取服务商的模型列表。",
+                    "fallback" => "暂时无法读取服务商列表，已显示官方文档中的模型。",
+                    _ => "",
+                },
+                Some(None)
+                    if self.active == Some(Flight::ModelCatalog(provider)) || ui.get_busy() =>
+                {
+                    "正在更新模型…"
+                }
+                Some(None) => "模型列表暂未更新，可以继续使用当前模型。",
+                None => "",
+            }
         };
         ui.set_model_catalog_status(status.into());
+        self.render_cloud_codex(ui);
+    }
+
+    fn render_cloud_codex(&self, ui: &MainWindow) {
+        let cloud = &self.cloud_codex;
+        let status = if !self.state.supports("cloud_codex") {
+            "更新中心和云端执行端后，可在这里登录。"
+        } else {
+            match cloud.phase.as_str() {
+                "waiting" => "正在向云端获取设备码…",
+                "verify" => "打开 OpenAI 授权页，登录后输入设备码。",
+                "failed" => {
+                    "授权未完成。请检查云端能否访问 OpenAI，以及 ChatGPT 是否开启了设备码登录。"
+                }
+                "expired" => "设备码已过期，请重新登录。",
+                _ => match cloud.worker.as_str() {
+                    "ready" => "云端已登录 ChatGPT。",
+                    "signed_out" => "在浏览器授权后，云端就能用你的 ChatGPT 订阅执行任务。",
+                    "missing_cli" => "请在云端执行端安装官方 Codex CLI。",
+                    "missing_workspace" => "请为云端 Codex 执行端设置工作目录。",
+                    "other_auth" => "云端 Codex 正在使用其他登录方式。",
+                    "offline" => "云端执行端尚未连接。",
+                    "unavailable" => "暂时无法读取云端 Codex 状态。",
+                    _ => "正在检查云端连接…",
+                },
+            }
+        };
+        ui.set_cloud_codex_status(status.into());
+        ui.set_cloud_codex_ready(cloud.worker == "ready");
+        ui.set_cloud_codex_pending(cloud.pending());
+        ui.set_cloud_codex_can_start(
+            self.state.supports("cloud_codex")
+                && !cloud.pending()
+                && matches!(cloud.worker.as_str(), "signed_out" | "ready"),
+        );
+        ui.set_cloud_codex_code(if cloud.phase == "verify" {
+            cloud.code.as_str().into()
+        } else {
+            "".into()
+        });
+    }
+
+    fn cloud_codex_visible(&self, ui: &MainWindow) -> bool {
+        self.state.supports("cloud_codex")
+            && ui.get_connected()
+            && ui.get_settings_open()
+            && ui.get_settings_tab() == SettingsTab::Models
+            && ui.get_default_provider() == 2
+    }
+
+    fn poll_cloud_codex(&mut self, ui: &MainWindow) {
+        if self.can_poll(ui)
+            && self.cloud_codex_visible(ui)
+            && Instant::now() >= self.next_cloud_poll
+        {
+            self.next_cloud_poll = Instant::now()
+                + Duration::from_secs(if self.cloud_codex.pending() { 2 } else { 6 });
+            self.dispatch(ui, Command::ReadCloudCodex, Flight::CloudCodex);
+        }
     }
 
     fn load_model_catalog(&mut self, ui: &MainWindow, retry: bool) {
@@ -1264,6 +1550,13 @@ impl Session {
             return;
         }
         let in_settings = ui.get_settings_open() && ui.get_settings_tab() == SettingsTab::Models;
+        if self.cloud_codex_visible(ui) {
+            if retry {
+                self.next_cloud_poll = Instant::now();
+            }
+            self.poll_cloud_codex(ui);
+            return;
+        }
         let settings_provider = in_settings
             .then(|| setting_provider(ui.get_default_provider()))
             .filter(|provider| *provider != "codex");
@@ -1312,7 +1605,7 @@ impl Session {
 
     fn reference_download(&self, job_id: &str, index: i32) -> Option<Command> {
         let job = self.state.jobs.iter().find(|job| job.id == job_id)?;
-        let project = job.project.as_ref()?;
+        let project = job.project.as_ref().or(job.dot_project.as_ref())?;
         let source = selected(&job.sources, index)?;
         if self.state.supports("material_history") {
             return Some(Command::DownloadReference {
@@ -1454,6 +1747,7 @@ impl Session {
         Some(self.pending(Draft {
             prompt,
             project: nonempty(&self.project),
+            dot_project: None,
             conversation: nonempty(&self.conversation),
             target,
             provider: String::new(),
@@ -1486,8 +1780,6 @@ impl Session {
         ui.set_nav_open(false);
         ui.set_pane(Pane::Conversation);
         ui.set_trash_open(false);
-        ui.set_archived_open(false);
-        ui.set_watch_phrase("".into());
         ui.set_focused_notice("".into());
         ui.set_focused_job("".into());
         ui.set_focused_version_sha("".into());
@@ -1497,7 +1789,7 @@ impl Session {
         ui.set_timeline_note_title("".into());
         ui.set_timeline_note_detail("".into());
         self.material_history = None;
-        render(ui, &self.state, &self.project, &self.conversation);
+        self.render(ui);
         notice(ui, "", false);
     }
 
@@ -1535,7 +1827,11 @@ impl Session {
         };
         let origin = Origin {
             kind: hit.kind.clone(),
-            id: hit.material.clone().unwrap_or_else(|| id.to_owned()),
+            id: if kind == "material" {
+                hit.material.clone().unwrap_or_else(|| id.to_owned())
+            } else {
+                id.to_owned()
+            },
             project: hit.project.clone().unwrap_or_default(),
             conversation: hit.conversation.clone().unwrap_or_default(),
             sha: hit.sha.clone().unwrap_or_default(),
@@ -1567,18 +1863,9 @@ impl Session {
         self.open_chat(ui, Some(project), &conversation);
         match kind.as_str() {
             "notice" => {
-                let archived = self
-                    .state
-                    .notices
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .find(|notice| notice.id == id)
-                    .map_or(archived, |notice| notice.archived);
-                ui.set_archived_open(archived);
                 ui.set_focused_notice(id.into());
-                ui.set_pane(Pane::Leads);
-                render_leads(ui, &self.state, &self.project);
+                ui.set_pane(Pane::Source);
+                crate::view::render_notice_source(ui, &self.state, &self.project);
             }
             "decision" => {
                 ui.set_focused_timeline_event(id.as_str().into());
@@ -1630,7 +1917,7 @@ impl Session {
         ui.set_focused_job(id.into());
         ui.set_follow_latest(false);
         ui.set_conversation_offset(0.);
-        render(ui, &self.state, &self.project, &self.conversation);
+        self.render(ui);
         true
     }
 
@@ -1758,18 +2045,27 @@ impl Session {
     }
 
     fn dispatch(&mut self, ui: &MainWindow, mut command: Command, flight: Flight) {
-        if !matches!(flight, Flight::Poll | Flight::ModelCatalog(_)) {
+        if !matches!(
+            flight,
+            Flight::Poll
+                | Flight::ModelCatalog(_)
+                | Flight::CloudCodex
+                | Flight::Preview(_)
+                | Flight::Thumbnail
+        ) {
             ui.set_busy(true);
             let label = match &command {
                 Command::Connect(_) | Command::Restore { .. } => "正在检查中心连接…",
-                Command::Refresh(_) => "正在同步…",
+                Command::Refresh(..) => "正在同步…",
                 Command::Submit(_) => "正在提交任务…",
                 Command::Upload { .. } => "请选择要上传的资料。",
-                Command::PickAttachment => "请选择要添加的附件。",
+                Command::Attach(AttachmentInput::Picker) => "请选择要添加的附件。",
+                Command::Attach(_) => "正在读取拖入的附件…",
                 Command::Download { .. } | Command::DownloadReference { .. } => "正在准备文件…",
-                Command::PreviewPage { .. } => "正在读取页图…",
                 Command::Search { .. } => "正在搜索…",
-                Command::ReadModels(_) => "正在更新型号…",
+                Command::ReadModels(_) => "正在更新模型…",
+                Command::StartCloudCodex => "正在发起云端登录…",
+                Command::CancelCloudCodex(_) => "正在取消云端登录…",
                 _ => "正在处理…",
             };
             notice(ui, label, false);
@@ -1778,8 +2074,21 @@ impl Session {
             self.deferred = Some((command, flight));
             return;
         }
-        if let Command::Refresh(cursor) = &mut command {
+        if let Command::Refresh(cursor, read_dot) = &mut command {
             *cursor = self.cursor.clone();
+            *read_dot = self
+                .state
+                .dot
+                .as_ref()
+                .filter(|dot| {
+                    dot.conversation == self.conversation
+                        && !ui.get_settings_open()
+                        && !ui.get_nav_open()
+                        && ui.get_pane() == Pane::Conversation
+                        && ui.get_follow_latest()
+                        && ui.get_focused_job().is_empty()
+                })
+                .and_then(|dot| dot.unread.clone());
         }
         if self.send.try_send(command).is_ok() {
             self.active = Some(flight);
@@ -1791,23 +2100,36 @@ impl Session {
 
     fn complete(&mut self, ui: &MainWindow, result: Result<Event, Error>) {
         let flight = self.active.take().unwrap_or(Flight::Poll);
-        self.next_poll = Instant::now() + SYNC_INTERVAL;
+        let thumbnail = if flight == Flight::Thumbnail {
+            self.pending_thumbnail.take()
+        } else {
+            None
+        };
+        if !matches!(flight, Flight::Thumbnail | Flight::CloudCodex) {
+            self.next_poll = Instant::now() + SYNC_INTERVAL;
+        }
         ui.set_busy(self.submit_after_draft.is_some());
         match result {
             Ok(Event::Link {
                 url,
                 saved,
                 snapshot,
+                replies,
                 notice: warning,
             }) => {
                 ui.set_saved_login(saved);
                 ui.set_center_url(url.as_str().into());
                 ui.set_center_token("".into());
                 if let Some((mut state, scope)) = snapshot {
+                    self.replies.connect(replies);
+                    self.replies_refresh = false;
                     self.drafts
                         .acknowledge(&scope, |id| state.jobs.iter().any(|job| job.id == id));
                     if self.draft_scope.as_deref() != Some(scope.as_str()) || !ui.get_connected() {
                         self.model_catalogs.clear();
+                        self.dot_project = None;
+                        self.cloud_codex = CloudCodex::default();
+                        self.next_cloud_poll = Instant::now();
                         self.request_model_catalogs = false;
                         let draft = self.drafts.most_recent(&scope, |location| {
                             (location.project.is_empty()
@@ -1859,7 +2181,7 @@ impl Session {
                     self.follow_moved_conversation(ui);
                     self.update_dispatch_options(ui, None);
                     self.render_connection(ui);
-                    render(ui, &self.state, &self.project, &self.conversation);
+                    self.render(ui);
                 }
                 self.last_url = url;
                 notice(
@@ -1882,12 +2204,13 @@ impl Session {
                 ui.set_reconnecting(false);
                 ui.set_connection_label("中心已连接".into());
                 if self.apply_state(ui, update) {
+                    self.replies.prune(&self.state);
                     self.follow_moved_conversation(ui);
                     let target = self.target_id(ui).map(str::to_owned);
                     self.report_submitted_job(ui);
                     self.update_dispatch_options(ui, target.as_deref());
                     self.render_connection(ui);
-                    render(ui, &self.state, &self.project, &self.conversation);
+                    self.render(ui);
                     if ui.get_pane() == Pane::Research {
                         self.update_research(ui);
                     }
@@ -1924,7 +2247,15 @@ impl Session {
                 ui.set_selected_thread(self.conversation.as_str().into());
                 ui.set_pane(Pane::Conversation);
                 self.submitted_job = Some(id);
-                notice(ui, "任务已提交。稍后可回到此对话查看结果。", false);
+                notice(
+                    ui,
+                    if composer {
+                        "等待回复…"
+                    } else {
+                        "任务已提交。"
+                    },
+                    false,
+                );
                 self.next_poll = Instant::now();
             }
             Ok(Event::CreatedProject(id)) => {
@@ -1932,11 +2263,6 @@ impl Session {
                 ui.set_history_archived(false);
                 self.open_chat(ui, Some(id), "");
                 notice(ui, "项目已创建。", false);
-                self.next_poll = Instant::now();
-            }
-            Ok(Event::CreatedWatch) => {
-                ui.set_watch_phrase("".into());
-                notice(ui, "已添加关注。", false);
                 self.next_poll = Instant::now();
             }
             Ok(Event::MaterialHistory {
@@ -2000,11 +2326,16 @@ impl Session {
                 }
                 notice(ui, "项目记录已保存。", false);
             }
-            Ok(Event::PagePreview { page, image }) => {
-                ui.set_preview_image(Image::from_rgba8(image));
-                ui.set_preview_title(format!("第 {page} 页").into());
-                ui.set_preview_open(true);
-                notice(ui, "", false);
+            Ok(Event::Preview { pages, image }) => {
+                let image = Image::from_rgba8(image);
+                if let Some(item) = thumbnail {
+                    media::show_thumbnail(ui, &item, image, pages);
+                } else if flight == Flight::Preview(self.preview_version)
+                    && ui.get_preview_open()
+                    && let Some(gallery) = &mut self.gallery
+                {
+                    gallery.received(ui, image, pages);
+                }
             }
             Ok(Event::Retried(id)) => {
                 ui.set_focused_job("".into());
@@ -2023,7 +2354,7 @@ impl Session {
                 }
                 self.follow_moved_conversation(ui);
                 ui.set_pane(Pane::Conversation);
-                render(ui, &self.state, &self.project, &self.conversation);
+                self.render(ui);
                 notice(
                     ui,
                     if project.is_empty() {
@@ -2074,6 +2405,16 @@ impl Session {
                     notice(ui, "", false);
                 }
             }
+            Ok(Event::CloudCodex(status)) => {
+                self.cloud_codex = status;
+                self.next_cloud_poll = Instant::now()
+                    + Duration::from_secs(if self.cloud_codex.pending() { 2 } else { 6 });
+                self.render_connection(ui);
+                self.render_request_models(ui);
+                if flight == Flight::User {
+                    notice(ui, "", false);
+                }
+            }
             Ok(Event::ModelConnectionChanged { provider, message }) => {
                 self.model_catalogs.remove(provider);
                 self.render_connection(ui);
@@ -2088,9 +2429,18 @@ impl Session {
                     self.disconnect(ui);
                     notice(ui, &error.message, true);
                     self.deferred = None;
+                } else if matches!(flight, Flight::Preview(_)) {
+                    if flight == Flight::Preview(self.preview_version) && ui.get_preview_open() {
+                        ui.set_preview_loading(false);
+                        ui.set_preview_error(error.message.into());
+                    }
+                } else if flight == Flight::Thumbnail {
+                    // The thumbnail stays a file tile and the user can still open it.
                 } else if matches!(flight, Flight::ModelCatalog(_)) {
                     self.render_connection(ui);
                     self.render_request_models(ui);
+                } else if flight == Flight::CloudCodex {
+                    ui.set_cloud_codex_status("暂时无法查询云端登录，请稍候。".into());
                 } else if flight == Flight::Poll {
                     ui.set_connection_label("暂无法同步".into());
                     ui.set_reconnecting(true);
@@ -2101,7 +2451,7 @@ impl Session {
         }
         if let Some((command, flight)) = self.deferred.take() {
             self.dispatch(ui, command, flight);
-        } else if Instant::now() < self.next_poll {
+        } else if !self.replies_refresh && Instant::now() < self.next_poll {
             self.load_model_catalog(ui, false);
         }
     }
@@ -2151,7 +2501,7 @@ impl Session {
         };
         let (message, alert) = match job.status.as_str() {
             "done" => ("任务已完成。", false),
-            "error" => ("任务执行失败。请查看任务记录。", true),
+            "error" => ("执行失败。可以在原对话查看原因。", true),
             "uncertain" => ("执行端失联，结果待确认。", true),
             _ => return,
         };
@@ -2193,8 +2543,14 @@ impl Session {
     }
 
     fn disconnect(&mut self, ui: &MainWindow) {
+        self.replies.connect(None);
+        self.replies_refresh = false;
         self.state = State::default();
+        self.gallery = None;
+        self.pending_thumbnail = None;
         self.model_catalogs.clear();
+        self.cloud_codex = CloudCodex::default();
+        self.next_cloud_poll = Instant::now();
         self.request_model_catalogs = false;
         self.cursor = None;
         self.project.clear();
@@ -2204,6 +2560,7 @@ impl Session {
         self.material_history = None;
         self.project_events.clear();
         self.pending_timeline = None;
+        self.dot_project = None;
         self.draft_scope = None;
         self.submit_after_draft = None;
         ui.set_busy(false);
@@ -2221,7 +2578,7 @@ impl Session {
         ui.set_focused_job("".into());
         ui.set_preview_open(false);
         ui.set_connection_label("未连接中心".into());
-        render(ui, &self.state, "", "");
+        self.render(ui);
     }
 
     fn clear_search(&mut self, ui: &MainWindow) {

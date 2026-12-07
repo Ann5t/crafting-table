@@ -1,6 +1,6 @@
 WITH candidates AS (
     SELECT 'chat' AS kind,j.id,CASE WHEN p.id IS NULL THEN j.project ELSE p.project END AS project,
-           j.conversation,j.prompt AS title,
+           j.conversation,CASE WHEN j.kind='dot' AND j.prompt='' THEN 'Dot · ' || substr(j.message,1,100) ELSE j.prompt END AS title,
            CASE WHEN j.filename IS NULL THEN j.message ELSE j.message || char(10) || j.filename || char(10) || j.input_text END AS contents,
            NULL AS material,j.input_sha AS sha,(a.id IS NOT NULL) AS archived,j.created,NULL AS revision
     FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation

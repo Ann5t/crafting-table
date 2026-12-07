@@ -104,7 +104,7 @@ foreach ($name in $buildEnvironment.Keys) {
 
 Push-Location -LiteralPath $project
 try {
-    Invoke-Tool 'cargo' @('build', '--locked', '--release', '--lib', '-p', 'crafting-table-mobile-platform',
+    Invoke-Tool 'cargo' @('build', '--locked', '--profile', 'android-release', '--lib', '-p', 'crafting-table-mobile-platform',
         '--target', $target, '--target-dir', $targetDirectory)
 } finally {
     Pop-Location
@@ -123,7 +123,7 @@ Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'res') -Directory | ForEach-
 }
 $icons = (New-Item -ItemType Directory -Path (Join-Path $resources 'drawable-nodpi') -Force).FullName
 Copy-Item -LiteralPath (Join-Path $project 'crates/app/ui/mark.png') -Destination (Join-Path $icons 'crafting_table_mark.png')
-Copy-Item -LiteralPath (Join-Path $targetDirectory "$target/release/$nativeLibrary") -Destination $libDirectory
+Copy-Item -LiteralPath (Join-Path $targetDirectory "$target/android-release/$nativeLibrary") -Destination $libDirectory
 
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.java' -Recurse -File | ForEach-Object FullName)
 Invoke-Tool $javac (@('--release', '8', '-Xlint:-options', '-classpath', $androidJar, '-encoding', 'UTF-8', '-d', $classes) + $sources)
@@ -138,7 +138,7 @@ $signed = Join-Path $stage 'signed.apk'
 Invoke-Tool $aapt2 @('compile', '--dir', $resources, '-o', $flat)
 Invoke-Tool $aapt2 @('link', '-I', $androidJar, '--manifest', $manifest,
     '-A', (Join-Path $PSScriptRoot 'assets'), '-o', $unsigned, $flat)
-Invoke-Tool $jar @('--update', '--no-manifest', '--no-compress', '--file', $unsigned,
+Invoke-Tool $jar @('--update', '--no-manifest', '--file', $unsigned,
     '-C', $stage, 'classes.dex', '-C', $stage, "lib/$Abi/$nativeLibrary")
 Invoke-Tool $zipalign @('-f', '-P', '16', '4', $unsigned, $aligned)
 
