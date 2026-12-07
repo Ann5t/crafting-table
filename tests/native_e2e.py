@@ -143,8 +143,11 @@ def main():
             pi_cfg = root / "pi-device.json"
             subprocess.run([center_bin, "--data", str(data_dir), "pair", "rpi4b", "--server", url,
                             "--out", str(pi_cfg)], check=True, env=environment, capture_output=True)
-            start(worker_bin, str(pi_cfg))
-            until(lambda: any(d["id"] == "rpi4b" and "pdf" in d["caps"] for d in state()["devices"]))
+            pi_environment = environment.copy()
+            del pi_environment["ANTOU_DEEPSEEK_KEY"]
+            pi = start(worker_bin, str(pi_cfg), env=pi_environment)
+            until(lambda: any(d["id"] == "rpi4b" and "pdf" in d["caps"] and "deepseek" not in d["caps"]
+                              for d in state()["devices"]))
             note = "样本 A，版本一。".encode()
             mat_api = f"/api/projects/{project}/materials"
             api(url, f"/api/projects/{project}/watches", owner, {"phrase": "样本 A"})
@@ -183,20 +186,35 @@ def main():
             result = run_job(request)
             assert result["kind"] == "pdf" and len(fixture.requests) == model_calls
             assert result["target"] == "center" and result["pages"] == 2
-            directed = {**request, "target": "auto", "prompt": "用树莓派把这份 PDF 逐页转成 PNG"}
-            remote = run_job({**directed, "id": str(uuid4())})
-            assert remote["kind"] == "pdf" and remote["target"] == "rpi4b" and remote["pages"] == 2
-            assert remote["result_sha256"] == result["result_sha256"]
-            manual = run_job({**directed, "id": str(uuid4()), "target": "center"})
+            prefix = "用树莓派把这份 PDF 逐页转成 PNG"
+            suffix = "把这份 PDF 逐页转成 PNG，用树莓派执行。"
+            for prompt in [prefix, suffix]:
+                remote = run_job({**request, "id": str(uuid4()), "prompt": prompt})
+                assert remote["kind"] == "pdf" and remote["target"] == "rpi4b" and remote["pages"] == 2
+                assert remote["result_sha256"] == result["result_sha256"]
+            manual = run_job({**request, "id": str(uuid4()), "prompt": suffix, "target": "center"})
             assert manual["kind"] == "pdf" and manual["target"] == "center"
-            assert manual["pages"] == 2 and len(fixture.requests) == model_calls
-            try:
-                api(url, "/api/jobs", owner, {**request, "id": str(uuid4()),
-                    "prompt": "用电脑把附件逐页转成 PNG"})
-            except HTTPError as exc:
-                assert exc.code == 404 and len(fixture.requests) == model_calls
-            else:
-                raise AssertionError("an unavailable named device silently changed the destination")
+            assert manual["result_sha256"] == result["result_sha256"]
+
+            for prompt, options, status, guidance in [
+                ("用电脑把附件逐页转成 PNG", {}, 404, "未登记"),
+                ("概括这份 PDF，用电脑执行。", {"provider": "deepseek"}, 404, "未登记"),
+                ("在树莓派上概括这份 PDF。", {}, 409, "配置或获准"),
+                ("概括这份 PDF，用树莓派执行。", {}, 409, "配置或获准"),
+                (suffix, {"provider": "deepseek"}, 409, "配置或获准"),
+                ("把这份 PDF 逐页转成 PNG，用中心或树莓派执行。", {}, 409, "任务选项"),
+                (prefix + "，用中心执行。", {}, 409, "任务选项"),
+            ]:
+                rejected_id = str(uuid4())
+                try:
+                    api(url, "/api/jobs", owner, {**request, "id": rejected_id, "prompt": prompt, **options})
+                except HTTPError as exc:
+                    message = json.load(exc)["error"]
+                    assert exc.code == status and guidance in message, (prompt, status, message)
+                else:
+                    raise AssertionError(f"accepted unresolved device direction: {prompt}")
+                assert all(job["id"] != rejected_id for job in state()["jobs"])
+            assert len(fixture.requests) == model_calls
             assert api(url, f"/api/jobs/{result['id']}/attachment", owner, raw=True) == pdf
             legacy_request = {"id": str(uuid4()), "kind": "pdf", "prompt": "转图片", "target": "center",
                               "project": project, "filename": file["name"], "pdf": file["data"]}
@@ -210,10 +228,27 @@ def main():
                 assert exc.code == 400
             else:
                 raise AssertionError("an invalid PDF was accepted for page conversion")
-            reading = run_job({**request, "id": str(uuid4()), "prompt": "概括这个 PDF，解释如何逐页转成 PNG"})
-            assert reading["kind"] == "chat" and len(fixture.requests) == model_calls + 1
-            assert api(url, f"/api/jobs/{reading['id']}/attachment", owner, raw=True) == pdf
-            print("PASS same attachment submission for PDF conversion and model questions; legacy PDF request still works")
+            for prompt in [
+                "概括这个 PDF，解释如何逐页转成 PNG",
+                "解释「把 PDF 转成 PNG，用树莓派执行。」",
+                "用中心极限定理解释这份 PDF。",
+            ]:
+                reading = run_job({**request, "id": str(uuid4()), "prompt": prompt})
+                assert reading["kind"] == "chat" and reading["target"] == "center"
+                assert fixture.requests[-1]["messages"][-1]["content"].startswith(prompt)
+                assert api(url, f"/api/jobs/{reading['id']}/attachment", owner, raw=True) == pdf
+            assert len(fixture.requests) == model_calls + 3
+
+            stop(pi)
+            start(worker_bin, str(pi_cfg))
+            until(lambda: any(d["id"] == "rpi4b" and "deepseek" in d["caps"] for d in state()["devices"]))
+            prompt = "概括这份 PDF，用树莓派执行。"
+            reading = run_job({**request, "id": str(uuid4()), "prompt": prompt})
+            assert reading["kind"] == "chat" and reading["request_node"] == reading["target"] == "rpi4b"
+            assert reading["provider_request"] == "fixture-receipt"
+            assert fixture.requests[-1]["messages"][-1]["content"].startswith(prompt)
+            assert len(fixture.requests) == model_calls + 4
+            print("PASS attachment device directions, with zero model calls for conversions and rejected routes")
             archive_path = "/api/artifacts/" + result["id"] + "/pages.zip"
             archive = api(url, archive_path, owner, raw=True)
             with ZipFile(io.BytesIO(archive)) as z:

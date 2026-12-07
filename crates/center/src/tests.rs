@@ -24,6 +24,138 @@ fn record_id() -> String {
 }
 
 #[test]
+fn attachment_device_directions_require_a_complete_clause() {
+    let (_folder, store, db) = fixture();
+    device(&store, "rpi4b");
+    device(&store, "lab-west-2");
+    device(&store, "center");
+    for (prompt, expected, command) in [
+        (
+            "请用树莓派4B把 PDF 转成 PNG。",
+            "rpi4b",
+            "把 PDF 转成 PNG。",
+        ),
+        (
+            "把 PDF 转成 PNG，用树莓派执行。",
+            "rpi4b",
+            "把 PDF 转成 PNG",
+        ),
+        (
+            "用 rpi4b 把 PDF 转成 PNG，交给树莓派4B。",
+            "rpi4b",
+            "把 PDF 转成 PNG",
+        ),
+        ("概括附件\n在 Lab-West-2 上处理。", "lab-west-2", "概括附件"),
+        ("在树莓派上概括这份 PDF。", "rpi4b", "概括这份 PDF。"),
+    ] {
+        let addressed = crate::dispatch::addressed(&db, prompt).unwrap().unwrap();
+        assert_eq!(addressed.device().unwrap(), expected, "{prompt}");
+        assert_eq!(addressed.command, command, "{prompt}");
+    }
+    for prompt in [
+        "用中心极限定理解释这份 PDF。",
+        "用 Windows 版 Acrobat 解释这份 PDF。",
+        "在 Windows 上的 Acrobat 里如何逐页导出？",
+        "在树莓派上如何逐页导出",
+        "在树莓派上把附件转成 PNG 有什么好处？",
+        "概括这份 PDF，别用树莓派执行。",
+        "概括这份 PDF，要求能在树莓派上运行。",
+        "解释「把 PDF 转成 PNG，用树莓派执行。」",
+        "解释这条指令：\n> 把 PDF 转成 PNG，用树莓派执行。",
+        "解释这份 PDF，用 Python 执行。",
+        "概括这份 PDF，用中心极限定理来解释。",
+    ] {
+        assert!(
+            crate::dispatch::addressed(&db, prompt).unwrap().is_none(),
+            "{prompt}"
+        );
+    }
+    for (prompt, status) in [
+        ("用树莓派或 lab-west-2 把 PDF 转成 PNG。", 409),
+        ("概括附件，用 lab-west-2 或树莓派处理。", 409),
+        ("用树莓派把 PDF 转成 PNG，交给 lab-west-2 执行。", 409),
+        ("概括附件，交给 lab-west-2 执行，再说明做法。", 0),
+        ("概括附件，用树莓派执行，用中心执行。", 409),
+        ("概括附件，交给电脑执行。", 404),
+        ("在设备 lab-east-2 上概括附件。", 404),
+    ] {
+        let addressed = crate::dispatch::addressed(&db, prompt).unwrap();
+        if status == 0 {
+            assert!(addressed.is_none(), "{prompt}");
+        } else {
+            assert_eq!(
+                addressed.unwrap().device().unwrap_err().status.as_u16(),
+                status,
+                "{prompt}"
+            );
+        }
+    }
+
+    device(&store, "rpi-zero");
+    let ambiguous = crate::dispatch::addressed(&db, "概括附件，用树莓派执行。")
+        .unwrap()
+        .unwrap();
+    assert_eq!(ambiguous.device().unwrap_err().status.as_u16(), 409);
+}
+
+#[test]
+fn attachment_model_directions_preserve_the_prompt_and_the_codex_device() {
+    let (_folder, store, mut db) = fixture();
+    let center = device(&store, "center");
+    let worker = device(&store, "lab-west-2");
+    let caps = json!({"caps":["minimax","codex"]});
+    jobs::claim(&store, &mut db, &center, &caps).unwrap();
+    jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+
+    let prompt = "概括附件，交给 lab-west-2 执行。";
+    let attachment = json!({"name":"note.txt","data":"c2FtcGxl"});
+    let id = record_id();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":id,"kind":"chat","prompt":prompt,"provider":"minimax","attachment":attachment}),
+    )
+    .unwrap();
+    assert!(
+        jobs::claim(&store, &mut db, &center, &caps)
+            .unwrap()
+            .is_null()
+    );
+    let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(claim["id"], id);
+    assert_eq!(claim["kind"], "chat");
+    let claimed_prompt = claim["prompt"].as_str().unwrap();
+    assert!(claimed_prompt.starts_with(prompt));
+    assert!(claimed_prompt.ends_with("sample"));
+
+    let conversation = record_id();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":conversation,"kind":"chat","prompt":"开始会话","provider":"codex","target":"center"}),
+    )
+    .unwrap();
+    let followup = record_id();
+    let mut next = json!({"id":followup,"kind":"chat","prompt":prompt,"provider":"codex",
+        "target":"auto","conversation":conversation,"attachment":attachment});
+    let conflict = jobs::submit(&store, &mut db, next.clone()).unwrap_err();
+    assert_eq!(conflict.status.as_u16(), 409);
+    assert!(conflict.to_string().contains("原执行设备"));
+
+    next["target"] = json!("center");
+    jobs::submit(&store, &mut db, next).unwrap();
+    let state = state_json(&store, &mut db);
+    let job = state["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == followup)
+        .unwrap();
+    assert_eq!(job["target"], "center");
+    assert_eq!(job["prompt"], prompt);
+}
+
+#[test]
 fn archived_attachment_can_be_quoted_without_expanding_a_running_lease() {
     use base64::{Engine, engine::general_purpose::STANDARD};
 

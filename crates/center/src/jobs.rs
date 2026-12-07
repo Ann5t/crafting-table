@@ -399,19 +399,12 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     } else {
         None
     };
-    if let Some(pinned) = previous.as_deref()
-        && body["target"]
-            .as_str()
-            .is_some_and(|s| s != "auto" && s != pinned)
-    {
-        return Err(Problem::conflict("这段 Codex 会话属于原执行设备。"));
-    }
-    let pinned = previous.map(Value::String);
     let target = target(
         store,
         &tx,
-        pinned.as_ref().or_else(|| body.get("target")),
-        addressed.as_ref().filter(|_| kind == "pdf"),
+        body.get("target"),
+        addressed.as_ref(),
+        previous.as_deref(),
         capability,
     )?;
     let input_sha = input.as_ref().map(|input| &input.sha);
@@ -547,17 +540,22 @@ fn target(
     db: &Connection,
     choice: Option<&Value>,
     addressed: Option<&dispatch::Addressed<'_>>,
+    pinned: Option<&str>,
     capability: &str,
 ) -> Result<String> {
     let unavailable = || Problem::conflict("当前没有具备工具或此连接授权的可用执行端。");
-    let request = match choice {
+    let choice = match choice {
         None => "auto",
-        Some(value) => value.as_str().ok_or_else(unavailable)?,
+        Some(value) => value.as_str().or(pinned).ok_or_else(unavailable)?,
     };
-    let request = match addressed {
-        Some(address) if request == "auto" => address.device()?,
-        _ => request,
+    let addressed = addressed.filter(|_| choice == "auto");
+    let request = addressed.map_or(Ok(choice), dispatch::Addressed::device)?;
+    let request = match pinned {
+        Some(device) if request == "auto" || request == device => device,
+        Some(_) => return Err(Problem::conflict("这段 Codex 会话属于原执行设备。")),
+        None => request,
     };
+    let directed_model = addressed.is_some() && capability != "pdf";
     let cutoff = now() - ONLINE_FOR;
     let devices = select(
         db,
@@ -571,7 +569,7 @@ fn target(
     }
     let vault = Vault::read(store.provider_vault())?;
     for device in devices {
-        if (request != "auto" && device.seen == 0.0)
+        if (request != "auto" && !directed_model && device.seen == 0.0)
             || device
                 .capabilities(&vault)?
                 .iter()
@@ -579,6 +577,11 @@ fn target(
         {
             return Ok(device.id);
         }
+    }
+    if directed_model {
+        return Err(Problem::conflict(
+            "指定设备无法使用所选模型连接。请确认设备已上线并配置或获准使用此连接，也可在任务选项中另选设备。",
+        ));
     }
     Err(unavailable())
 }
