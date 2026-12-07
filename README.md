@@ -8,14 +8,14 @@
 
 ### 1. 准备安装包和服务器
 
-中心、Windows 和 Android 使用同一版本。以下命令以 **0.2.3** 为例。到发布页的 Assets 选择对应文件，该版本的包尚未发布时可从同一份源码构建。0.2.1 的服务名、数据路径和健康检查接口使用该版本自己的说明。[发布页](https://github.com/Ann5t/crafting-table/releases) · [从源码构建](#从源码构建) · [0.2.1 安装说明](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.1/packaging/linux/INSTALL.md)
+从同一个 **0.2.3 正式发布**下载各端安装包。Linux 用 `uname -m` 确认架构。下载后可用本版 SHA-256 清单核对文件。[0.2.3 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.3) · [下载 SHA-256 清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.3/SHA256SUMS.txt)
 
-| 安装位置 | 安装包 |
+| 安装位置 | 直接下载 |
 | --- | --- |
-| 云服务器或 Linux 执行端，`uname -m` 输出 `x86_64` | `crafting-table-0.2.3-x86_64-unknown-linux-gnu.tar.gz` |
-| 树莓派或 Linux 执行端，`uname -m` 输出 `aarch64` | `crafting-table-0.2.3-aarch64-unknown-linux-gnu.tar.gz` |
-| Windows x64 | `Crafting-Table-Setup-0.2.3-windows-x64.exe` |
-| Android 10 及以上，ARM64 | `Crafting-Table-0.2.3-android-arm64.apk` |
+| 云服务器或 Linux 执行端，`x86_64` | [Linux x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.3/crafting-table-0.2.3-x86_64-unknown-linux-gnu.tar.gz) |
+| 树莓派或 Linux 执行端，`aarch64` | [Linux ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.3/crafting-table-0.2.3-aarch64-unknown-linux-gnu.tar.gz) |
+| Windows x64 | [Windows 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.3/Crafting-Table-Setup-0.2.3-windows-x64.exe) |
+| Android 10 及以上，ARM64 | [Android 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.3/Crafting-Table-0.2.3-android-arm64.apk) |
 
 在云控制台确认实例公网 IP、SSH 用户和登录方式。安全组与系统防火墙放行公网 TCP **443**。使用域名和下文的自动签证书示例时，再放行 TCP **80**，并把域名的 A 记录指向公网 IPv4。SSH 使用你实际配置的端口，中心的 `8765` 只在云机本地监听。[阿里云安全组入方向规则](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
 
