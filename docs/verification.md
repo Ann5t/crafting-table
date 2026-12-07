@@ -1,6 +1,6 @@
 # 工作台测试方案
 
-本方案记录开发版实测与后续验收条件。[技术方案](TECHNICAL-PLAN.md) · [分平台安装前指南](NETWORK-SETUP.md) · [产品需求](docs/工作台-产品定义-v0.7.docx)
+本方案记录开发版实测与后续验收条件。[技术方案](architecture.md) · [分平台安装前指南](network-setup.md) · [产品需求](工作台-产品定义-v0.7.docx)
 
 ## 0.2.1 覆盖升级验收
 
@@ -13,7 +13,7 @@
 | 旧版本资料与权限 | 用 Windows 和 Linux x64 的 0.2.0 发布程序创建数据，以 0.2.1 打开同一存储。验证原管理凭据、项目权限、模型配置、已授权的加密凭据、资料的两个版本、PDF 原件和旧 ZIP。旧执行端和新版执行端均能领取并完成任务。 |
 | 构建和自动回归 | Rust 1.100.1 通过格式检查、严格 Clippy、25 项工作区测试和单独启用的托管连接测试。Linux x64 发布包通过安装后业务回归，大文件回归覆盖 16 MiB 和 128 MiB。Linux x64 和 ARM64 的发布 ELF 同为 glibc 2.28 基线。 |
 
-对话只需「添加附件」和「发送」。业务回归用同一个附件请求格式测试模型概括及逐页转换，同时验证旧客户端请求格式和已有结果可读。[普通附件回归](tests/native_e2e.py) · [覆盖升级回归](tests/upgrade_workflows.py)
+对话只需「添加附件」和「发送」。业务回归用同一个附件请求格式测试模型概括及逐页转换，同时验证旧客户端请求格式和已有结果可读。[普通附件回归](../tests/native_e2e.py) · [覆盖升级回归](../tests/upgrade_workflows.py)
 
 ## 草稿与状态同步优化
 
@@ -22,7 +22,7 @@
 - **存储与兼容性。** 草稿按中心及已验证的身份、项目与对话保存在本机，由 Windows DPAPI 或 Android Keystore 保护。只保存文字，附件和一次性任务选项随当前输入框使用。含文字的任务先保存请求编号，再交给网络线程。状态游标在编码变化时回退为完整快照。新旧客户端与中心可逐步升级。
 - **代码与反馈。** 界面由后台事件唤醒，用单次定时器等待下一次保存或同步。中心在生成状态时每个区段只编码一次，游标校验和响应共用这份 JSON。设计参照了清晰反馈与恢复上下文的原则。[Apple 设计原则](https://developer.apple.com/design/human-interface-guidelines/design-principles/) · [Apple 应用响应性指南](https://developer.apple.com/documentation/xcode/improving-app-responsiveness/) · [Codex 的审阅与迭代方式](https://openai.com/index/introducing-the-codex-app/)
 
-以 Windows x64 发布构建，通过本机回环读取含 2,000 条任务、125 段对话的同一份 SQLite 状态。每种请求测 70 次，两组结果的响应字节数一致。可用 [state_benchmark.py](tests/state_benchmark.py) 传入两份发布构建复测。
+以 Windows x64 发布构建，通过本机回环读取含 2,000 条任务、125 段对话的同一份 SQLite 状态。每种请求测 70 次，两组结果的响应字节数一致。可用 [state_benchmark.py](../tests/state_benchmark.py) 传入两份发布构建复测。
 
 | 请求 | 优化前中位／P95 | 优化后中位／P95 |
 |---|---:|---:|
@@ -45,11 +45,11 @@
 | 公网代理（02、03、11、12） | 集成测试验证执行端显式使用代理、关闭代理时报错且不会改用其他连接，同时私网登录、PDF 和 ZIP 仍可用。实际中心通过隔离的私网转发使用 Windows 现有的 Clash 代理抓取 Rust 官方 RSS，移除转发后再用云端执行端完成两页 PDF 和 ZIP。手机使用官方 Tailscale。整机出口和 Android 的 Mihomo 合并 VPN 需要本人的订阅配置及设备授权。 |
 | 正式部署与 GitHub（14） | 阿里云 x64 的中心和同机执行端、树莓派 ARM64 正式执行端已升级。原项目 ZIP 的 SHA-256、已有配对与私网入口保持连续。GitHub Actions 因账号账单或消费限额未启动，工作区检查及安装包回归已在本地执行。 |
 
-业务回归入口为 [native_e2e.py](tests/native_e2e.py)、[project_workflows.py](tests/project_workflows.py)、[network_workflows.py](tests/network_workflows.py)、[backup_workflows.py](tests/backup_workflows.py) 和 [migration_workflows.py](tests/migration_workflows.py)。资料回归的 `--large-files` 增加 128 MiB 原件，`--matlab` 和 `--gpu` 使用本机 MATLAB，`--codex-account` 使用本机已登录的 ChatGPT 账户。备份与恢复入口见 [backup_center.py](packaging/backup_center.py)。
+业务回归入口为 [native_e2e.py](../tests/native_e2e.py)、[project_workflows.py](../tests/project_workflows.py)、[network_workflows.py](../tests/network_workflows.py)、[backup_workflows.py](../tests/backup_workflows.py) 和 [migration_workflows.py](../tests/migration_workflows.py)。资料回归的 `--large-files` 增加 128 MiB 原件，`--matlab` 和 `--gpu` 使用本机 MATLAB，`--codex-account` 使用本机已登录的 ChatGPT 账户。备份与恢复入口见 [backup_center.py](../packaging/backup_center.py)。
 
 ## 0.1.2 更名与升级
 
-2026 年 12 月 7 日，中文系统的应用入口使用「工作台」，英文入口使用「Crafting Table」。Windows 实机从新桌面图标启动，关于页显示双名与 0.1.2。手机与电脑沿用已有登录，均能查看树莓派交付的两页结果。云中心保留原项目及 ZIP，树莓派用原配对恢复心跳。[四端升级记录](DEPLOYMENT.md)
+2026 年 12 月 7 日，中文系统的应用入口使用「工作台」，英文入口使用「Crafting Table」。Windows 实机从新桌面图标启动，关于页显示双名与 0.1.2。手机与电脑沿用已有登录，均能查看树莓派交付的两页结果。云中心保留原项目及 ZIP，树莓派用原配对恢复心跳。[四端升级记录](deployment.md)
 
 Rust 工作区通过格式检查、严格 Clippy 和 10 项单元测试。Android 发布包已核对原签名、默认英文及简繁中文名称资源。Windows 安装程序在隔离环境分别通过 13 项中文、13 项英文快捷方式检查，包括保留用户自建的同名入口。[发布包校验值](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.1.2/SHA256SUMS.txt)
 
@@ -59,21 +59,21 @@ Rust 工作区通过格式检查、严格 Clippy 和 10 项单元测试。Androi
 |---|---|
 | Rust 工作区 | Windows release 的全工作区通过格式检查、严格 Clippy（所有目标与特性，警告按错误处理）和 10 项单测。Android ARM64 目标另做 release Clippy 并完成签名构建。四个 Linux ELF 的最高 glibc 版本引用均为 2.28。 |
 | Windows 原生端 | Windows 11 x64 原生窗口已显示中文并连接本机中心。用户级安装程序可在独立目录安装和卸载，三个可执行文件的 SHA-256 与打包前一致。从安装位置运行的中心和执行端通过下列业务回归。 |
-| 窗口布局 | 用相同的原生 Slint 界面和隔离测试中心，在 100%、150% 缩放及 360、420 像素宽度下离屏绘制。选中导航行在桌面为 38 逻辑像素，标题与说明成组，输入区靠底。截图使用测试项目。[桌面实绘](docs/screenshots/案头-Windows.png) |
+| 窗口布局 | 用相同的原生 Slint 界面和隔离测试中心，在 100%、150% 缩放及 360、420 像素宽度下离屏绘制。选中导航行在桌面为 38 逻辑像素，标题与说明成组，输入区靠底。截图使用测试项目。[桌面实绘](screenshots/案头-Windows.png) |
 | 原生客户端传输 | 用实际的客户端网络代码向最终中心上传和下载 750,050 字节的 UTF-8 原件，逐字节一致，并检索、归档了其线索。Windows 系统文件选择器的人工操作和中文输入法组合输入留待桌面实操。 |
 | 中心、执行端、模型 | 使用有效与无效凭据测试访问控制。两页 PDF 的逐页下载与 ZIP 内容一致，每页 440 × 320。重复提交保留一项任务，中心重启后产物摘要一致。模拟模型返回配置中的模型和请求回执，未产生真实 API 调用。中心单测和实际 HTTP 回归覆盖撤销、租约、资料管理权限及已有 Python 数据副本。 |
 | 历史与 Dot | 归档一段对话并重启中心，可搜索到对话、资料、已归档线索，恢复后状态正确。上传相同内容副本及无关资料后仍只有一条线索，原文片段和文件 SHA-256 可核对。 |
 | 原 Nexus | 读取运行中的 Nexus 1.1.8，设备清单显示 Windows x86-64 和 Linux ARM64 在线。另用隔离的 1.1.8 发布程序和测试凭据复验只读兼容。 |
 | 树莓派真机 | Raspberry Pi 4B Rev 1.5，Debian 13 ARM64、glibc 2.41。板上用发布包运行中心及执行端，通过 PDF、共享资料、归档检索、线索、重启及模拟模型回归。另由 Windows 临时中心指派任务，Pi 用原机 Poppler 生成两张 PNG，Windows 取回并核对结果摘要。两机使用 Tailscale 通路上的临时 SSH 转发，运行数据放在隔离目录。 |
 | 手机 | 华为 ALP-AL00 真机运行 Android 10 / API 29、arm64-v8a。已用同一签名覆盖安装 0.1.1，并在真机上确认中文表单、状态栏布局和测试 PDF。Wi-Fi 切换移动数据仍待单独验证。 |
-| 云与网络 | 已在真实阿里云 ECS 的 Ubuntu 26.04.1 x86-64 上运行中心及执行端。回环健康检查通过，Tailscale Serve 已配置为私网入口。各台设备的 Clash 公网出口需单独验收。实机 HTTPS 和跨设备任务见[个人部署记录](DEPLOYMENT.md)。 |
+| 云与网络 | 已在真实阿里云 ECS 的 Ubuntu 26.04.1 x86-64 上运行中心及执行端。回环健康检查通过，Tailscale Serve 已配置为私网入口。各台设备的 Clash 公网出口需单独验收。实机 HTTPS 和跨设备任务见[个人部署记录](deployment.md)。 |
 | Windows 性能样本 | release 构建在本机回环下测得 50 次任务领取 P95 为 34.2 ms，12 MiB 原件上传 0.25 秒、下载 0.23 秒，SHA-256 一致。此数据对应 Windows 本地存储与回环网络。 |
 
-业务回归入口为 [native_e2e.py](tests/native_e2e.py)。Windows 仿真接入既有会话、ARM 仪器测量、真实 API 与 ChatGPT Pro 套餐授权、外部来源的主动发现尚需单列验收。
+业务回归入口为 [native_e2e.py](../tests/native_e2e.py)。Windows 仿真接入既有会话、ARM 仪器测量、真实 API 与 ChatGPT Pro 套餐授权、外部来源的主动发现尚需单列验收。
 
 ## 首轮实机验收
 
-2026 年 12 月 6 日，已实测华为手机交办、阿里云调度、树莓派 4B 转图、Windows 原生客户端查看并保存。任务输出两张 440 × 320 的 PNG，原始 PDF、独立下载的单页和桌面保存的 ZIP 都已核对。该次任务使用手机当时的网络，移动数据切换和各设备的 Clash 出口仍是独立测试项。[四端验收记录](DEPLOYMENT.md#更名前的四端实机验收)
+2026 年 12 月 6 日，已实测华为手机交办、阿里云调度、树莓派 4B 转图、Windows 原生客户端查看并保存。任务输出两张 440 × 320 的 PNG，原始 PDF、独立下载的单页和桌面保存的 ZIP 都已核对。该次任务使用手机当时的网络，移动数据切换和各设备的 Clash 出口仍是独立测试项。[四端验收记录](deployment.md#更名前的四端实机验收)
 
 | 编号 | 操作 | 通过条件 |
 |---|---|---|

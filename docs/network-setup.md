@@ -1,6 +1,6 @@
 # 安装工作台前，四台设备怎么准备
 
-按本人使用的阿里云、Windows、Android 和树莓派 4B 编写。先让设备能访问中心的私网 HTTPS 地址，再让需要上外网的设备验证自己的 Clash 规则。随后安装各自的[工作台软件](README.md)。同一设备可沿用已生效的配置。Windows 和树莓派已完成跨机任务验收。华为手机已用 Wi‑Fi 和 4G 分别同步实际阿里云私网中心，Android 10 模拟器用于新版交互验收。[验收记录](TEST-PLAN.md)
+按本人使用的阿里云、Windows、Android 和树莓派 4B 编写。先让设备能访问中心的私网 HTTPS 地址，再让需要上外网的设备验证自己的 Clash 规则。随后安装各自的[工作台软件](../README.md)。同一设备可沿用已生效的配置。Windows 和树莓派已完成跨机任务验收。华为手机已用 Wi‑Fi 和 4G 分别同步实际阿里云私网中心，Android 10 模拟器用于新版交互验收。[验收记录](verification.md)
 
 | 设备 | 先配 Tailscale | 再配 Clash／Mihomo | 随后安装的工作台软件 |
 |---|---|---|---|
@@ -24,7 +24,7 @@ tailscale ip -4
 ```
 
 3. 在 Tailscale 管理端确认 MagicDNS 和 HTTPS 证书可用，私网访问策略允许本人的客户端及执行端访问中心 TCP 443。各设备保持「无出口节点」，公网继续走各自的 Clash 规则。工作台的后端端口规划为服务器回环地址 `127.0.0.1:8765`，无需为它开放阿里云公网入站。[MagicDNS](https://tailscale.com/docs/features/magicdns) · [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)
-4. **验证私网 HTTPS。** 在云机执行 `tailscale serve status`。如已配置工作台，直接从另一台设备访问中心完整域名下的 `/api/v1/health`。新节点可以先做下面的临时测试，其他设备应收到 `antou-network-ok`，测完按 Ctrl+C。若阿里云申请证书时提示解析发证域名超时，运行工作台服务端安装程序，它会检查云机收到的两台阿里云 DNS 地址与 Tailscale 过滤规则。匹配才提示修复。Tailscale 账号内启用 HTTPS 一次，同一云机上的修复随系统服务保留。[服务端安装](packaging/linux/INSTALL.md) · [Tailscale HTTPS 证书](https://tailscale.com/docs/how-to/set-up-https-certificates) · [临时静态文本](https://tailscale.com/docs/reference/tailscale-cli/serve)
+4. **验证私网 HTTPS。** 在云机执行 `tailscale serve status`。如已配置工作台，直接从另一台设备访问中心完整域名下的 `/api/v1/health`。新节点可以先做下面的临时测试，其他设备应收到 `antou-network-ok`，测完按 Ctrl+C。若阿里云申请证书时提示解析发证域名超时，运行工作台服务端安装程序，它会检查云机收到的两台阿里云 DNS 地址与 Tailscale 过滤规则。匹配才提示修复。Tailscale 账号内启用 HTTPS 一次，同一云机上的修复随系统服务保留。[服务端安装](../packaging/linux/INSTALL.md) · [Tailscale HTTPS 证书](https://tailscale.com/docs/how-to/set-up-https-certificates) · [临时静态文本](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
 ```sh
 sudo tailscale serve --https=443 text:antou-network-ok
@@ -89,7 +89,7 @@ curl --proxy 'http://127.0.0.1:PROXY_PORT' --noproxy 'localhost,127.0.0.1' --hea
 
 - **中心**安装对应 Linux 包。在全新的 Serve 配置中，后端已监听回环端口后可用 `sudo tailscale serve --bg http://127.0.0.1:8765` 挂接正式 API。已有 HTTPS 服务时按其现有配置接入。临时标记、私网连通和正式工作台登录分别验收。
 - **Windows 和 Android** 分别安装桌面软件和签名 APK，在应用内填中心完整地址并登录。Windows 安装后从开始菜单打开。手机可直接点安装包，也可在已授权 USB 的开发机用 `adb -d install -r 安装包路径.apk` 装入，随后断开 USB 验证外出流程。只操作项目、对话和资料时，这两端只需界面客户端。
-- **执行设备**用专属凭据配对，由其进程检查中心与外网目标。Linux 服务和 Windows 执行端使用各自实际运行账号的网络设置，代理端口取自运行它的那台设备。安装包、签名、系统服务和协议细节见[技术方案](TECHNICAL-PLAN.md)。
+- **执行设备**用专属凭据配对，由其进程检查中心与外网目标。Linux 服务和 Windows 执行端使用各自实际运行账号的网络设置，代理端口取自运行它的那台设备。安装包、签名、系统服务和协议细节见[技术方案](architecture.md)。
 
 | 现象 | 首先检查 |
 |---|---|
