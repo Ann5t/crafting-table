@@ -221,8 +221,12 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             assert {e["kind"] for e in timeline}>={"question","result","material","decision"}
             call(f"/api/projects/{p}/watches",{"phrase":"星点漂移"})
             source(p,"old-record.txt","星点漂移：本次没有新测量，沿用先前记录。".encode())
+            forecast = "预计恒星像的质心将在十分钟内移动 1.3 像素。"
+            source(p, "forecast.txt", forecast.encode())
             assert not any(n["phrase"]=="星点漂移" for n in call("/api/state")["notices"])
-            observation = "观测日志。\n复测结果：恒星像的质心在十分钟内移动了 1.3 像素。"
+            lead = "🔭 观测日志。\n预计恒星像的质心将在十分钟内移动 2.4 像素，"
+            result = "复测结果：恒星像的质心在十分钟内移动了 1.3 像素。"
+            observation = lead + result
             measurement = source(p,"evidence.txt",observation.encode())
             source(p,"duplicate.txt","复测结果，恒星像的质心在十分钟内移动了 1.3 像素！".encode())
             notices=[n for n in call("/api/state")["notices"] if n["phrase"]=="星点漂移"]
@@ -230,8 +234,9 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             notice = notices[0]
             assert notice["material"] == measurement and notice["source_revision"] == 1
             assert notice["sha"] == hashlib.sha256(observation.encode()).hexdigest()
-            assert notice["excerpt"] == observation[notice["source_offset"]:]
-            assert "十分钟" in notice["excerpt"] and "1.3 像素" in notice["excerpt"]
+            assert notice["source_offset"] == len(lead)
+            assert notice["excerpt"] == result == observation[notice["source_offset"]:]
+            assert "报告了相关测量结果" in notice["reason"]
             assert call(f"/api/projects/{p}/materials/{measurement}/versions/1",raw=True) == observation.encode()
             call("/api/notices/"+notice["id"]+"/archive",{"archived":True})
             assert any(i["archived"] for i in call("/api/search?q=%E6%98%9F%E7%82%B9")["results"] if i["kind"]=="notice")
