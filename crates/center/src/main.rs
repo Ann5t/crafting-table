@@ -2,6 +2,7 @@ mod api;
 mod attachments;
 mod auth;
 mod discovery;
+mod dispatch;
 mod dot;
 mod error;
 mod jobs;

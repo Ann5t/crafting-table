@@ -12,7 +12,7 @@ use zip::{CompressionMethod, ZipArchive};
 use crate::{
     attachments,
     auth::{self, Device},
-    dot,
+    dispatch, dot,
     error::{Problem, Result},
     library, references, search,
     storage::{Blob, StagedBlob, Store, now, select, write_transaction},
@@ -313,24 +313,30 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     }
     let conversation = optional_id(&body["conversation"])?.unwrap_or_else(|| id.clone());
     let mut project = optional_id(&body["project"])?;
-    let mut kind = kind;
-    let (filename, input, input_text) = if let Some(file) = attachments::read(&body, kind, prompt)?
-    {
-        if file.convert_pages {
-            kind = "pdf";
-        }
-        let text: String = if kind == "chat" {
-            library::extract_text(file.name, &file.bytes)
-                .chars()
-                .take(ATTACHMENT_TEXT_LIMIT)
-                .collect()
-        } else {
-            String::new()
-        };
-        (Some(file.name), Some(store.stage(&file.bytes)?), text)
+    let addressed = if kind == "chat" && !body["attachment"].is_null() {
+        dispatch::addressed(db, prompt)?
     } else {
-        (None, None, String::new())
+        None
     };
+    let tool_prompt = addressed.as_ref().map_or(prompt, |address| address.command);
+    let mut kind = kind;
+    let (filename, input, input_text) =
+        if let Some(file) = attachments::read(&body, kind, tool_prompt)? {
+            if file.convert_pages {
+                kind = "pdf";
+            }
+            let text: String = if kind == "chat" {
+                library::extract_text(file.name, &file.bytes)
+                    .chars()
+                    .take(ATTACHMENT_TEXT_LIMIT)
+                    .collect()
+            } else {
+                String::new()
+            };
+            (Some(file.name), Some(store.stage(&file.bytes)?), text)
+        } else {
+            (None, None, String::new())
+        };
     let tx = write_transaction(db)?;
     if previously_submitted(&tx, &id, &fingerprint)? {
         return Ok(json!({"id":id}));
@@ -405,6 +411,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         store,
         &tx,
         pinned.as_ref().or_else(|| body.get("target")),
+        addressed.as_ref().filter(|_| kind == "pdf"),
         capability,
     )?;
     let input_sha = input.as_ref().map(|input| &input.sha);
@@ -539,12 +546,17 @@ fn target(
     store: &Store,
     db: &Connection,
     choice: Option<&Value>,
+    addressed: Option<&dispatch::Addressed<'_>>,
     capability: &str,
 ) -> Result<String> {
     let unavailable = || Problem::conflict("当前没有具备工具或此连接授权的可用执行端。");
     let request = match choice {
         None => "auto",
         Some(value) => value.as_str().ok_or_else(unavailable)?,
+    };
+    let request = match addressed {
+        Some(address) if request == "auto" => address.device()?,
+        _ => request,
     };
     let cutoff = now() - ONLINE_FOR;
     let devices = select(

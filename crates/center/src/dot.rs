@@ -3,6 +3,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+mod evidence;
+
 use crate::{
     error::{Problem, Result},
     library,
@@ -143,19 +145,36 @@ pub(crate) fn evidence(db: &Connection, project: &str, source: Evidence<'_>) -> 
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )?;
     for (watch, phrase) in watches {
-        review(db, &watch, &phrase, &source)?;
+        review(db, &watch, &evidence::Topic::new(&phrase), &source)?;
     }
     Ok(())
 }
 
-fn review(db: &Connection, watch: &str, phrase: &str, source: &Evidence<'_>) -> Result<()> {
-    let Some((excerpt, offset)) = excerpt(source.text, phrase) else {
+fn review(
+    db: &Connection,
+    watch: &str,
+    topic: &evidence::Topic<'_>,
+    source: &Evidence<'_>,
+) -> Result<()> {
+    let Some(hit) = topic.find(source.text) else {
         return Ok(());
     };
+    let key = evidence_key(hit.excerpt);
+    if key.starts_with("numeric:") {
+        let old = db
+            .query_row(
+                "SELECT excerpt FROM dot_notices WHERE watch=?1 AND evidence_key=?2",
+                params![watch, legacy_key(hit.excerpt)],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if old.is_some_and(|excerpt| evidence_key(&excerpt) == key) {
+            return Ok(());
+        }
+    }
     let id = Uuid::new_v4().to_string();
-    let key = evidence_key(excerpt);
     let added = db.execute("INSERT INTO dot_notices(id,watch,material,name,sha,excerpt,created,evidence_key) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-            ON CONFLICT DO NOTHING", params![id,watch,source.material,source.name,source.sha,excerpt,now(),key])?;
+            ON CONFLICT DO NOTHING", params![id,watch,source.material,source.name,source.sha,hit.excerpt,now(),key])?;
     if added == 1 {
         let (origin, next) = match source.kind {
             "feed" => ("订阅的新文章", "打开出处，把相关结论与项目资料对照。"),
@@ -165,45 +184,48 @@ fn review(db: &Connection, watch: &str, phrase: &str, source: &Evidence<'_>) -> 
             ),
             _ => ("项目资料", "打开引用的原文，核对它怎样回答这个问题。"),
         };
+        let evidence = if hit.measurement {
+            "报告了相关测量结果"
+        } else {
+            "给出了相关内容"
+        };
+        let phrase = topic.phrase;
         db.execute("INSERT INTO notice_sources(notice,kind,url,reason,next_step,source_offset,source_revision) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![id,source.kind,source.url,format!("{origin}提到了你关注的「{phrase}」。"),next,offset,source.revision])?;
+            params![id,source.kind,source.url,format!("{origin}为你关注的「{phrase}」{evidence}。"),next,hit.offset,source.revision])?;
     }
     Ok(())
 }
 
 pub(crate) fn evidence_key(excerpt: &str) -> String {
+    let bytes = excerpt.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_digit) {
+        return legacy_key(excerpt);
+    }
+    let normalized: String = excerpt
+        .char_indices()
+        .filter_map(|(index, ch)| {
+            let next_is_digit = bytes.get(index + 1).is_some_and(u8::is_ascii_digit);
+            let numeric_punctuation = next_is_digit
+                && (matches!(ch, '+' | '-')
+                    || ch == '.' && index > 0 && bytes[index - 1].is_ascii_digit());
+            (numeric_punctuation || keeps_evidence_character(ch)).then_some(ch)
+        })
+        .flat_map(char::to_lowercase)
+        .collect();
+    format!("numeric:{}", crate::auth::digest(normalized.as_bytes()))
+}
+
+fn legacy_key(excerpt: &str) -> String {
     let normalized: String = excerpt
         .chars()
-        .filter(|c| {
-            !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。！？；：「」“”".contains(*c)
-        })
+        .filter(|ch| keeps_evidence_character(*ch))
         .flat_map(char::to_lowercase)
         .collect();
     crate::auth::digest(normalized.as_bytes())
 }
 
-fn excerpt<'a>(text: &'a str, phrase: &str) -> Option<(&'a str, u32)> {
-    let hit = text.find(phrase).or_else(|| {
-        if phrase.bytes().any(|byte| byte.is_ascii_alphabetic()) {
-            text.to_ascii_lowercase().find(&phrase.to_ascii_lowercase())
-        } else {
-            None
-        }
-    })?;
-    let end = hit + phrase.len();
-    let from = text[..hit]
-        .char_indices()
-        .rev()
-        .nth(79)
-        .map_or(0, |(index, _)| index);
-    let through = text[end..]
-        .char_indices()
-        .nth(120)
-        .map_or(text.len(), |(index, _)| end + index);
-    let raw = &text[from..through];
-    let start = raw.len() - raw.trim_start().len();
-    let offset = u32::try_from(text[..from + start].chars().count()).ok()?;
-    Some((raw.trim(), offset))
+fn keeps_evidence_character(ch: char) -> bool {
+    !ch.is_whitespace() && !ch.is_ascii_punctuation() && !"，。！？；：「」“”".contains(ch)
 }
 
 pub(crate) fn learn(db: &Connection, project: &str, text: &str, seed_sha: &str) -> Result<()> {
@@ -290,17 +312,33 @@ pub(crate) fn review_project(db: &mut Connection) -> Result<()> {
         )
         .optional()?;
     if let Some((watch, project, phrase, seed)) = due {
-        let evidence = select(&tx, "SELECT m.id,m.name,m.sha,m.extracted,m.revision FROM materials m
-            WHERE m.project=?1 AND m.status='active' AND m.sha<>?2 AND instr(lower(m.extracted),lower(?3))>0
-            AND NOT EXISTS(SELECT 1 FROM dot_notices n WHERE n.watch=?4 AND n.sha=m.sha)
-            ORDER BY m.created DESC,m.id LIMIT 40", &[&project,&seed,&phrase,&watch], |row| {
-            Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?))
-        })?;
+        let topic = evidence::Topic::new(&phrase);
+        let anchors = serde_json::to_string(topic.alternate_anchors())?;
+        let evidence = select(
+            &tx,
+            "SELECT m.id,m.name,m.sha,m.extracted,m.revision FROM materials m
+            WHERE m.project=?1 AND m.status='active' AND m.sha<>?2
+            AND (instr(lower(m.extracted),lower(?3))>0 OR EXISTS(
+                SELECT 1 FROM json_each(?4) anchor WHERE instr(m.extracted,anchor.value)>0
+            ))
+            AND NOT EXISTS(SELECT 1 FROM dot_notices n WHERE n.watch=?5 AND n.sha=m.sha)
+            ORDER BY m.created DESC,m.id LIMIT 40",
+            &[&project, &seed, &phrase, &anchors, &watch],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )?;
         for (material, name, sha, text, revision) in evidence {
             review(
                 &tx,
                 &watch,
-                &phrase,
+                &topic,
                 &Evidence {
                     kind: "material",
                     material: &material,
@@ -319,4 +357,22 @@ pub(crate) fn review_project(db: &mut Connection) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{evidence_key, legacy_key};
+
+    #[test]
+    fn evidence_keys_keep_decimal_points_and_signs() {
+        let measured = "星点移动了 1.3 像素。";
+        let whole = "星点移动了 13 像素。";
+        assert_eq!(legacy_key(measured), legacy_key(whole));
+        assert_eq!(evidence_key(measured), evidence_key("星点移动了1.3像素！"));
+        assert_ne!(evidence_key(measured), evidence_key(whole));
+        assert_ne!(
+            evidence_key(measured),
+            evidence_key("星点移动了 -1.3 像素。")
+        );
+    }
 }

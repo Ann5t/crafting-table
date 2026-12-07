@@ -82,8 +82,10 @@ def probe(old_center, old_worker, new_center, new_worker):
             before = request("/api/state")
             stop(previous)
             center(new_center)
-            after = request("/api/state?cursor=" + before["cursor"])
-            assert "patch" not in after
+            update = request("/api/state?cursor=" + before["cursor"])
+            after = ({**before, **update["patch"], "cursor":update["cursor"]}
+                     if "patch" in update else update)
+            assert after == request("/api/state")
             for section in ("projects","materials","models","default","connections","conversations"):
                 assert after[section] == before[section], section
             assert [j for j in after["jobs"] if j["id"] == existing] == [j for j in before["jobs"] if j["id"] == existing]

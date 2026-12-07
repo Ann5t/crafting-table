@@ -283,6 +283,35 @@ fn dot_reviews_existing_project_evidence_and_deduplicates_formatted_copies() {
 }
 
 #[test]
+fn dot_finds_existing_measurements_that_use_the_observation_vocabulary() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let project = record_id();
+    let measurement = record_id();
+    let text = "本次复测。\n恒星像的质心在十分钟内移动了 1.3 像素。";
+    library::create_project(&mut db, &json!({"id":project,"name":"观测"})).unwrap();
+    library::material_action(
+        &store,
+        &mut db,
+        &project,
+        &json!({"id":measurement,"action":"upload","name":"复测.txt","data":STANDARD.encode(text)}),
+    )
+    .unwrap();
+    dot::create_watch(&mut db, &project, &json!({"phrase":"星点漂移"})).unwrap();
+    dot::review_project(&mut db).unwrap();
+
+    let state = state_json(&store, &mut db);
+    let [notice] = state["notices"].as_array().unwrap().as_slice() else {
+        panic!("expected one measurement");
+    };
+    assert_eq!(notice["material"], measurement);
+    assert_eq!(notice["source_revision"], 1);
+    assert_eq!(notice["source_offset"], 6);
+    assert_eq!(notice["excerpt"], "恒星像的质心在十分钟内移动了 1.3 像素。");
+}
+
+#[test]
 fn explicit_codex_session_is_reserved_before_dispatch_and_kept_when_quota_stops() {
     let (_folder, store, mut db) = fixture();
     let worker = device(&store, "worker");

@@ -31,6 +31,10 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/health
 
 中心的持久数据在 /var/lib/antou。管理凭据留在云机的 owner.key 和已登录的个人客户端。树莓派只保存自己的设备配对凭据，执行端日志位于 ~/.local/state/antou/worker.log。
 
+## 正式 0.2.1 的模型与 Windows 执行端
+
+默认 MiniMax 连接使用 MiniMax-M4，密钥由中心加密保存并授权给云端执行端。华为真机从中心收到真实回复。Windows 以 `windows` 身份登记，当前用户登录后由「Crafting Table Windows Worker」计划任务启动。手机把热仿真交给这台电脑后，原对话收到了 MATLAB R2026a 的结果。Windows 客户端保存的产物与中心摘要一致。[实测记录](TEST-PLAN.md#对话分派与-dot-验收)
+
 ## 更名前的四端实机验收
 
 已在本人的 Tailscale 管理页启用 HTTPS 证书，云机已取得证书域名。`tailscale serve status` 显示私网入口转发到案头中心。首次签发证书时，阿里云 ECS 的两台内网 DNS 地址与 Tailscale 的入站过滤网段重叠。云机网卡实际收到查询回复，系统解析器却超时。新版服务包在安装时检查此条件。[服务端安装与重装](packaging/linux/INSTALL.md)

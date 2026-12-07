@@ -526,10 +526,11 @@ component Composer inherits Rectangle {
     in property <bool> desktop-shortcuts;
     in property <string> draft-status;
     property <bool> can-send: !root.busy && (root.draft != "" || root.attachment != "");
-    property <bool> custom-dispatch: root.target > 0 || root.provider > 0 || root.override-model != "" ||
-        root.codex-session != "" || root.manage;
+    property <bool> custom-advanced: root.override-model != "" || root.codex-session != "" || root.manage;
+    property <bool> custom-dispatch: root.target > 0 || root.provider > 0 || root.custom-advanced;
     in property <length> options-height-limit;
     property <bool> options;
+    property <bool> advanced;
     property <bool> manage-references;
     in property <bool> short-controls;
     callback action(Action, string, int);
@@ -644,21 +645,31 @@ component Composer inherits Rectangle {
                         }
                     }
                 }
-                LineEdit {
+                HorizontalLayout {
+                    alignment: start;
+                    ActionButton {
+                        label: root.advanced ? "收起高级选项" :
+                            root.custom-advanced ? "高级选项已设定" : "高级选项";
+                        enabled: !root.busy;
+                        selected: root.advanced;
+                        pressed => { root.advanced = !root.advanced; }
+                    }
+                }
+                if root.advanced : LineEdit {
                     text <=> root.override-model;
                     enabled: !root.busy;
                     placeholder-text: "本次模型 ID（可选）";
                     accessible-label: "本次模型 ID";
                     height: 35px;
                 }
-                if root.codex-choice : LineEdit {
+                if root.advanced && root.codex-choice : LineEdit {
                     text <=> root.codex-session;
                     enabled: !root.busy;
-                    placeholder-text: "本机已绑定的 Codex 会话 UUID（可选）";
+                    placeholder-text: "Codex 会话 UUID（可选）";
                     accessible-label: "本机 Codex 会话 UUID";
                     height: 35px;
                 }
-                if root.allow-manage : CheckBox {
+                if root.advanced && root.allow-manage : CheckBox {
                     text: "允许此任务整理项目资料";
                     enabled: !root.busy;
                     checked <=> root.manage;
@@ -684,7 +695,10 @@ component Composer inherits Rectangle {
                 side-padding: root.compact ? 6px : 12px;
                 button-height: root.compact ? 44px : 38px;
                 selected: root.options;
-                pressed => { root.options = !root.options; }
+                pressed => {
+                    root.options = !root.options;
+                    if !root.options { root.advanced = false; }
+                }
             }
             Rectangle { horizontal-stretch: 1; }
             ActionButton {

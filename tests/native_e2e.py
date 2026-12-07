@@ -140,6 +140,11 @@ def main():
                             str(node_cfg)], check=True, env=environment, capture_output=True)
             start(worker_bin, str(node_cfg))
             until(lambda: any(d["id"] == "center" and "pdf" in d["caps"] for d in state()["devices"]))
+            pi_cfg = root / "pi-device.json"
+            subprocess.run([center_bin, "--data", str(data_dir), "pair", "rpi4b", "--server", url,
+                            "--out", str(pi_cfg)], check=True, env=environment, capture_output=True)
+            start(worker_bin, str(pi_cfg))
+            until(lambda: any(d["id"] == "rpi4b" and "pdf" in d["caps"] for d in state()["devices"]))
             note = "样本 A，版本一。".encode()
             mat_api = f"/api/projects/{project}/materials"
             api(url, f"/api/projects/{project}/watches", owner, {"phrase": "样本 A"})
@@ -174,9 +179,24 @@ def main():
             file = {"name": "two-pages.pdf", "data": base64.b64encode(pdf).decode()}
             model_calls = len(fixture.requests)
             request = {"id": str(uuid4()), "kind": "chat", "prompt": "请把附件 PDF 逐页转成 PNG。",
-                       "target": "center", "project": project, "attachment": file}
+                       "target": "auto", "project": project, "attachment": file}
             result = run_job(request)
             assert result["kind"] == "pdf" and len(fixture.requests) == model_calls
+            assert result["target"] == "center" and result["pages"] == 2
+            directed = {**request, "target": "auto", "prompt": "用树莓派把这份 PDF 逐页转成 PNG"}
+            remote = run_job({**directed, "id": str(uuid4())})
+            assert remote["kind"] == "pdf" and remote["target"] == "rpi4b" and remote["pages"] == 2
+            assert remote["result_sha256"] == result["result_sha256"]
+            manual = run_job({**directed, "id": str(uuid4()), "target": "center"})
+            assert manual["kind"] == "pdf" and manual["target"] == "center"
+            assert manual["pages"] == 2 and len(fixture.requests) == model_calls
+            try:
+                api(url, "/api/jobs", owner, {**request, "id": str(uuid4()),
+                    "prompt": "用电脑把附件逐页转成 PNG"})
+            except HTTPError as exc:
+                assert exc.code == 404 and len(fixture.requests) == model_calls
+            else:
+                raise AssertionError("an unavailable named device silently changed the destination")
             assert api(url, f"/api/jobs/{result['id']}/attachment", owner, raw=True) == pdf
             legacy_request = {"id": str(uuid4()), "kind": "pdf", "prompt": "转图片", "target": "center",
                               "project": project, "filename": file["name"], "pdf": file["data"]}

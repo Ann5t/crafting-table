@@ -220,11 +220,20 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             assert sum(e["id"]==note_id for e in timeline)==1
             assert {e["kind"] for e in timeline}>={"question","result","material","decision"}
             call(f"/api/projects/{p}/watches",{"phrase":"星点漂移"})
-            source(p,"evidence.txt","星点漂移由新测量确定。".encode())
-            source(p,"duplicate.txt","星点漂移由新测量确定。".encode())
+            source(p,"old-record.txt","星点漂移：本次没有新测量，沿用先前记录。".encode())
+            assert not any(n["phrase"]=="星点漂移" for n in call("/api/state")["notices"])
+            observation = "观测日志。\n复测结果：恒星像的质心在十分钟内移动了 1.3 像素。"
+            measurement = source(p,"evidence.txt",observation.encode())
+            source(p,"duplicate.txt","复测结果，恒星像的质心在十分钟内移动了 1.3 像素！".encode())
             notices=[n for n in call("/api/state")["notices"] if n["phrase"]=="星点漂移"]
             assert len(notices)==1 and notices[0]["next_step"] and notices[0]["reason"]
-            call("/api/notices/"+notices[0]["id"]+"/archive",{"archived":True})
+            notice = notices[0]
+            assert notice["material"] == measurement and notice["source_revision"] == 1
+            assert notice["sha"] == hashlib.sha256(observation.encode()).hexdigest()
+            assert notice["excerpt"] == observation[notice["source_offset"]:]
+            assert "十分钟" in notice["excerpt"] and "1.3 像素" in notice["excerpt"]
+            assert call(f"/api/projects/{p}/materials/{measurement}/versions/1",raw=True) == observation.encode()
+            call("/api/notices/"+notice["id"]+"/archive",{"archived":True})
             assert any(i["archived"] for i in call("/api/search?q=%E6%98%9F%E7%82%B9")["results"] if i["kind"]=="notice")
             if matlab:
                 sim=launch_job(dict(base,operation="thermal-sim"),200)
