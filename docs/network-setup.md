@@ -35,6 +35,8 @@
 
 ## 云端 Codex 授权
 
+Windows 工作台里的「登录 ChatGPT」为 Windows 本机执行端授权。要由云服务器调用 Codex，在云机发起下文的设备授权，再用 Windows 或手机浏览器完成。其他客户端连到同一个工作台中心即可提交任务和接收结果。
+
 在云机安装官方 Codex CLI，并让 `crafting-table` 服务账号能从 `PATH` 找到 `codex`。在 Ubuntu 或 Debian 可安装 `bubblewrap`，供 Codex 的 Linux 沙箱使用。ChatGPT 设备授权由你在浏览器完成。若账号需要开启设备登录，按官方指引启用。[Codex CLI 安装](https://learn.chatgpt.com/docs/codex/cli) · [OpenAI 设备授权](https://learn.chatgpt.com/docs/auth)
 
 ```sh

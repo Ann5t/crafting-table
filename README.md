@@ -1,6 +1,6 @@
 # 工作台（Crafting Table）
 
-工作台是一套自部署的跨设备应用。你在自己的服务器上运行中心，Windows 和 Android 共用对话、项目资料与任务记录。普通任务优先由云端执行，也可以把需要本机软件或硬件的任务交给配对设备。
+工作台由客户端和自部署服务器组成。在 Windows 或 Android 上打开工作台，通过自己的服务器同步对话、项目资料与任务。服务器同时运行中心和执行端后，普通任务优先在云端执行。需要本机软件或硬件时，可加装独立执行端。
 
 ## 从零部署
 
@@ -82,7 +82,7 @@ sudo cat /var/lib/crafting-table/owner.key
 打开新对话，附上[两页 PDF 样本](tests/two-pages.pdf)，发送「把附件逐页转成 PNG」。执行位置保留「自动选择」。成功后回执应显示生成了两张图片，执行设备显示为「中心」。在另一台已登录的设备打开同一对话，应能看到回执并下载结果。
 
 - **DeepSeek 或 MiniMax** 在「设置 → 模型连接」选择服务商并保存 API 密钥，点击「更新型号」，选中默认型号后点击「保存默认模型」。发一条短消息，在回执确认执行位置。
-- **ChatGPT 订阅** 可以在云端执行设备上登录官方 Codex 一次。登录后，连到同一个中心的客户端可以选择 Codex。若云机需要 Clash 等代理，在云机为执行端设置出口。通过输入框旁的选项可为单次请求选择模型和执行设备。[云端 Codex 授权与代理配置](docs/network-setup.md#云端-codex-授权)
+- **ChatGPT 订阅** 在云端执行端发起一次 Codex 设备授权，可用 Windows 浏览器完成。连到同一中心的客户端新建对话，选择 Codex 和「自动选择」，即可优先由云端执行。Windows 工作台里的「登录 ChatGPT」为本机执行端授权。[云端 Codex 授权与代理配置](docs/network-setup.md#云端-codex-授权)
 - **树莓派、Linux 或 Windows 执行端** 按设备生成配对文件。安装执行端并确认在线后，可在任务选项手动选择它。[独立执行端安装和配对](docs/network-setup.md#接入独立执行端)
 
 中心的项目、对话、附件和设备信息保存在 `/var/lib/crafting-table`。升级或迁移前可以使用安装包自带的备份工具。[Linux 升级与备份](packaging/linux/INSTALL.md) · [首次连接与故障检查](docs/network-setup.md)
@@ -115,12 +115,11 @@ ISCC.exe "/DBuildDir=$buildDir" .\packaging\windows\crafting-table.iss
 
 | 位置 | 用途 |
 |---|---|
-| [`crates/`](crates) | Rust 源码。中心、执行端、共享客户端和移动平台适配各有一个 crate。 |
+| [`crates/`](crates) | 客户端和服务端源码。Windows 与 Android 共用客户端，服务端由中心和执行端协作。 |
 | [`android/`](android) | Android 启动入口、系统资源、构建与签名。 |
 | [`packaging/`](packaging) | Windows 和 Linux 安装包、服务定义与备份工具。 |
 | [`tests/`](tests) | 原生版本验收、覆盖升级、旧库迁移和测试样本。 |
 | [`docs/`](docs) | [产品与架构](docs/architecture.md)、[连接指南](docs/network-setup.md)、[部署记录](docs/deployment.md)和[验证记录](docs/verification.md)。短 PRD 及其附件留在同一目录。 |
-| [`legacy/python/`](legacy/python/README.md) | 可运行的 Python 网页原型和配套测试，用于旧版行为对照及迁移复验。 |
 
 根目录的 `Cargo.toml`、`Cargo.lock` 和 `rust-toolchain.toml` 管理工作区、依赖和工具链。`.github/` 放 CI，`.gitignore` 和 `.gitattributes` 管理 Git 行为，[AGENTS.md](AGENTS.md) 记录开发约定。
 
