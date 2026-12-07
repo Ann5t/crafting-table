@@ -17,52 +17,37 @@
 
 | 位置 | 工作台承担的工作 |
 |---|---|
-| 阿里云服务器 | 运行唯一的中心，通过私网 HTTPS API 为各应用提供数据。保存项目、对话、资料版本和任务记录。云端问答、资料检索和工具任务直接在这里执行。 |
+| 自部署服务器 | 运行唯一的中心，通过部署者配置的公网 HTTPS 入口为各应用提供数据。保存项目、对话、资料版本和任务记录。云端问答、资料检索和工具任务直接在这里执行。 |
 | Windows 电脑 | 安装工作台桌面软件，从开始菜单或桌面图标打开独立窗口。需要运行专用软件时启用本机执行端，记录已有会话、工作目录、输入版本和结果。 |
 | 树莓派 4B | Rust 执行端负责 ARM 平台的实测，默认同时运行一项设备任务。发布前确认操作系统用户空间架构、内存和可用接口，再选 arm64 或 armhf 构建。 |
 | 手机 | 安装签名 APK，点工作台图标进入项目、对话和资料。使用系统文件选择器上传原件、保存成果。在 Android 真机上分别用 Wi‑Fi 和移动数据验收，USB 只用于开发调试。 |
 
-中心地址可配置，默认各设备已经在同一私网。使用 Tailscale 时，中心可通过私网 HTTPS 名称提供服务。应用另外验证管理会话和可撤销的设备凭据，每台执行端只领取自己的任务与获准的项目文件。[Tailscale 私网服务说明](https://tailscale.com/docs/reference/tailscale-cli/serve)
+首次启动的中心地址为空。部署者提供带可信证书的 HTTPS 域名或 IP 地址。中心校验管理凭据和可撤销的设备凭据，每台执行端只领取自己的任务与获准的项目文件。
 
 ## 安装与首次连接
 
-Tailscale 和 Clash／Mihomo 在工作台之外配置和更新。账号、订阅、VPN 权限、系统路由和 DNS 由网络工具管理。工作台的安装包可以离线安装。实际接入时，应用和执行端需要能够访问中心的私网 HTTPS 地址。已有具备可信 HTTPS 入口的局域网也可使用。
-
-推荐顺序为阿里云入网并准备私网 HTTPS，其他设备先验证私网和日常 Clash 分流，然后安装对应的工作台软件。在客户端首次启动页填写中心完整地址、测试连接、登录。在需要承担任务的设备上另行配对执行端。工作台内的设置分开显示中心连接、本人登录或设备配对、执行节点的外网连通性。外部探测由选定的执行节点发起，服务端点和代理地址可配置。
+先安装中心并配置公网 HTTPS 反向代理，再从另一张网络检查健康接口。客户端首次启动时填写完整 HTTPS 地址和管理凭据。需要承担任务的设备通过独立的设备配对文件接入。外部探测由选定的执行节点发起，服务端点和代理地址可配置。[公网部署](NETWORK-SETUP.md)
 
 ## 客户端与发布包
 
-Rust + Slint 直接绘制应用窗口。Windows 和 Android 共用对话、资料、任务状态和私网 API 客户端。手机采用单列，桌面并排显示项目导航与工作区。中心与执行端使用独立的 Cargo 包。[Slint 平台说明](https://slint.dev/faqs) · [Slint Android 构建文档](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/android/)
+Rust + Slint 直接绘制应用窗口。Windows 和 Android 共用对话、资料、任务状态和 HTTPS 客户端。手机采用单列，桌面并排显示项目导航与工作区。中心与执行端使用独立的 Cargo 包。[Slint 平台说明](https://slint.dev/faqs) · [Slint Android 构建文档](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/android/)
 
 | 发布对象 | 构建和运行方式 | 首次启动与平台差异 |
 |---|---|---|
 | Windows x64 | `x86_64-pc-windows-msvc`，交付用户级安装包（.exe），附可选本机执行端。 | 登录后可启用执行端。需要操作桌面软件的任务在当前交互用户会话运行，锁屏和注销分别实测。桌面应用使用系统文件对话框。 |
 | Android 10、arm64 | `aarch64-linux-android`，交付签名 APK。开发机使用 SDK、NDK 和签名工具，用户安装已构建的包。 | 应用声明 `android.permission.INTERNET`，用系统文档选择器读写授权文件。退出应用后由中心继续已提交任务，重开按游标补读。升级沿用应用标识和签名。 |
-| 阿里云 Linux | 按实际用户空间选 `x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`，发布对应归档与 systemd 服务。 | 中心监听本机 `127.0.0.1:8765`。可用 Tailscale Serve 把该地址提供为私网 HTTPS 的 443 端口。 |
+| 自部署 Linux | 按实际用户空间选 `x86_64-unknown-linux-gnu` 或 `aarch64-unknown-linux-gnu`，发布对应归档与 systemd 服务。 | 中心监听本机 `127.0.0.1:8765`，部署者使用公网 HTTPS 反向代理转发。 |
 | 树莓派 4B | Raspberry Pi OS 的 `arm64` 用 `aarch64-unknown-linux-gnu`，32 位 `armhf` 用 `armv7-unknown-linux-gnueabihf`。无界面执行端作为 systemd 服务。 | 安装与用户空间架构及 libc 兼容的包。服务使用独立设备凭据、任务目录和所需的硬件权限。 |
 
 Windows 与 Android 的平台适配层负责文件选择和凭据保护。Windows 可用当前用户的 DPAPI，Android 用 Keystore 中的密钥加密应用私有目录里的凭据。首个可安装样包先验中文输入法、文件选取、系统字体缩放和后台返回。macOS、iOS 的安装包待有对应签名与真机环境后另验。[Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) · [Android Keystore](https://developer.android.com/privacy-and-security/keystore) · [Android 系统文件选择器](https://developer.android.com/training/data-storage/shared/documents-files) · [Windows 交互式服务限制](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services)
 
 构建 Windows 包使用 MSVC 和 Windows SDK，随包提供选定渲染器及应用确需的运行库。构建 Android 包时为 Rust 添加 `aarch64-linux-android` 目标，准备 JDK、Android SDK Platform、Build Tools、NDK 和 ADB，按 Slint 的 Android 流程生成并签名 release APK。清单的最低 API 需覆盖手边的 Android 10（API 29）。Linux 归档在兼容目标系统的环境构建，再到云机和板上用实际服务账号运行。记录每个产物的目标、版本和校验值。[Slint Android 打包](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/android/) · [Rust 目标平台](https://doc.rust-lang.org/rustc/platform-support.html)
 
-## 私网与公网分开配置
+## 中心连接与任务出网
 
-各设备通过私网访问同一个工作台中心，访问公网的方式按设备选择。设备平时常开 Clash 时，优先复用本机已有的分流规则和订阅。如果希望多台设备共用出口，可把 Clash／Mihomo 网关放在阿里云或另一台常开设备上，部署前核验上游连通性、带宽和流量费用。
+手机、电脑和执行端通过配置的 HTTPS 地址访问中心，传输调度信息、项目文件和执行结果。应用使用系统 DNS 和可信证书验证。使用回环 HTTP 测试时，`localhost` 只解析到回环地址。
 
-| 模式 | 实际路径和适用范围 |
-|---|---|
-| 私网工作流 | 手机或执行端 → 私网 HTTPS → 工作台中心。调度、进度、项目文件和结果都走此路径。应用的内部 HTTP 客户端显式禁用环境代理，目标限于配置的私网中心。 |
-| **各设备使用本机 Clash** | 云端检索用阿里云的出口，Windows 或树莓派直接请求模型时用各自的出口。手机负责交办任务。公网请求沿用执行设备已生效的 TUN 分流，或由工作台进程显式连接本机 Clash 的 HTTP／SOCKS 端口。各设备可选不同节点。 |
-| **仅工作台共用一个代理（可选）** | 云端检索进程使用本机网关，Windows 或树莓派的工作台进程通过私网连接同一网关。外部检索和模型连接可分别选择出口，其他应用沿用设备原有设置。 |
-| **指定设备整机使用订阅出口（可选）** | 该设备选用 Tailscale 出口节点 → 网关接收转发的公网流量 → 网关透明转发给 Mihomo → 上游节点。网关需同时处理本机产生和其他设备转发的公网请求，并为私网及上游隧道本身保留正确路由。该设备其他应用的公网访问也受此次选择影响。网关将某站点设为直连时，该站点看到的是网关自身的公网出口。 |
-
-Windows 和 Linux 使用独立 Tailscale 客户端时，为工作台中心保留 Tailscale 路由和私网域名解析。若 Clash 开启 TUN，还需核对路由排除和 DNS 分流。手机与电脑应用连接同一个中心地址。[Tailscale 与其他 VPN 共存](https://tailscale.com/docs/reference/faq/other-vpns) · [Mihomo TUN 路由](https://wiki.metacubex.one/en/config/inbound/tun/)
-
-Android 同一用户只能启用一个系统 VPN。手机需要常开 Clash 时，可选用支持 Tailscale 出站和自定义规则的 Mihomo 客户端，授权它加入自己的 Tailscale 私网。由这一个客户端把工作台中心的私网域名和地址经 Tailscale 转发，公网继续套用原有订阅规则。此模式无需选择出口节点。上游内核自 v1.19.25 加入该功能，当前手机的具体客户端与移动网络表现待实测。[Android VPN](https://developer.android.com/develop/connectivity/vpn) · [Mihomo Tailscale 出站](https://wiki.metacubex.one/config/proxies/tailscale/) · [Mihomo v1.19.25](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.25)
-
-工作台显式选用代理时通过 HTTP CONNECT 或 SOCKS5 连接，失败向任务报告。同机代理使用回环地址，跨机共用的代理监听在私网地址并限制允许的设备。工作台仅保存代理地址和凭据引用，订阅与节点密钥由各自的 Clash 客户端管理。设备与中心通信使用独立 HTTP 客户端，并由实际网络路由进入私网。[Mihomo 代理端口](https://wiki.metacubex.one/en/config/inbound/port/) · [reqwest 代理设置](https://docs.rs/reqwest/latest/reqwest/struct.ClientBuilder.html#method.no_proxy)
-
-整机共用出口时，先由网关发布 Tailscale 出口，经管理员批准，再由各客户端选用。网关需让客户端转发来的公网流量进入 Mihomo 并命中上游规则。对要求经订阅的流量，上游不可用时按失败处理。实际核验 IPv4、可用的 IPv6、DNS 及所需 UDP，并记录上游支持范围。手机也可只运行独立 Tailscale 客户端，由网关运行 Mihomo。按设备决定是否允许访问本地 Wi‑Fi 上的打印机、投屏设备或 NAS。[Tailscale 出口节点](https://tailscale.com/docs/features/exit-nodes) · [客户端与本地网络访问](https://tailscale.com/docs/features/exit-nodes/use) · [Mihomo TUN](https://wiki.metacubex.one/en/config/inbound/tun/)
+模型调用和外部检索走实际执行设备的出口。需要显式使用代理时，给对应进程设置 `ANTOU_OUTBOUND_PROXY`。代理失败由任务报告，项目访问和执行端心跳继续使用中心连接。
 
 ## Rust 实现
 
@@ -79,7 +64,7 @@ Android 同一用户只能启用一个系统 VPN。手机需要常开 Clash 时�
 ## 开发顺序
 
 1. 固定既有业务行为和样本，Python 网页原型只作回归对照。在 Windows 和 Android 做可安装样包，从图标打开、连接测试中心、输入中文、上传原件并跨端取回。同步搭建 Rust 中心和执行端，在独立目录核验旧数据的迁移与还原。
-2. 用手机通过私网连接云中心，交给 Windows 原会话完成一次真实工作，再让树莓派取同一版本的产物实测。同期验证一种真实模型连接、各设备本机 Clash 与私网共存，并单独验收共用代理模式。
-3. 扩展经过实测的适配器、全库归档检索和 Dot。整机订阅出口作为独立的网络运维选项，按设备单独试用和恢复。
+2. 用手机通过公网 HTTPS 连接云中心，交给 Windows 原会话完成一次真实工作，再让树莓派取同一版本的产物实测。同期验证真实模型连接及显式代理失败后的任务反馈。
+3. 扩展经过实测的适配器、全库归档检索和 Dot。
 
 每次变更的简洁性、性能和回归检查见[开发约定](AGENTS.md)。各项实际联调结果见[验收记录](TEST-PLAN.md)。

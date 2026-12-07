@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::net::IpAddr;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -408,9 +407,9 @@ impl From<&str> for Error {
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         let message = if error.is_timeout() {
-            "连接超时。请检查私网后重试。"
+            "连接超时。请检查网络后重试。"
         } else if error.is_connect() {
-            "无法建立私网连接。请检查中心地址、私网 DNS 和 HTTPS 证书。"
+            "无法连接中心。请检查中心地址、网络和 HTTPS 证书。"
         } else {
             "与中心通信失败。请稍后重试。"
         };
@@ -418,47 +417,24 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-struct PrivateDns {
-    loopback_only: bool,
-}
+struct LoopbackDns;
 
-impl Resolve for PrivateDns {
+impl Resolve for LoopbackDns {
     fn resolve(&self, name: Name) -> Resolving {
-        let loopback_only = self.loopback_only;
         Box::pin(async move {
             let addresses = tokio::net::lookup_host((name.as_str(), 0)).await?;
-            let private: Vec<_> = addresses
-                .filter(move |address| allowed_address(address.ip(), loopback_only))
+            let local: Vec<_> = addresses
+                .filter(|address| address.ip().to_canonical().is_loopback())
                 .collect();
-            if private.is_empty() {
-                return Err(io::Error::other("center DNS returned no private address").into());
+            if local.is_empty() {
+                return Err(io::Error::other("localhost resolved to no loopback address").into());
             }
-            Ok(Box::new(private.into_iter()) as Addrs)
+            Ok(Box::new(local.into_iter()) as Addrs)
         })
     }
 }
 
-fn allowed_address(ip: IpAddr, loopback_only: bool) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            ip.is_loopback()
-                || (!loopback_only
-                    && (ip.is_private()
-                        || ip.is_link_local()
-                        || (a == 100 && (64..128).contains(&b))))
-        }
-        IpAddr::V6(ip) => {
-            if let Some(ip) = ip.to_ipv4_mapped() {
-                return allowed_address(ip.into(), loopback_only);
-            }
-            ip.is_loopback()
-                || (!loopback_only && (ip.is_unique_local() || ip.is_unicast_link_local()))
-        }
-    }
-}
-
-fn center_url(raw: &str) -> Result<(Url, bool), Error> {
+fn center_url(raw: &str) -> Result<Url, Error> {
     let raw = raw.trim();
     let mut url = Url::parse(raw).map_err(|_| "请输入有效的中心完整地址。")?;
     if !url.username().is_empty()
@@ -468,21 +444,22 @@ fn center_url(raw: &str) -> Result<(Url, bool), Error> {
     {
         return Err("中心地址不能包含凭据、查询参数或片段。".into());
     }
-    let loopback_only = url.scheme() == "http";
-    let host = url.host_str().ok_or("中心地址缺少主机名。")?;
-    let ip = IpAddr::from_str(host.trim_matches(['[', ']'])).ok();
+    let host = url.host_str().ok_or("中心地址缺少主机名或 IP。")?;
     match url.scheme() {
+        "https" => {}
         "http"
             if host.eq_ignore_ascii_case("localhost")
-                || ip.is_some_and(|ip| allowed_address(ip, true)) => {}
-        "https" if ip.is_none_or(|ip| allowed_address(ip, false)) => {}
-        _ => return Err("请输入私网 HTTPS 地址。本机可使用 HTTP 回环地址。".into()),
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback()) => {}
+        _ => return Err("远程中心请使用 HTTPS 地址。本机可使用 HTTP 回环地址。".into()),
     }
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
         url.set_path(&path);
     }
-    Ok((url, loopback_only))
+    Ok(url)
 }
 
 pub(crate) struct Connection {
@@ -498,7 +475,7 @@ pub(crate) enum UploadField {
 
 impl Connection {
     pub fn new(settings: &Settings) -> Result<Self, Error> {
-        let (url, loopback_only) = center_url(&settings.url)?;
+        let url = center_url(&settings.url)?;
         let token = settings.token.trim();
         if token.is_empty()
             || token.len() > 1024
@@ -509,17 +486,18 @@ impl Connection {
         let value = Zeroizing::new(format!("Bearer {token}"));
         let mut authorization = HeaderValue::from_str(&value).map_err(|_| "管理凭据格式无效。")?;
         authorization.set_sensitive(true);
-        let client = Client::builder()
+        let mut client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(PrivateDns { loopback_only }))
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(45))
-            .build()?;
+            .timeout(Duration::from_secs(45));
+        if url.scheme() == "http" {
+            client = client.dns_resolver(Arc::new(LoopbackDns));
+        }
         Ok(Self {
             url,
             authorization,
-            client,
+            client: client.build()?,
         })
     }
 
@@ -974,24 +952,28 @@ mod tests {
     }
 
     #[test]
-    fn center_urls_require_private_tls_or_http_loopback() {
+    fn center_urls_allow_https_or_http_loopback() {
         for raw in [
             "http://localhost:8765",
             "http://127.0.0.1:8765",
             "http://[::1]:8765",
-            "https://box.example.ts.net/antou",
-            "https://100.64.1.2",
+            "http://[::ffff:127.0.0.1]:8765",
+            "https://sync.example.com/antou",
+            "https://203.0.113.10:8443",
+            "https://[2001:db8::10]",
+            "https://192.168.1.2",
         ] {
             assert!(center_url(raw).is_ok(), "{raw}");
         }
         for raw in [
             "http://192.168.1.2",
-            "http://example.net",
-            "https://100.128.0.1",
-            "https://1.1.1.1",
-            "https://[::ffff:1.1.1.1]",
-            "https://u:p@node.ts.net",
-            "https://node.ts.net/#key",
+            "http://203.0.113.10",
+            "http://[2001:db8::10]",
+            "http://sync.example.com",
+            "https://u:p@sync.example.com",
+            "https://sync.example.com/?key=abc",
+            "https://sync.example.com/#key",
+            "",
         ] {
             assert!(center_url(raw).is_err(), "{raw}");
         }

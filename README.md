@@ -6,6 +6,8 @@
 
 ## 安装原生应用
 
+下表是已发布的 **0.2.1** 安装包。公网 HTTPS 改造使用从当前源码构建的客户端和 Linux 服务包，构建步骤见[开发与复验](#开发与复验)和[手机构建说明](android/README.md)。
+
 | 设备 | 安装包 | 使用方式 |
 |---|---|---|
 | Windows x64 | [用户级安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/Crafting-Table-Setup-0.2.1-windows-x64.exe) | 安装后从开始菜单打开「工作台」。安装程序附带可独立运行的中心和执行端。 |
@@ -19,9 +21,11 @@
 
 **使用附件。** 在对话里点「添加附件」，用文字说明要做什么。比如选择[两页样本](tests/two-pages.pdf)，写「把附件逐页转成 PNG」，点「发送」。中心会把这类明确的转换指令交给支持 PDF 的执行端，原件和结果都留在同一段对话。也可以选同一个附件，请模型概括内容。执行转换的节点需要 Poppler 中的 `pdfinfo` 和 `pdftoppm`，可以用 `antou-worker --capabilities` 检查 `pdf`。
 
-**使用自己的云中心。** 解压 Linux 服务包后，运行 `sudo sh ./install-server.sh --with-worker` 安装中心和云端执行端。安装程序会保留已有项目和设备配对。在阿里云 ECS 上，如果 Tailscale 拦截了云机自己的 DNS 应答，安装程序会检测并提供一次性修复。手机和 Windows 连接同一个私网 HTTPS 地址，各执行设备使用独立配对文件。重装客户端无需重新配置云机的 DNS。[网络准备](NETWORK-SETUP.md) · [Linux 安装与配对](packaging/linux/INSTALL.md)
+**使用自己的云中心。** 在自有服务器上解压 Linux 服务包并运行 `sudo sh ./install-server.sh --with-worker`，再把自己的公网 HTTPS 入口转发到中心。Windows 和 Android 首次打开时填写同一个 HTTPS 地址和管理凭据。各执行设备使用自己的配对文件。[网络准备](NETWORK-SETUP.md) · [Linux 安装与配对](packaging/linux/INSTALL.md)
 
 **选择模型。** 在「设置 → 模型连接」填写 DeepSeek 或 MiniMax 的密钥、设定默认模型，并为已登记的执行端授权。中心加密保存凭据，执行端凭当前任务取用。对话的「任务选项」可为一次请求指定模型和执行位置。云端及设备进程可用 `ANTOU_OUTBOUND_PROXY` 设置自己的公网代理。PDF 转图直接使用 Poppler。
+
+**连接 Codex 订阅。** 在执行设备安装官方 Codex CLI，并为工作台执行端设置 `ANTOU_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 在「设置 → 模型连接 → Codex 订阅」点「登录 ChatGPT」，在浏览器完成授权后可点「检查登录」。没有桌面的执行设备可在本机运行 `antou-worker codex-login --device-auth` 和 `antou-worker codex-status`。官方 CLI 在执行设备上保存授权。执行端上线后，Android 可在「任务选项」中选择 Codex 和具备相应能力的设备。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth)
 
 普通对话可附文件，也可归入已有项目。项目「资料」可共享原件、控制 AI 的写入权限和恢复误删文件。「搜索」可引用归档的对话、资料和线索。桌面在对话旁显示来源与产物，手机可在原对话展开查看。Dot 用项目里的关注项复查资料、任务结果和已添加的 RSS／Atom 订阅，给出原文和下一步。
 
@@ -34,7 +38,7 @@ cargo build --locked --release -p antou-center -p antou-worker -p antou-app
 python tests/native_e2e.py --center target/release/antou-center.exe --worker target/release/antou-worker.exe
 ```
 
-接续已有 Codex 会话时，先在原设备登录 ChatGPT，配置 `ANTOU_CODEX_WORKSPACE`，用 `antou-worker codex-bind <工作目录> <会话编号>` 登记该会话。随后在工作台的「任务选项」填写会话编号。结果保存实际模型、工作目录和 Git 提交摘要。Windows MATLAB 仿真、GPU 计算和树莓派实测按执行端公布的能力分派，所需工具见[技术方案](TECHNICAL-PLAN.md)。
+接续已有 Codex 会话时，在原执行设备用 `antou-worker codex-bind <工作目录> <会话编号>` 登记该会话，再在工作台的「任务选项」填写会话编号。结果保存实际模型、工作目录和 Git 提交摘要。Windows MATLAB 仿真、GPU 计算和树莓派实测按执行端公布的能力分派，所需工具见[技术方案](TECHNICAL-PLAN.md)。
 
 项目资料支持保存旧版本、按 SHA-256 回查输入与产物，以及流式上传和下载最多 256 MiB 的原件。原件可按任务授权流式交给设备并按版本回存。普通对话附件、正文提取和 MATLAB／树莓派特定的结构化输入以 12 MiB 为限。失败或结果待确认的任务可由本人确认重跑，保留与原任务的关联。
 

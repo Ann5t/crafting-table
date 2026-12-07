@@ -1,14 +1,93 @@
-use super::{command, executable, process};
-use anyhow::{Context, Result, ensure};
+use super::{command, executable, process, process_output};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Login {
+    MissingCli,
+    SignedOut,
+    Other,
+    #[serde(rename = "chatgpt")]
+    ChatGpt,
+    Unavailable,
+}
+
+fn parse_login(success: bool, output: &[u8]) -> Login {
+    let status = String::from_utf8_lossy(output);
+    if success {
+        if status
+            .lines()
+            .any(|line| line.trim() == "Logged in using ChatGPT")
+        {
+            Login::ChatGpt
+        } else {
+            Login::Other
+        }
+    } else if status.lines().any(|line| line.trim() == "Not logged in") {
+        Login::SignedOut
+    } else {
+        Login::Unavailable
+    }
+}
+
+fn login_state(exe: &Path) -> Login {
+    let mut status = command(exe.as_os_str());
+    status.args(["login", "status"]);
+    match process_output(status, None, Duration::from_secs(4), true) {
+        Ok((exit, bytes)) => parse_login(exit.success(), &Zeroizing::new(bytes)),
+        Err(_) => Login::Unavailable,
+    }
+}
+
+pub(crate) fn status() -> Value {
+    let login = executable("codex").map_or(Login::MissingCli, |exe| login_state(&exe));
+    json!({"login":login,"workspace_ready":workspace().is_some()})
+}
+
+pub(crate) fn login(device_auth: bool) -> Result<()> {
+    let exe = executable("codex").context("请先在本机安装官方 Codex CLI。")?;
+    match login_state(&exe) {
+        Login::ChatGpt => return Ok(()),
+        Login::Other => {
+            bail!("本机 Codex 正在使用其他授权。请在官方 Codex 中切换为 ChatGPT 登录。")
+        }
+        Login::Unavailable => bail!("无法检查本机 Codex 登录。"),
+        Login::MissingCli | Login::SignedOut => {}
+    }
+    let mut login = command(exe.as_os_str());
+    login.arg("login");
+    if device_auth {
+        login.arg("--device-auth");
+    }
+    let mut child = login.spawn().context("无法启动官方 Codex 登录。")?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(
+                status.success() && login_state(&exe) == Login::ChatGpt,
+                "ChatGPT 登录未完成。请核对官方 Codex 的授权状态。"
+            );
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("ChatGPT 登录超时。请重新发起授权。");
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
 
 fn workspace() -> Option<PathBuf> {
     env::var_os("ANTOU_CODEX_WORKSPACE")
@@ -17,21 +96,8 @@ fn workspace() -> Option<PathBuf> {
         .and_then(|p| p.canonicalize().ok())
 }
 pub(crate) fn available() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let (Some(_), Some(exe)) = (workspace(), executable("codex")) else {
-            return false;
-        };
-        let mut cmd = command(exe.as_os_str());
-        cmd.args(["login", "status"]);
-        // Codex prints login status to stderr in several releases. Capture only this command's diagnostic.
-        cmd.output().is_ok_and(|out| {
-            out.status.success()
-                && [&out.stdout, &out.stderr]
-                    .iter()
-                    .any(|b| String::from_utf8_lossy(b).contains("ChatGPT"))
-        })
-    })
+    workspace().is_some()
+        && executable("codex").is_some_and(|exe| login_state(&exe) == Login::ChatGpt)
 }
 fn registry(dir: &Path) -> PathBuf {
     dir.join(".crafting-table").join("sessions")
@@ -165,6 +231,10 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
         "read-only"
     };
     cmd.current_dir(&dir).args([
+        "-c",
+        "model_provider=\"openai\"",
+        "-c",
+        "forced_login_method=\"chatgpt\"",
         "-a",
         "never",
         "exec",
@@ -189,6 +259,7 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
         "-m",
         requested,
     ]);
+    cmd.env_remove("CODEX_API_KEY").env_remove("OPENAI_API_KEY");
     if let Some(id) = previous {
         cmd.arg("resume").arg(id.to_string());
     }
@@ -279,4 +350,36 @@ fn workspace_revision(dir: &Path) -> String {
                 .map(|(_, v)| String::from_utf8_lossy(&v).trim().to_owned())
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Login, parse_login};
+
+    #[test]
+    fn requires_official_chatgpt_login_status() {
+        assert_eq!(
+            parse_login(true, b"Logged in using ChatGPT\r\n"),
+            Login::ChatGpt
+        );
+        assert_eq!(parse_login(false, b"Not logged in\n"), Login::SignedOut);
+        assert_eq!(
+            parse_login(true, b"Logged in using API key\n"),
+            Login::Other
+        );
+        assert_eq!(
+            parse_login(
+                true,
+                b"Logged in using workload identity\nChatGPT principal ID: example"
+            ),
+            Login::Other
+        );
+        assert_eq!(
+            parse_login(
+                false,
+                b"Error checking login status\nLogged in using ChatGPT"
+            ),
+            Login::Unavailable
+        );
+    }
 }

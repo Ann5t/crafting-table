@@ -3,7 +3,10 @@ mod data;
 mod matlab;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-pub(super) use codex::{available as codex_available, bind, chat as codex_chat};
+pub(super) use codex::{
+    available as codex_available, bind, chat as codex_chat, login as codex_login,
+    status as codex_status,
+};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -91,9 +94,18 @@ pub(super) fn capabilities() -> Vec<&'static str> {
 }
 
 pub(super) fn process(
+    cmd: Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    process_output(cmd, input, limit, false)
+}
+
+fn process_output(
     mut cmd: Command,
     input: Option<&[u8]>,
     limit: Duration,
+    capture_stderr: bool,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     let mut output = tempfile::tempfile()?;
     cmd.stdin(if input.is_some() {
@@ -102,7 +114,11 @@ pub(super) fn process(
         Stdio::null()
     })
     .stdout(Stdio::from(output.try_clone()?))
-    .stderr(Stdio::null());
+    .stderr(if capture_stderr {
+        Stdio::from(output.try_clone()?)
+    } else {
+        Stdio::null()
+    });
     let mut child = cmd.spawn().context("无法启动本机工具")?;
     if let Some(data) = input
         && let Err(e) = child

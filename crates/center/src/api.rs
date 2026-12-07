@@ -209,13 +209,16 @@ async fn device_required(State(app): State<App>, mut req: Request, next: Next) -
         .and_then(|value| value.to_str().ok())
         .and_then(|value| auth::device_id(value).ok())
         .ok_or_else(auth::device_unauthorized)?;
-    if id == "center"
-        && !req
+    if id == "center" {
+        let local_peer = req
             .extensions()
             .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|peer| peer.ip().is_loopback())
-    {
-        return Err(auth::device_unauthorized());
+            .is_some_and(|peer| peer.ip().is_loopback());
+        let proxied = req.headers().contains_key("forwarded")
+            || req.headers().contains_key("x-forwarded-for");
+        if !local_peer || proxied {
+            return Err(auth::device_unauthorized());
+        }
     }
     let bearer = auth::bearer(req.headers()).ok_or_else(auth::device_unauthorized)?;
     let device = Device {

@@ -371,11 +371,12 @@ pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: 
             .devices
             .iter()
             .filter(|device| device.online && device.supports("codex"))
-            .count();
-        if online == 0 {
+            .map(|device| device_name(&device.id))
+            .collect::<Vec<_>>();
+        if online.is_empty() {
             "等待已登录 Codex 的设备上线。".to_owned()
         } else {
-            format!("{online} 台已登录的 Codex 执行设备在线。")
+            format!("可用执行设备 · {}", online.join("、"))
         }
     } else if configured {
         "中心已配置 API 密钥。".to_owned()

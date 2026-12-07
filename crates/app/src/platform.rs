@@ -5,7 +5,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// Connection profile stored using the operating system's credential protection.
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
-    /// Base URL of the private center.
+    /// Base URL of the center.
     pub url: String,
     /// Owner credential, or an empty string after sign-out.
     pub token: String,
@@ -65,6 +65,16 @@ pub trait Platform: Send + Sync + 'static {
         let payload =
             Zeroizing::new(serde_json::to_vec(settings).map_err(|_| "无法编码连接设置。")?);
         self.store_local(LocalRecord::Connection, &payload)
+    }
+
+    /// Whether this platform can authorize the official local Codex CLI.
+    fn supports_local_codex(&self) -> bool {
+        false
+    }
+
+    /// Optionally start official sign-in, then return a credential-free status message.
+    fn local_codex_status(&self, _login: bool) -> Result<String, String> {
+        Err("请在执行设备上登录官方 Codex。".to_owned())
     }
 
     /// Prompt for an original document, returning `None` if the user cancels.

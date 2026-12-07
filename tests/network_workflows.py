@@ -10,9 +10,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+from urllib.error import HTTPError
+from urllib.request import Request
 from uuid import uuid4
 
-from native_e2e import HIDDEN, ROOT, api, free_port, stop, until
+from native_e2e import HIDDEN, HTTP, ROOT, api, free_port, stop, until
 
 
 class ProxyFixture(BaseHTTPRequestHandler):
@@ -103,6 +105,26 @@ def run(center, worker, pdf):
         until(lambda: api(url, "/api/v1/health")["ok"])
         owner = (state_dir / "owner.key").read_text(encoding="utf-8").strip()
 
+        local_pairing = root / "local-device.json"
+        subprocess.run([center, "--data", state_dir, "pair", "center", "--server", url,
+                        "--out", local_pairing], cwd=root, env=environment, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+        local_device = json.loads(local_pairing.read_text(encoding="utf-8"))
+        pulse_headers = {"Content-Type": "application/json", "X-Device": "center",
+                         "Authorization": "Bearer " + local_device["token"]}
+        pulse_body = json.dumps({"id": str(uuid4()), "lease": "network-fixture"}).encode()
+        pulse_url = url + "/node/pulse"
+        with HTTP.open(Request(pulse_url, pulse_body, pulse_headers), timeout=10) as response:
+            assert json.load(response)["ok"]
+        for name, value in (("X-Forwarded-For", "192.0.2.1"), ("Forwarded", "for=192.0.2.1")):
+            request = Request(pulse_url, pulse_body, {**pulse_headers, name: value})
+            try:
+                with HTTP.open(request, timeout=10):
+                    raise AssertionError("proxied request accepted a local-only pairing")
+            except HTTPError as error:
+                assert error.code == 401
+                error.close()
+
         def call(route, payload=None, *, raw=False):
             return api(url, route, owner, payload, raw)
 
@@ -136,9 +158,9 @@ def run(center, worker, pdf):
         assert document["status"] == "done" and document["pages"] == 2
         archive = call(f"/api/artifacts/{document['id']}/pages.zip", raw=True)
         assert hashlib.sha256(archive).hexdigest() == document["result_sha256"]
-        assert proxy.unexpected_count == 0, "private center traffic reached the model proxy"
-        print("PASS offline worker recovery, fixed model proxy, proxy failure without fallback, and private PDF")
-        print("PASS private result ZIP and source node checks")
+        assert proxy.unexpected_count == 0, "center traffic reached the model proxy"
+        print("PASS offline worker recovery, fixed model proxy, and proxy failure without fallback")
+        print("PASS local-only pairing, PDF, result ZIP, and source node checks")
 
 
 if __name__ == "__main__":

@@ -27,7 +27,6 @@ fn feed_url(raw: &str) -> Result<Url> {
                 && !h.ends_with(".local")
                 && !h.ends_with(".localhost")
                 && !h.ends_with(".internal")
-                && !h.ends_with(".ts.net")
         })
         .ok_or_else(rejected)?;
     if url.scheme() != "https"

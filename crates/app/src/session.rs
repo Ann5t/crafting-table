@@ -154,6 +154,10 @@ struct Session {
 pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_codex_local_login(platform.supports_local_codex());
+    if ui.get_codex_local_login() {
+        ui.set_codex_status_text("检查本机的 ChatGPT 登录状态。".into());
+    }
     #[cfg(target_os = "android")]
     {
         ui.set_platform_font_family("Noto Sans CJK SC".into());
@@ -170,6 +174,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     };
     let drafts = Drafts::start(platform.clone(), wake_ui.clone())
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
+    let codex_platform = platform.clone();
     std::thread::Builder::new()
         .name("antou-network".into())
         .spawn(move || {
@@ -224,6 +229,10 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     let deadline = timer.clone();
     ui.on_action(move |action, id, arg| {
         if let Some(ui) = weak.upgrade() {
+            if matches!(action, Action::CodexLogin | Action::CodexStatus) {
+                local_codex(&ui, codex_platform.clone(), action == Action::CodexLogin);
+                return;
+            }
             let mut session = owner.borrow_mut();
             session.action(&ui, action, id.as_str(), arg);
             session.arm_timer(&ui, &deadline);
@@ -304,6 +313,38 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     result
 }
 
+fn local_codex(ui: &MainWindow, platform: Arc<dyn Platform>, login: bool) {
+    if !ui.get_codex_local_login() || ui.get_codex_checking() {
+        return;
+    }
+    ui.set_codex_checking(true);
+    ui.set_codex_status_text(
+        if login {
+            "正在打开官方登录。请在浏览器中完成授权。"
+        } else {
+            "正在检查本机登录…"
+        }
+        .into(),
+    );
+    let weak = ui.as_weak();
+    if std::thread::Builder::new()
+        .name("antou-codex-login".into())
+        .spawn(move || {
+            let status = platform
+                .local_codex_status(login)
+                .unwrap_or_else(|error| error);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_codex_checking(false);
+                ui.set_codex_status_text(status.into());
+            });
+        })
+        .is_err()
+    {
+        ui.set_codex_checking(false);
+        ui.set_codex_status_text("无法启动本机 Codex 登录检查。".into());
+    }
+}
+
 impl Session {
     fn can_poll(&self, ui: &MainWindow) -> bool {
         self.active.is_none() && self.submit_after_draft.is_none() && ui.get_connected()
@@ -364,6 +405,7 @@ impl Session {
             return;
         }
         let command = match action {
+            Action::CodexLogin | Action::CodexStatus => return,
             Action::Connect => {
                 let url = ui.get_center_url().trim().to_owned();
                 let token = ui.get_center_token().trim().to_owned();

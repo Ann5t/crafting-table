@@ -12,7 +12,9 @@ mod windows {
     use std::fs::{self, File};
     use std::io;
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::ptr::{null, null_mut};
     use tempfile::NamedTempFile;
     use windows_sys::Win32::Foundation::LocalFree;
@@ -27,6 +29,60 @@ mod windows {
     use zeroize::Zeroize;
 
     impl Platform for DesktopPlatform {
+        fn supports_local_codex(&self) -> bool {
+            true
+        }
+
+        fn local_codex_status(&self, login: bool) -> Result<String, String> {
+            let worker = std::env::current_exe()
+                .map_err(|_| "无法定位本机工作台执行端。")?
+                .with_file_name("antou-worker.exe");
+            if !worker.is_file() {
+                return Err("本机安装缺少工作台执行端。".to_owned());
+            }
+            let command = |operation: &str| {
+                let mut run = Command::new(&worker);
+                run.creation_flags(0x08000000)
+                    .arg(operation)
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null());
+                run
+            };
+            let failed = if login {
+                !command("codex-login")
+                    .stdout(Stdio::null())
+                    .status()
+                    .map_err(|_| "无法启动官方 Codex 登录。")?
+                    .success()
+            } else {
+                false
+            };
+            let outcome = command("codex-status")
+                .output()
+                .map_err(|_| "无法检查本机 Codex 登录。")?;
+            #[derive(serde::Deserialize)]
+            struct Status {
+                login: String,
+                workspace_ready: bool,
+            }
+            let status: Status = serde_json::from_slice(&outcome.stdout)
+                .ok()
+                .filter(|_| outcome.status.success())
+                .ok_or("无法读取本机 Codex 登录状态。")?;
+            let text = match status.login.as_str() {
+                "chatgpt" if status.workspace_ready => {
+                    "本机 ChatGPT 已登录，已配置 Codex 工作目录。"
+                }
+                "chatgpt" => "本机 ChatGPT 已登录。请为执行端设置 ANTOU_CODEX_WORKSPACE。",
+                "signed_out" if failed => "ChatGPT 登录未完成。请在浏览器中完成授权后重新检查。",
+                "signed_out" => "本机 Codex 尚未登录 ChatGPT。",
+                "missing_cli" => "请先在本机安装官方 Codex CLI。",
+                "other" => "本机 Codex 使用其他授权。请在官方 Codex 中切换到 ChatGPT。",
+                _ => "无法检查本机 Codex 登录。请在官方 Codex 中核对状态。",
+            };
+            Ok(text.to_owned())
+        }
+
         fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
             let mut stored = match fs::read(local_path(record)?) {
                 Ok(value) => value,

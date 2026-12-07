@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -208,6 +208,9 @@ fn capabilities() -> Vec<&'static str> {
 const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
     antou-worker <配对文件> [--once]\n\
     antou-worker --capabilities\n\
+    antou-worker codex-status\n\
+    antou-worker codex-login [--device-auth]\n\
+    antou-worker codex-bind <工作目录> <会话编号>\n\
     antou-worker nexus-devices <Nexus 中心地址>\n\
     antou-worker --version";
 
@@ -220,6 +223,14 @@ fn main() -> Result<()> {
         }
         [op, url] if op == "nexus-devices" => {
             return nexus::inventory(url.to_str().context("地址须为文本")?);
+        }
+        [op] if op == "codex-status" => {
+            println!("{}", research::codex_status());
+            return Ok(());
+        }
+        [op] if op == "codex-login" => return research::codex_login(false),
+        [op, flow] if op == "codex-login" && flow == "--device-auth" => {
+            return research::codex_login(true);
         }
         [op, workspace, id] if op == "codex-bind" => {
             research::bind(Path::new(workspace), id.to_str().context("会话编号无效")?)?;
@@ -246,9 +257,15 @@ fn main() -> Result<()> {
     };
     let remote = NodeClient::connect(config)?;
     let (dir, _lock) = private_spool(config)?;
-    let caps = capabilities();
+    const CAPABILITY_REFRESH: Duration = Duration::from_secs(15);
+    let mut caps = capabilities();
+    let mut refresh = Instant::now() + CAPABILITY_REFRESH;
     let mut previous = String::new();
     loop {
+        if Instant::now() >= refresh {
+            caps = capabilities();
+            refresh = Instant::now() + CAPABILITY_REFRESH;
+        }
         let tick = cycle(&remote, &dir, &caps);
         if once {
             tick?;
