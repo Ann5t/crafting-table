@@ -14,7 +14,7 @@ const MAX_RESULT: u64 = 40 * 1024 * 1024;
 
 fn executable(tool: &str) -> PathBuf {
     let filename = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("ANTOU_POPPLER_BIN").map_or_else(
+    crate::setting_os("CRAFTING_TABLE_POPPLER_BIN").map_or_else(
         || PathBuf::from(&filename),
         |dir| Path::new(&dir).join(&filename),
     )

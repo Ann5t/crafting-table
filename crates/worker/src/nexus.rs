@@ -1,8 +1,7 @@
-use crate::net;
+use crate::{net, setting};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
     io::{self, Write},
     time::Duration,
 };
@@ -31,7 +30,8 @@ struct LegacyDevice {
 /// Reads the Nexus 1.1.8 snapshot contract without copying chat, jobs or credentials.
 pub fn inventory(base: &str) -> Result<()> {
     let base = net::endpoint(base)?;
-    let token = env::var("ANTOU_NEXUS_TOKEN").context("请在当前进程设置 ANTOU_NEXUS_TOKEN")?;
+    let token = setting("CRAFTING_TABLE_NEXUS_TOKEN")
+        .context("请在当前进程设置 CRAFTING_TABLE_NEXUS_TOKEN")?;
     ensure!(!token.trim().is_empty(), "需要 Nexus 读取凭据");
     let url = format!("{}/api/state", base.as_str().trim_end_matches('/'));
     let client = net::client(Duration::from_secs(15), None)?;

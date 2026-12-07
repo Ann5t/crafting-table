@@ -29,12 +29,12 @@ BOOT = """
 import operations, os, runpy, sys, time
 from pathlib import Path
 for name, (_, key) in tuple(operations.ENDPOINTS.items()):
-    operations.ENDPOINTS[name] = (os.environ['ANTOU_TEST_ENDPOINT'], key)
+    operations.ENDPOINTS[name] = (os.environ['CRAFTING_TABLE_TEST_ENDPOINT'], key)
 real_execute = operations.execute
 def controlled_execute(job):
     if job['prompt'] == '手机提交的两页 PDF':
         deadline = time.monotonic() + 25
-        while not Path(os.environ['ANTOU_TEST_BROWSER_CLOSED']).exists():
+        while not Path(os.environ['CRAFTING_TABLE_TEST_BROWSER_CLOSED']).exists():
             if time.monotonic() >= deadline:
                 raise TimeoutError('浏览器未关闭')
             time.sleep(0.1)
@@ -118,10 +118,11 @@ def run(temp, args, stack):
         sock.bind(("127.0.0.1",0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
-    base_env = {k:v for k,v in os.environ.items() if not k.upper().startswith("ANTOU_")}
+    base_env = {k:v for k,v in os.environ.items() if not k.upper().startswith(("CRAFTING_TABLE_", "ANTOU_"))}
     closed_flag = temp / "browser-closed"
-    base_env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", NO_PROXY="*", ANTOU_TEST_BROWSER_CLOSED=str(closed_flag),
-                    ANTOU_TEST_ENDPOINT=f"http://127.0.0.1:{provider.server_port}/test")
+    base_env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", NO_PROXY="*",
+                    CRAFTING_TABLE_TEST_BROWSER_CLOSED=str(closed_flag),
+                    CRAFTING_TABLE_TEST_ENDPOINT=f"http://127.0.0.1:{provider.server_port}/test")
     state_dir = temp / "state"
     key_path = state_dir / "owner.key"
     device_file = temp / "test-node.device.json"
@@ -134,7 +135,7 @@ def run(temp, args, stack):
         return proc
 
     def start_center():
-        return launch("center",["server.py","--data",state_dir,"start","--port",port], ANTOU_MINIMAX_KEY="fixture-center")
+        return launch("center",["server.py","--data",state_dir,"start","--port",port], CRAFTING_TABLE_MINIMAX_KEY="fixture-center")
 
     center = start_center()
     until(key_path.is_file)
@@ -194,7 +195,7 @@ def run(temp, args, stack):
     rejected(401,lambda: call(url,"/api/state",paired))
     pinned = post(job("pdf","在指定设备转换","test-node",**pdf))
     assert row(pinned)["status"] == "queued"
-    launch("device",["runner.py",device_file],ANTOU_MINIMAX_KEY="fixture-node",ANTOU_DEEPSEEK_KEY="fixture-node")
+    launch("device",["runner.py",device_file],CRAFTING_TABLE_MINIMAX_KEY="fixture-node",CRAFTING_TABLE_DEEPSEEK_KEY="fixture-node")
     node_pdf = completed(pinned)
     assert node_pdf["target"] == "test-node" and png_files(node_pdf) == originals
     print("通过：离线指定设备上线后领取 PDF，独立执行、回传成果。",flush=True)

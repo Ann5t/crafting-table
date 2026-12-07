@@ -254,84 +254,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
-name = "antou-app"
-version = "0.2.1"
-dependencies = [
- "base64 0.22.1",
- "png",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "slint",
- "slint-build",
- "tempfile",
- "tokio",
- "uuid",
- "windows-sys 0.61.2",
- "winresource",
- "zeroize",
-]
-
-[[package]]
-name = "antou-center"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "encoding_rs",
- "futures-util",
- "getrandom 0.4.3",
- "lopdf",
- "percent-encoding",
- "ring",
- "roxmltree",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "tokio",
- "tokio-util",
- "ureq",
- "url",
- "uuid",
- "windows-sys 0.61.2",
- "zeroize",
- "zip",
-]
-
-[[package]]
-name = "antou-mobile-platform"
-version = "0.2.1"
-dependencies = [
- "antou-app",
- "jni 0.22.4",
- "slint",
- "tempfile",
- "zeroize",
-]
-
-[[package]]
-name = "antou-worker"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "ureq",
- "url",
- "uuid",
- "zeroize",
- "zip",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1117,6 +1039,84 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crafting-table-app"
+version = "0.2.2"
+dependencies = [
+ "base64 0.22.1",
+ "png",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "slint",
+ "slint-build",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winresource",
+ "zeroize",
+]
+
+[[package]]
+name = "crafting-table-center"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "encoding_rs",
+ "futures-util",
+ "getrandom 0.4.3",
+ "lopdf",
+ "percent-encoding",
+ "ring",
+ "roxmltree",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "ureq",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
+ "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "crafting-table-mobile-platform"
+version = "0.2.2"
+dependencies = [
+ "crafting-table-app",
+ "jni 0.22.4",
+ "slint",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "crafting-table-worker"
+version = "0.2.2"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "ureq",
+ "url",
+ "uuid",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]

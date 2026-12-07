@@ -14,10 +14,12 @@ TARGETS = {"x86_64-unknown-linux-gnu": 62, "aarch64-unknown-linux-gnu": 183}
 
 def package(target, machine, version, target_dir, output):
     name = f"crafting-table-{version}-{target}"
-    binaries = [target_dir / target / "release" / binary for binary in ("antou-center", "antou-worker")]
+    binaries = [target_dir / target / "release" / binary
+                for binary in ("crafting-table-center", "crafting-table-worker")]
     executables = [*binaries, HERE / "install-server.sh"]
-    files = [*executables, HERE / "INSTALL.md", HERE / "antou-center.service",
-             HERE / "antou-worker.service", HERE.parent / "backup_center.py"]
+    files = [*executables, HERE / "install_server.py", HERE / "INSTALL.md",
+             HERE / "crafting-table-center.service", HERE / "crafting-table-worker.service",
+             HERE.parent / "backup_center.py"]
     for binary in binaries:
         with binary.open("rb") as stream:
             header = stream.read(20)

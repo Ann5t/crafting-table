@@ -36,7 +36,7 @@ mod windows {
         fn local_codex_status(&self, login: bool) -> Result<String, String> {
             let worker = std::env::current_exe()
                 .map_err(|_| "无法定位本机工作台执行端。")?
-                .with_file_name("antou-worker.exe");
+                .with_file_name("crafting-table-worker.exe");
             if !worker.is_file() {
                 return Err("本机安装缺少工作台执行端。".to_owned());
             }
@@ -73,7 +73,7 @@ mod windows {
                 "chatgpt" if status.workspace_ready => {
                     "本机 ChatGPT 已登录，已配置 Codex 工作目录。"
                 }
-                "chatgpt" => "本机 ChatGPT 已登录。请为执行端设置 ANTOU_CODEX_WORKSPACE。",
+                "chatgpt" => "本机 ChatGPT 已登录。请为执行端设置 CRAFTING_TABLE_CODEX_WORKSPACE。",
                 "signed_out" if failed => "ChatGPT 登录未完成。请在浏览器中完成授权后重新检查。",
                 "signed_out" => "本机 Codex 尚未登录 ChatGPT。",
                 "missing_cli" => "请先在本机安装官方 Codex CLI。",
@@ -84,27 +84,22 @@ mod windows {
         }
 
         fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-            let mut stored = match fs::read(local_path(record)?) {
-                Ok(value) => value,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(_) => return Err("无法读取本机保存的数据。".to_owned()),
-            };
-            protect(&mut stored, false).map(Some)
+            let base = local_app_data()?;
+            let filename = format!("{}.dpapi", record.name());
+            let current = base.join("Crafting Table").join(&filename);
+            let previous = base.join("Antou").join(filename);
+            load_protected_record(&current, &previous)
         }
 
         fn store_local(&self, record: LocalRecord, payload: &[u8]) -> Result<(), String> {
-            let path = local_path(record)?;
+            let path = local_app_data()?
+                .join("Crafting Table")
+                .join(format!("{}.dpapi", record.name()));
             let mut plain = Zeroizing::new(payload.to_vec());
             let protected = protect(&mut plain, true)?;
-            let parent = path.parent().ok_or("本机设置目录未找到。")?;
-            fs::create_dir_all(parent).map_err(|_| "无法创建本机设置目录。")?;
-            let mut pending =
-                NamedTempFile::new_in(parent).map_err(|_| "无法准备本机数据文件。")?;
-            pending
-                .write_all(&protected)
-                .and_then(|_| pending.as_file().sync_all())
-                .map_err(|_| "无法写入本机数据。")?;
-            pending.persist(path).map_err(|_| "无法更新本机数据。")?;
+            stage_record(&path, &protected)?
+                .persist(path)
+                .map_err(|_| "无法更新本机数据。")?;
             Ok(())
         }
 
@@ -137,14 +132,52 @@ mod windows {
         }
     }
 
-    fn local_path(record: LocalRecord) -> Result<PathBuf, String> {
+    fn local_app_data() -> Result<PathBuf, String> {
         std::env::var_os("LOCALAPPDATA")
-            .map(|path| {
-                PathBuf::from(path)
-                    .join("Antou")
-                    .join(format!("{}.dpapi", record.name()))
-            })
+            .map(PathBuf::from)
             .ok_or_else(|| "Windows 本机数据目录未找到。".to_owned())
+    }
+
+    fn read_record(path: &Path) -> Result<Option<Vec<u8>>, String> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("无法读取本机保存的数据。".to_owned()),
+        }
+    }
+
+    fn stage_record(path: &Path, protected: &[u8]) -> Result<NamedTempFile, String> {
+        let parent = path.parent().ok_or("本机设置目录未找到。")?;
+        fs::create_dir_all(parent).map_err(|_| "无法创建本机设置目录。")?;
+        let mut pending = NamedTempFile::new_in(parent).map_err(|_| "无法准备本机数据文件。")?;
+        pending
+            .write_all(protected)
+            .and_then(|_| pending.as_file().sync_all())
+            .map_err(|_| "无法写入本机数据。")?;
+        Ok(pending)
+    }
+
+    fn load_protected_record(
+        current: &Path,
+        previous: &Path,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        if let Some(mut bytes) = read_record(current)? {
+            return protect(&mut bytes, false).map(Some);
+        }
+        let Some(mut bytes) = read_record(previous)? else {
+            return Ok(None);
+        };
+        // Validate the old DPAPI record first. A newer write must win the migration race.
+        let payload = protect(&mut bytes, false)?;
+        match stage_record(current, &bytes)?.persist_noclobber(current) {
+            Ok(_) => Ok(Some(payload)),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                read_record(current)?
+                    .map(|mut data| protect(&mut data, false))
+                    .transpose()
+            }
+            Err(_) => Err("无法迁移旧版工作台数据。".to_owned()),
+        }
     }
 
     fn protect(input: &mut [u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>, String> {
@@ -278,6 +311,33 @@ mod windows {
                     .map_err(|failure| failure.error)?;
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn protected_record_migration_preserves_source_and_prefers_current_data() {
+            let temp = tempfile::tempdir().unwrap();
+            let previous = temp.path().join("previous.dpapi");
+            let current = temp.path().join("new").join("current.dpapi");
+            let mut original_payload = *b"previous";
+            let original = protect(&mut original_payload, true).unwrap();
+            fs::write(&previous, &*original).unwrap();
+
+            let migrated = load_protected_record(&current, &previous).unwrap().unwrap();
+            assert_eq!(migrated.as_slice(), b"previous");
+            assert_eq!(fs::read(&current).unwrap(), *original);
+            assert_eq!(fs::read(&previous).unwrap(), *original);
+
+            let mut replacement_payload = *b"current";
+            let replacement = protect(&mut replacement_payload, true).unwrap();
+            fs::write(&current, &*replacement).unwrap();
+            let loaded = load_protected_record(&current, &previous).unwrap().unwrap();
+            assert_eq!(loaded.as_slice(), b"current");
+            assert_eq!(fs::read(&previous).unwrap(), *original);
         }
     }
 }

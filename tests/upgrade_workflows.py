@@ -1,14 +1,36 @@
-"""Verify an in-place Rust center upgrade, using exact 0.2.0 binaries and data."""
+"""Verify an in-place upgrade from a previous Rust release."""
 import argparse
 import base64
 import hashlib
-import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
 import subprocess
+import tarfile
 import tempfile
 from uuid import uuid4
 
-from native_e2e import HIDDEN, ROOT, api, free_port, stop, until
+from native_e2e import (
+    CENTER_BIN, HIDDEN, ROOT, WORKER_BIN, api, fixture_environment, free_port, healthy, stop, until,
+)
+
+
+def old_binaries(package, folder):
+    binaries = []
+    with tarfile.open(package, "r:*") as archive:
+        for role in ("center", "worker"):
+            names = {f"antou-{role}", f"crafting-table-{role}"}
+            matches = [
+                item for item in archive.getmembers()
+                if item.isfile() and PurePosixPath(item.name).name in names
+            ]
+            if len(matches) != 1:
+                raise ValueError(f"{package.name} must contain exactly one {role} executable")
+            target = folder / PurePosixPath(matches[0].name).name
+            with archive.extractfile(matches[0]) as source, target.open("xb") as binary:
+                shutil.copyfileobj(source, binary)
+            target.chmod(0o700)
+            binaries.append(target)
+    return binaries
 
 
 def probe(old_center, old_worker, new_center, new_worker):
@@ -18,9 +40,10 @@ def probe(old_center, old_worker, new_center, new_worker):
         node = root / "worker.json"
         port = free_port()
         url = f"http://127.0.0.1:{port}"
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTOU_", "NEXUS_"))}
-        if "ANTOU_POPPLER_BIN" in os.environ:
-            env["ANTOU_POPPLER_BIN"] = os.environ["ANTOU_POPPLER_BIN"]
+        env = fixture_environment()
+        if "CRAFTING_TABLE_POPPLER_BIN" in env:
+            env["ANTOU_POPPLER_BIN"] = env.pop("CRAFTING_TABLE_POPPLER_BIN")
+        legacy_health = {"service": "antou", "protocol": 1, "ok": True}
         procs = []
 
         def start(*args):
@@ -29,16 +52,19 @@ def probe(old_center, old_worker, new_center, new_worker):
             procs.append(proc)
             return proc
 
-        def center(binary):
+        def center(binary, *, legacy=False):
             proc = start(binary, "--data", state, "serve", "--port", str(port))
-            until(lambda: api(url, "/api/v1/health")["ok"])
+            if legacy:
+                until(lambda: api(url, "/api/v1/health") == legacy_health)
+            else:
+                until(lambda: healthy(url))
             return proc
 
         def blob(data):
             return base64.b64encode(data).decode()
 
         try:
-            previous = center(old_center)
+            previous = center(old_center, legacy=True)
             owner = (state / "owner.key").read_text().strip()
             subprocess.run([old_center, "--data", state, "pair", "center", "--out", node, "--server", url],
                            cwd=root, env=env, stdout=subprocess.DEVNULL, check=True, timeout=15,
@@ -82,6 +108,7 @@ def probe(old_center, old_worker, new_center, new_worker):
             before = request("/api/state")
             stop(previous)
             center(new_center)
+            assert api(url, "/api/v1/health") == legacy_health
             update = request("/api/state?cursor=" + before["cursor"])
             after = ({**before, **update["patch"], "cursor":update["cursor"]}
                      if "patch" in update else update)
@@ -106,8 +133,11 @@ def probe(old_center, old_worker, new_center, new_worker):
                                       "prompt":"把这份 PDF 逐页转成 PNG",
                                       "attachment":{"name":"sample.pdf","data":blob(pdf)}})
                 assert complete(job)["pages"] == 2
-            print("PASS overwrite upgrade: owner access, project, permissions, both material revisions, old PDF and ZIP, "
-                  "encrypted grants and unchanged device pairing; both worker versions process the unified attachment")
+            print(
+                "PASS overwrite upgrade: both health endpoints, owner access, project, permissions, "
+                "material revisions, old PDF and ZIP, encrypted grants and unchanged device pairing; "
+                "both worker versions process the unified attachment"
+            )
         finally:
             for proc in reversed(procs):
                 stop(proc)
@@ -115,7 +145,19 @@ def probe(old_center, old_worker, new_center, new_worker):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("old-center", "old-worker", "center", "worker"):
-        parser.add_argument("--" + flag, type=Path, required=True)
+    parser.add_argument("--old-package", type=Path, help="Linux tar archive of a previous release")
+    parser.add_argument("--old-center", type=Path)
+    parser.add_argument("--old-worker", type=Path)
+    parser.add_argument("--center", type=Path, default=CENTER_BIN)
+    parser.add_argument("--worker", type=Path, default=WORKER_BIN)
     args = parser.parse_args()
-    probe(*(str(path.resolve(strict=True)) for path in (args.old_center, args.old_worker, args.center, args.worker)))
+    new = [path.resolve(strict=True) for path in (args.center, args.worker)]
+    if args.old_package:
+        if args.old_center or args.old_worker:
+            parser.error("use --old-package or the two --old binary paths")
+        with tempfile.TemporaryDirectory(prefix="crafting-legacy-release-") as folder:
+            probe(*old_binaries(args.old_package.resolve(strict=True), Path(folder)), *new)
+    elif args.old_center and args.old_worker:
+        probe(args.old_center.resolve(strict=True), args.old_worker.resolve(strict=True), *new)
+    else:
+        parser.error("provide --old-package or both --old-center and --old-worker")

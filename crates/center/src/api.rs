@@ -152,7 +152,9 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), device_required));
 
     Router::new()
-        .route("/api/v1/health", get(health))
+        .route("/api/health", get(|| async { health("crafting-table") }))
+        // Older clients validate this marker before they use the API.
+        .route("/api/v1/health", get(|| async { health("antou") }))
         .merge(owner_routes)
         .merge(node_routes)
         .fallback(|| async { Problem::missing("未找到此资源。") })
@@ -160,8 +162,8 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         .with_state(app)
 }
 
-async fn health() -> Json<Value> {
-    Json(json!({"service":"antou","protocol":1,"ok":true}))
+fn health(service: &str) -> Json<Value> {
+    Json(json!({"service":service,"protocol":1,"ok":true}))
 }
 
 async fn response_headers(req: Request, next: Next) -> Response {

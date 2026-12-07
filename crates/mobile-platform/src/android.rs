@@ -1,6 +1,6 @@
 //! JNI bridge between the shared app and Android's document and credential APIs.
 
-use antou_app::{InputFile, LocalRecord, Platform};
+use crafting_table_app::{InputFile, LocalRecord, Platform};
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::refs::Global;
@@ -176,7 +176,7 @@ fn take_request(ticket: i64) -> Option<PendingDocument> {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_antou_desk_AntouActivity_documentResult<'caller>(
+extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentResult<'caller>(
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     ticket: jlong,
@@ -219,6 +219,6 @@ fn android_main(app: AndroidApp) {
 fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     let platform = AndroidPlatform::new(&app)?;
     slint::android::init(app)?;
-    antou_app::run(Arc::new(platform))?;
+    crafting_table_app::run(Arc::new(platform))?;
     Ok(())
 }

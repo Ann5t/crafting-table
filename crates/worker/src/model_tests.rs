@@ -98,9 +98,10 @@ impl Drop for Running {
 }
 
 #[test]
-#[ignore = "set ANTOU_INTEGRATION_CENTER to the built antou-center executable"]
+#[ignore = "set CRAFTING_TABLE_INTEGRATION_CENTER to the built crafting-table-center executable"]
 fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
-    let binary = env::var_os("ANTOU_INTEGRATION_CENTER").context("缺少中心测试程序路径")?;
+    let binary =
+        crate::setting_os("CRAFTING_TABLE_INTEGRATION_CENTER").context("缺少中心测试程序路径")?;
     let folder = tempfile::tempdir()?;
     let pairing = folder.path().join("paired.device.json");
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -128,7 +129,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
     let client = net::client(Duration::from_secs(5), None)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while client
-        .get(&format!("{center_url}/api/v1/health"))
+        .get(&format!("{center_url}/api/health"))
         .call()
         .is_err()
     {

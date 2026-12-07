@@ -28,10 +28,10 @@ const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8765;
 const DEFAULT_URL: &str = "http://127.0.0.1:8765";
 const USAGE: &str = "工作台中心（Crafting Table Center）\n\n\
-    antou-center [--data PATH] serve [--bind IP] [--port PORT]\n\
-    antou-center [--data PATH] pair DEVICE --out PATH [--server URL]\n\
-    antou-center [--data PATH] revoke DEVICE\n\
-    antou-center --version";
+    crafting-table-center [--data PATH] serve [--bind IP] [--port PORT]\n\
+    crafting-table-center [--data PATH] pair DEVICE --out PATH [--server URL]\n\
+    crafting-table-center [--data PATH] revoke DEVICE\n\
+    crafting-table-center --version";
 
 enum Command {
     Serve {

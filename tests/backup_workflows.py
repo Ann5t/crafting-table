@@ -11,7 +11,7 @@ import tempfile
 from uuid import uuid4
 from zipfile import ZipFile
 
-from native_e2e import HIDDEN, ROOT, api, free_port, stop, until
+from native_e2e import CENTER_BIN, HIDDEN, ROOT, api, free_port, healthy, stop, until
 
 
 def check(center):
@@ -26,7 +26,7 @@ def check(center):
                                     cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, creationflags=HIDDEN)
             stack.callback(stop, proc)
-            until(lambda: api(url, "/api/v1/health")["ok"])
+            until(lambda: healthy(url))
             key = (data / "owner.key").read_text(encoding="utf-8").strip()
             return lambda route, payload=None, *, raw=False: api(url, route, key, payload, raw)
 
@@ -76,5 +76,5 @@ def check(center):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--center", type=Path, required=True)
+    parser.add_argument("--center", type=Path, default=CENTER_BIN)
     check(parser.parse_args().center.resolve())

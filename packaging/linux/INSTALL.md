@@ -1,8 +1,8 @@
 # Linux 上的工作台（Crafting Table）
 
-`crafting-table-<版本>-<目标>.tar.gz` 包含工作台中心和执行端。用于安装和运维的稳定标识包括 `antou-center`、`antou-worker`、同名 systemd 服务、`antou` 服务账号，以及健康接口中的 `service: antou`。
+`crafting-table-<版本>-<目标>.tar.gz` 包含 `crafting-table-center` 和 `crafting-table-worker`、同名 systemd 服务以及备份和安装工具。服务使用 `crafting-table` 账号和组，数据存放在 `/var/lib/crafting-table`。
 
-运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。以下步骤适用于使用 systemd 的 Linux。执行 PDF 任务的机器需安装 `pdfinfo` 与 `pdftoppm`，Debian 和 Ubuntu 可用 `sudo apt install poppler-utils`。运行 `antou-worker --capabilities` 可查看当前进程的执行能力。
+运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。安装需要 systemd 和 Python 3.8 或更高版本。执行 PDF 任务的机器需安装 `pdfinfo` 与 `pdftoppm`，Debian 和 Ubuntu 可用 `sudo apt install poppler-utils`。运行 `crafting-table-worker --capabilities` 可查看当前进程的执行能力。
 
 ## 安装或升级中心
 
@@ -14,7 +14,9 @@ sudo ./install-server.sh
 sudo ./install-server.sh --with-worker
 ```
 
-升级在新包的解压目录运行同一命令。安装器沿用 `/var/lib/antou` 中的数据库、原件、`owner.key` 和现有配对文件，保留 `/etc/antou/worker.env` 及 systemd drop-in。已配置同机执行端的部署会一起更新。重复运行同一安装包时，已启用且正在运行的服务继续工作。二进制或基础 unit 有变化时，安装器更新并重启对应服务。
+从 0.2.1 或更早版本升级时，先让执行端完成正在运行的任务，然后在新版解压目录运行相同命令。安装器停止旧服务，将 `/var/lib/antou` 中的数据库、原件、`owner.key`、设备配对和本地回执复制到新目录。已有的 `/etc/antou/worker.env` 会以 root 私有权限复制到 `/etc/crafting-table/worker.env`。如果已设置新版环境文件，会沿用该文件。旧服务的自定义 systemd drop-in 留在旧路径，可按新版 unit 名称和路径逐项核对后迁移。
+
+新服务通过检查后，安装器停用旧开机启动项。失败时安装器还原原有服务。迁移失败后已生成的新状态如存在，会留在安装器输出的 root 私有目录供排查。旧数据目录和原单位文件作为回退依据。已迁移的中心直接用新版包重复安装即可。已配置的同机执行端会一起更新。
 
 工作台中心的本机地址为 `http://127.0.0.1:8765`。安装器启动并校验健康接口。远程连接使用部署者配置的公网 HTTPS 入口。
 
@@ -54,13 +56,13 @@ https://203.0.113.10 {
 
 已有受客户端信任且覆盖该地址的证书链和私钥时，可以在站点内用 `tls <证书链路径> <私钥路径>` 加载，并安排续期后重新加载 Caddy。迁移期间如已有其他入口占用 443，先确认监听地址，再用 `bind` 将新入口限定在接收公网流量的本机地址。[Caddy 证书配置](https://caddyserver.com/docs/caddyfile/directives/tls) · [Caddy 监听地址](https://caddyserver.com/docs/caddyfile/directives/bind)
 
-从服务器之外的设备访问健康接口，用自己的地址替换示例。证书校验应通过，响应应包含 `"service":"antou"` 和 `"ok":true`。
+从服务器之外的设备访问健康接口，用自己的地址替换示例。证书校验应通过，响应应包含 `"service":"crafting-table"` 和 `"ok":true`。
 
 ```sh
-curl -fsS https://worktable.example.com/api/v1/health
+curl -fsS https://worktable.example.com/api/health
 ```
 
-Windows 和 Android 客户端首次打开时填入完整 HTTPS 地址，再用服务器 `/var/lib/antou/owner.key` 中的管理凭据登录。切换现有入口时，先确认公网地址能登录，再从客户端设置更新中心地址。远程执行端只需更新现有配对文件中的 `server` 字段并重启执行端。
+Windows 和 Android 客户端首次打开时填入完整 HTTPS 地址，再用服务器 `/var/lib/crafting-table/owner.key` 中的管理凭据登录。切换现有入口时，先确认公网地址能登录，再从客户端设置更新中心地址。远程执行端按下文迁移。
 
 ## 转图和备份
 
@@ -69,32 +71,31 @@ Windows 和 Android 客户端首次打开时填入完整 HTTPS 地址，再用�
 使用 Python 3.11 或更新版本运行随包安装的备份工具。备份含中心登录凭据和完整项目数据，应存入当前用户或管理员的私有目录。
 
 ```sh
-sudo python3 /usr/local/bin/antou-backup.py backup /var/lib/antou /root/antou-backup.zip
-sudo python3 /usr/local/bin/antou-backup.py restore /root/antou-backup.zip /var/lib/antou-restored
-sudo chown -R antou:antou /var/lib/antou-restored
+sudo python3 /usr/local/bin/crafting-table-backup.py backup /var/lib/crafting-table /root/crafting-table-backup.zip
+sudo python3 /usr/local/bin/crafting-table-backup.py restore /root/crafting-table-backup.zip /var/lib/crafting-table-restored
+sudo chown -R crafting-table:crafting-table /var/lib/crafting-table-restored
 ```
 
 还原工具校验数据库和每份原件的摘要。用还原目录启动独立的测试中心，核对旧项目和登录后再切换服务的数据目录。
 
 ## 独立执行端
 
-为独立的树莓派或 Windows 执行端在中心机器上生成专属配对文件。将示例中的 HTTPS 地址换成实际的公网中心地址。只把这份设备文件交给对应设备。
+首次接入独立设备时，在中心机器上为它生成专属配对文件。将示例中的 HTTPS 地址换成实际的公网中心地址。只把这份设备文件交给对应设备。
 
 ```sh
-sudo -u antou /usr/local/bin/antou-center --data /var/lib/antou pair pi4 --server https://worktable.example.com --out /var/lib/antou/pi4.device.json
+sudo -u crafting-table /usr/local/bin/crafting-table-center --data /var/lib/crafting-table pair pi4 --server https://worktable.example.com --out /var/lib/crafting-table/pi4.device.json
 ```
 
-在板上，把收到的配对文件存为 `/var/lib/antou/node.device.json`，所有者为 `antou` 且权限为 `0600`。只安装并启动 `antou-worker.service`。如需启用 AI 连接，在执行节点的 `/etc/antou/worker.env` 中设置 `ANTOU_DEEPSEEK_KEY` 或 `ANTOU_MINIMAX_KEY`，并限制该文件的访问权限。显式应用代理可配置 `ANTOU_OUTBOUND_PROXY`。这些配置在执行节点生效。
+在板上解压 Linux 服务包，再用收到的设备文件安装独立执行端。
 
 ```sh
-getent group antou >/dev/null || sudo groupadd --system antou
-getent passwd antou >/dev/null || sudo useradd --system --gid antou --home-dir /var/lib/antou --shell /usr/sbin/nologin antou
-sudo install -d -m 700 -o antou -g antou /var/lib/antou
-sudo install -m 755 antou-worker /usr/local/bin/
-sudo install -m 600 -o antou -g antou pi4.device.json /var/lib/antou/node.device.json
-sudo install -m 644 antou-worker.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now antou-worker
+sudo ./install-server.sh --worker-only --device-config ./pi4.device.json
 ```
 
-升级已安装的执行端时，从新包复制 `antou-worker`，然后运行 `sudo systemctl restart antou-worker`。继续使用设备原有的 `node.device.json` 和执行端环境文件。撤销一台设备时，从中心所在机器运行 `antou-center --data /var/lib/antou revoke pi4`。任务和已回存的项目资料保留在中心。
+升级已使用 systemd 的独立执行端时，只需在新版解压目录运行 `sudo ./install-server.sh --worker-only`。需要同时切换公网入口时加上 `--server`，安装器更新配对地址并保留设备 ID 和凭据。此前通过终端手动启动的旧执行端，先退出旧进程，再以原先使用的配对文件执行首次安装命令。
+
+```sh
+sudo ./install-server.sh --worker-only --server https://worktable.example.com
+```
+
+通过 `systemctl is-active crafting-table-worker` 查看服务是否启动，再到工作台的设备列表核对原设备已上线。配对文件 `/var/lib/crafting-table/node.device.json` 的权限是 `0600`。编辑仅 root 可读的 `/etc/crafting-table/worker.env`，用 `CRAFTING_TABLE_DEEPSEEK_KEY`、`CRAFTING_TABLE_MINIMAX_KEY` 和 `CRAFTING_TABLE_OUTBOUND_PROXY` 配置模型密钥和显式代理。旧环境文件中的 `ANTOU_` 变量仍可识别。撤销设备时，从中心运行 `crafting-table-center --data /var/lib/crafting-table revoke pi4`。已回存的项目资料保留在中心。

@@ -97,7 +97,7 @@ impl Drafts {
         let (wake, pending) = mpsc::sync_channel::<WriteRequest>(1);
         let (result, results) = mpsc::channel();
         let thread = thread::Builder::new()
-            .name("antou-drafts".into())
+            .name("crafting-table-drafts".into())
             .spawn(move || {
                 let loaded = platform.load_local(LocalRecord::Drafts).and_then(|stored| {
                     stored.map_or_else(

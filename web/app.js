@@ -1,14 +1,23 @@
 "use strict";
 const el = id => document.getElementById(id);
+for (const key of ["key", "chat", "project", "project-tab"]) {
+  const previous = "antou-" + key;
+  const next = "crafting-table-" + key;
+  const value = sessionStorage.getItem(previous);
+  if (value !== null) {
+    if (sessionStorage.getItem(next) === null) sessionStorage.setItem(next, value);
+    sessionStorage.removeItem(previous);
+  }
+}
 const fragment = new URLSearchParams(location.hash.slice(1));
 if (fragment.has("key")) {
-  sessionStorage.setItem("antou-key", fragment.get("key"));
+  sessionStorage.setItem("crafting-table-key", fragment.get("key"));
   history.replaceState(null, "", location.pathname);
 }
-let token = sessionStorage.getItem("antou-key") || "";
-let active = sessionStorage.getItem("antou-chat") || "";
-let project = sessionStorage.getItem("antou-project") || "";
-let projectTab = sessionStorage.getItem("antou-project-tab") || "chat";
+let token = sessionStorage.getItem("crafting-table-key") || "";
+let active = sessionStorage.getItem("crafting-table-chat") || "";
+let project = sessionStorage.getItem("crafting-table-project") || "";
+let projectTab = sessionStorage.getItem("crafting-table-project-tab") || "chat";
 let showTrash = false;
 let state, shown = "", previewUrls = [], pending, polling = false;
 const names = {deepseek:"DeepSeek", minimax:"MiniMax"};
@@ -54,8 +63,8 @@ function replaceOptions(select, options) {
 }
 function setActive(id) {
   active = id; shown = "";
-  projectTab = "chat"; sessionStorage.setItem("antou-project-tab",projectTab);
-  sessionStorage.setItem("antou-chat",id);
+  projectTab = "chat"; sessionStorage.setItem("crafting-table-project-tab",projectTab);
+  sessionStorage.setItem("crafting-table-chat",id);
   el("prompt").value = "";
   el("file").value = "";
   el("target").value = "auto";
@@ -83,10 +92,10 @@ function safeClick(button, action) {
 }
 function materialPath(p) { return "/api/projects/" + p + "/materials"; }
 function selectProject(id) {
-  project=id; showTrash=false; sessionStorage.setItem("antou-project",id); setActive("");
+  project=id; showTrash=false; sessionStorage.setItem("crafting-table-project",id); setActive("");
 }
 function changeTab(tab) {
-  projectTab=tab; sessionStorage.setItem("antou-project-tab",tab); render();
+  projectTab=tab; sessionStorage.setItem("crafting-table-project-tab",tab); render();
 }
 function askName(title, current, limit) {
   const d=el("name-dialog"), input=el("item-name");
@@ -242,14 +251,14 @@ async function refresh() {
 }
 el("credentials").onsubmit=async event=>{
   event.preventDefault(); token=el("key").value.trim();
-  try {await refresh(); sessionStorage.setItem("antou-key",token); el("key").value=""; note("");}
+  try {await refresh(); sessionStorage.setItem("crafting-table-key",token); el("key").value=""; note("");}
   catch(error){note(error.message);}
 };
 el("logout").onclick=()=>{
   token=""; state=undefined; active=""; project=""; projectTab="chat"; showTrash=false; pending=null; shown="";
-  sessionStorage.removeItem("antou-project"); sessionStorage.removeItem("antou-project-tab");
+  sessionStorage.removeItem("crafting-table-project"); sessionStorage.removeItem("crafting-table-project-tab");
   el("material-list").replaceChildren(); delete el("material-list").dataset.key;
-  sessionStorage.removeItem("antou-key"); sessionStorage.removeItem("antou-chat");
+  sessionStorage.removeItem("crafting-table-key"); sessionStorage.removeItem("crafting-table-chat");
   el("timeline").replaceChildren(); el("recent").replaceChildren(); delete el("recent").dataset.key;
   for(const url of previewUrls) URL.revokeObjectURL(url); previewUrls=[];
   el("composer").reset(); fileState(); authenticated(false); note("");

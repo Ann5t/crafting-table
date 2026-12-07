@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
@@ -19,6 +20,17 @@ use std::{
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+fn setting_os(name: &str) -> Option<OsString> {
+    env::var_os(name).or_else(|| {
+        let suffix = name.strip_prefix("CRAFTING_TABLE_")?;
+        env::var_os(format!("ANTOU_{suffix}"))
+    })
+}
+
+fn setting(name: &str) -> Option<String> {
+    setting_os(name)?.into_string().ok()
+}
 
 #[derive(Deserialize)]
 struct Pairing {
@@ -206,13 +218,13 @@ fn capabilities() -> Vec<&'static str> {
 }
 
 const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
-    antou-worker <配对文件> [--once]\n\
-    antou-worker --capabilities\n\
-    antou-worker codex-status\n\
-    antou-worker codex-login [--device-auth]\n\
-    antou-worker codex-bind <工作目录> <会话编号>\n\
-    antou-worker nexus-devices <Nexus 中心地址>\n\
-    antou-worker --version";
+    crafting-table-worker <配对文件> [--once]\n\
+    crafting-table-worker --capabilities\n\
+    crafting-table-worker codex-status\n\
+    crafting-table-worker codex-login [--device-auth]\n\
+    crafting-table-worker codex-bind <工作目录> <会话编号>\n\
+    crafting-table-worker nexus-devices <Nexus 中心地址>\n\
+    crafting-table-worker --version";
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();

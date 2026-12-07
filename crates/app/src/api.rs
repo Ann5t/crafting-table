@@ -517,11 +517,17 @@ impl Connection {
             ok: bool,
         }
 
-        let response = self.request("GET", &["api", "v1", "health"])?.send()?;
+        let mut response = self.request("GET", &["api", "health"])?.send()?;
+        if response.status() == StatusCode::NOT_FOUND {
+            response = self.request("GET", &["api", "v1", "health"])?.send()?;
+        }
         match response.status() {
             StatusCode::OK => {
                 let health: Health = read_json(response)?;
-                if health.service != "antou" || health.protocol != 1 || !health.ok {
+                if !matches!(health.service.as_str(), "crafting-table" | "antou")
+                    || health.protocol != 1
+                    || !health.ok
+                {
                     return Err("中心的协议版本与此应用不兼容。".into());
                 }
             }
@@ -958,7 +964,7 @@ mod tests {
             "http://127.0.0.1:8765",
             "http://[::1]:8765",
             "http://[::ffff:127.0.0.1]:8765",
-            "https://sync.example.com/antou",
+            "https://sync.example.com/worktable",
             "https://203.0.113.10:8443",
             "https://[2001:db8::10]",
             "https://192.168.1.2",

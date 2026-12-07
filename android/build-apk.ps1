@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][string]$WorkDirectory,
     [Parameter(Mandatory)][string]$Keystore,
     [ValidateSet('arm64-v8a', 'x86_64')][string]$Abi = 'arm64-v8a',
-    [string]$KeyAlias = 'antou',
+    [string]$KeyAlias,
     [string]$OutputDirectory
 )
 
@@ -21,9 +21,28 @@ $manifestXml = [xml](Get-Content -Raw -LiteralPath $manifest)
 $namespace = 'http://schemas.android.com/apk/res/android'
 $minApi = $manifestXml.manifest.'uses-sdk'.GetAttribute('minSdkVersion', $namespace)
 $version = $manifestXml.manifest.GetAttribute('versionName', $namespace)
+$versionCode = $manifestXml.manifest.GetAttribute('versionCode', $namespace)
+$applicationId = $manifestXml.manifest.GetAttribute('package')
+$activity = $manifestXml.manifest.application.activity.GetAttribute('name', $namespace)
+if ($activity.StartsWith('.')) {
+    $activity = $applicationId + $activity
+}
+$nativeLibrary = 'libcrafting_table_mobile_platform.so'
 
-if (!$env:ANTOU_ANDROID_KEYSTORE_PASSWORD) {
-    throw 'Set ANTOU_ANDROID_KEYSTORE_PASSWORD to the password for the selected keystore.'
+$keystorePasswordEnv = if ($env:CRAFTING_TABLE_ANDROID_KEYSTORE_PASSWORD) {
+    'CRAFTING_TABLE_ANDROID_KEYSTORE_PASSWORD'
+} elseif ($env:ANTOU_ANDROID_KEYSTORE_PASSWORD) {
+    'ANTOU_ANDROID_KEYSTORE_PASSWORD'
+} else {
+    throw 'Set CRAFTING_TABLE_ANDROID_KEYSTORE_PASSWORD to the password for the selected keystore.'
+}
+$keyPasswordEnv = if ($env:CRAFTING_TABLE_ANDROID_KEY_PASSWORD) {
+    'CRAFTING_TABLE_ANDROID_KEY_PASSWORD'
+} elseif ($env:ANTOU_ANDROID_KEY_PASSWORD) {
+    'ANTOU_ANDROID_KEY_PASSWORD'
+}
+if (!$KeyAlias) {
+    $KeyAlias = if ($keystorePasswordEnv -eq 'ANTOU_ANDROID_KEYSTORE_PASSWORD') { 'antou' } else { 'crafting-table' }
 }
 
 function Invoke-Tool([string]$Program, [string[]]$Arguments) {
@@ -85,7 +104,7 @@ foreach ($name in $buildEnvironment.Keys) {
 
 Push-Location -LiteralPath $project
 try {
-    Invoke-Tool 'cargo' @('build', '--locked', '--release', '--lib', '-p', 'antou-mobile-platform',
+    Invoke-Tool 'cargo' @('build', '--locked', '--release', '--lib', '-p', 'crafting-table-mobile-platform',
         '--target', $target, '--target-dir', $targetDirectory)
 } finally {
     Pop-Location
@@ -103,8 +122,8 @@ Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'res') -Directory | ForEach-
     Copy-Item -LiteralPath $_.FullName -Destination $resources -Recurse
 }
 $icons = (New-Item -ItemType Directory -Path (Join-Path $resources 'drawable-nodpi') -Force).FullName
-Copy-Item -LiteralPath (Join-Path $project 'crates/app/ui/mark.png') -Destination (Join-Path $icons 'antou_mark.png')
-Copy-Item -LiteralPath (Join-Path $targetDirectory "$target/release/libantou_mobile_platform.so") -Destination $libDirectory
+Copy-Item -LiteralPath (Join-Path $project 'crates/app/ui/mark.png') -Destination (Join-Path $icons 'crafting_table_mark.png')
+Copy-Item -LiteralPath (Join-Path $targetDirectory "$target/release/$nativeLibrary") -Destination $libDirectory
 
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.java' -Recurse -File | ForEach-Object FullName)
 Invoke-Tool $javac (@('--release', '8', '-Xlint:-options', '-classpath', $androidJar, '-encoding', 'UTF-8', '-d', $classes) + $sources)
@@ -120,20 +139,27 @@ Invoke-Tool $aapt2 @('compile', '--dir', $resources, '-o', $flat)
 Invoke-Tool $aapt2 @('link', '-I', $androidJar, '--manifest', $manifest,
     '-A', (Join-Path $PSScriptRoot 'assets'), '-o', $unsigned, $flat)
 Invoke-Tool $jar @('--update', '--no-manifest', '--no-compress', '--file', $unsigned,
-    '-C', $stage, 'classes.dex', '-C', $stage, "lib/$Abi/libantou_mobile_platform.so")
+    '-C', $stage, 'classes.dex', '-C', $stage, "lib/$Abi/$nativeLibrary")
 Invoke-Tool $zipalign @('-f', '-P', '16', '4', $unsigned, $aligned)
 
 $signing = @('-jar', $apksigner, 'sign', '--ks', $Keystore, '--ks-key-alias', $KeyAlias,
-    '--ks-pass', 'env:ANTOU_ANDROID_KEYSTORE_PASSWORD', '--v4-signing-enabled', 'false')
-if ($env:ANTOU_ANDROID_KEY_PASSWORD) {
-    $signing += @('--key-pass', 'env:ANTOU_ANDROID_KEY_PASSWORD')
+    '--ks-pass', "env:$keystorePasswordEnv", '--v4-signing-enabled', 'false')
+if ($keyPasswordEnv) {
+    $signing += @('--key-pass', "env:$keyPasswordEnv")
 }
 Invoke-Tool $java ($signing + @('--out', $signed, $aligned))
 Invoke-Tool $java @('-jar', $apksigner, 'verify', '--print-certs', $signed)
 Invoke-Tool $zipalign @('-c', '-P', '16', '4', $signed)
-$nativeCode = Invoke-Tool $aapt2 @('dump', 'badging', $signed) | Where-Object { $_ -like 'native-code:*' }
+$badging = Invoke-Tool $aapt2 @('dump', 'badging', $signed)
+$nativeCode = $badging | Where-Object { $_ -like 'native-code:*' }
 if ($nativeCode -ne "native-code: '$Abi'") {
     throw "The APK native-code entry does not match $Abi."
+}
+if (-not ($badging -like "package: name='$applicationId' versionCode='$versionCode' versionName='$version'*")) {
+    throw 'The APK application ID or version does not match the manifest.'
+}
+if (-not ($badging -like "launchable-activity: name='$activity'*")) {
+    throw 'The APK launcher activity does not match the manifest.'
 }
 
 $destination = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName

@@ -2,7 +2,7 @@
 
 #[cfg(not(target_os = "android"))]
 fn main() -> Result<(), slint::PlatformError> {
-    antou_app::run(std::sync::Arc::new(antou_app::DesktopPlatform))
+    crafting_table_app::run(std::sync::Arc::new(crafting_table_app::DesktopPlatform))
 }
 
 #[cfg(target_os = "android")]

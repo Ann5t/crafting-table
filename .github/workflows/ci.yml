@@ -34,15 +34,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends poppler-utils
       - name: Build release test binaries
-        run: cargo build --release --locked -p antou-center -p antou-worker
+        run: cargo build --release --locked -p crafting-table-center -p crafting-table-worker
       - name: Exercise release workflows
         run: |
-          python3 tests/native_e2e.py --center target/release/antou-center --worker target/release/antou-worker
-          python3 tests/project_workflows.py --center target/release/antou-center --worker target/release/antou-worker --large-files
-          python3 tests/network_workflows.py --center target/release/antou-center --worker target/release/antou-worker
-          python3 tests/backup_workflows.py --center target/release/antou-center
-          python3 tests/migration_workflows.py --center target/release/antou-center
+          python3 tests/native_e2e.py --center target/release/crafting-table-center --worker target/release/crafting-table-worker
+          python3 tests/project_workflows.py --center target/release/crafting-table-center --worker target/release/crafting-table-worker --large-files
+          python3 tests/network_workflows.py --center target/release/crafting-table-center --worker target/release/crafting-table-worker
+          python3 tests/backup_workflows.py --center target/release/crafting-table-center
+          python3 tests/migration_workflows.py --center target/release/crafting-table-center
       - name: Test managed model lease and receipt handling
         env:
-          ANTOU_INTEGRATION_CENTER: ${{ github.workspace }}/target/release/antou-center
-        run: cargo test --locked -p antou-worker managed_connection_runs_through_center_and_fixture_origin -- --ignored
+          CRAFTING_TABLE_INTEGRATION_CENTER: ${{ github.workspace }}/target/release/crafting-table-center
+        run: cargo test --locked -p crafting-table-worker managed_connection_runs_through_center_and_fixture_origin -- --ignored

@@ -2,11 +2,11 @@
 
 工作台的正式交互入口是 Windows 桌面软件和 Android 应用。一个自有服务端保存对话、模型配置、资料和任务。电脑或边缘设备还可运行执行端，在本机处理并回传结果。
 
-**0.2.1** 使用中文名「工作台」和英文名「Crafting Table」。已有安装可以覆盖升级，继续使用同一服务端、项目和设备配对。Windows 和 Android 客户端共用 Slint 界面，使用系统文件选择器。[个人设备部署](DEPLOYMENT.md) · [产品与设计基线](PRODUCT-BASELINE.md) · [验收记录](TEST-PLAN.md) · [短 PRD](docs/工作台-产品定义-v0.7.docx)
+当前 **0.2.2** 统一使用中文名「工作台」和英文名「Crafting Table」。中心升级可保留已有项目和设备配对，Windows 安装器迁移本机资料和登录。Android 新包使用 `dev.craftingtable.desk`，安装后填写原中心的新 HTTPS 地址和管理凭据。Windows 和 Android 客户端共用 Slint 界面，使用系统文件选择器。[个人设备部署](DEPLOYMENT.md) · [产品与设计基线](PRODUCT-BASELINE.md) · [验收记录](TEST-PLAN.md) · [短 PRD](docs/工作台-产品定义-v0.7.docx)
 
 ## 安装原生应用
 
-下表是已发布的 **0.2.1** 安装包。公网 HTTPS 改造使用从当前源码构建的客户端和 Linux 服务包，构建步骤见[开发与复验](#开发与复验)和[手机构建说明](android/README.md)。
+下表是历史 **0.2.1** 安装包。公网 HTTPS 与统一标识使用 **0.2.2** 客户端和 Linux 服务包，构建步骤见[开发与复验](#开发与复验)和[手机构建说明](android/README.md)。
 
 | 设备 | 安装包 | 使用方式 |
 |---|---|---|
@@ -17,15 +17,15 @@
 
 安装文件的完整性可对照 [SHA-256 清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.1/SHA256SUMS.txt)。本轮使用个人开发签名生成 Android 包，Windows 包为未签名的个人试用构建。
 
-**先在 Windows 试用。** 打开开始菜单里的「启动本机测试中心」，保持其窗口运行。打开「工作台」，在「设置」中连接 `http://127.0.0.1:8765`，管理凭据见 `%LOCALAPPDATA%\Antou\center\owner.key`。这个中心的数据会保存在本机。首次登录后可新建项目或直接发起独立对话。
+**先在 Windows 试用。** 打开开始菜单里的「启动本机测试中心」，保持其窗口运行。打开「工作台」，在「设置」中连接 `http://127.0.0.1:8765`，管理凭据见 `%LOCALAPPDATA%\Crafting Table\center\owner.key`。这个中心的数据会保存在本机。首次登录后可新建项目或直接发起独立对话。
 
-**使用附件。** 在对话里点「添加附件」，用文字说明要做什么。比如选择[两页样本](tests/two-pages.pdf)，写「把附件逐页转成 PNG」，点「发送」。中心会把这类明确的转换指令交给支持 PDF 的执行端，原件和结果都留在同一段对话。也可以选同一个附件，请模型概括内容。执行转换的节点需要 Poppler 中的 `pdfinfo` 和 `pdftoppm`，可以用 `antou-worker --capabilities` 检查 `pdf`。
+**使用附件。** 在对话里点「添加附件」，用文字说明要做什么。比如选择[两页样本](tests/two-pages.pdf)，写「把附件逐页转成 PNG」，点「发送」。中心会把这类明确的转换指令交给支持 PDF 的执行端，原件和结果都留在同一段对话。也可以选同一个附件，请模型概括内容。执行转换的节点需要 Poppler 中的 `pdfinfo` 和 `pdftoppm`，可以用 `crafting-table-worker --capabilities` 检查 `pdf`。
 
 **使用自己的云中心。** 在自有服务器上解压 Linux 服务包并运行 `sudo sh ./install-server.sh --with-worker`，再把自己的公网 HTTPS 入口转发到中心。Windows 和 Android 首次打开时填写同一个 HTTPS 地址和管理凭据。各执行设备使用自己的配对文件。[网络准备](NETWORK-SETUP.md) · [Linux 安装与配对](packaging/linux/INSTALL.md)
 
-**选择模型。** 在「设置 → 模型连接」填写 DeepSeek 或 MiniMax 的密钥、设定默认模型，并为已登记的执行端授权。中心加密保存凭据，执行端凭当前任务取用。对话的「任务选项」可为一次请求指定模型和执行位置。云端及设备进程可用 `ANTOU_OUTBOUND_PROXY` 设置自己的公网代理。PDF 转图直接使用 Poppler。
+**选择模型。** 在「设置 → 模型连接」填写 DeepSeek 或 MiniMax 的密钥、设定默认模型，并为已登记的执行端授权。中心加密保存凭据，执行端凭当前任务取用。对话的「任务选项」可为一次请求指定模型和执行位置。云端及设备进程可用 `CRAFTING_TABLE_OUTBOUND_PROXY` 设置自己的公网代理。PDF 转图直接使用 Poppler。
 
-**连接 Codex 订阅。** 在执行设备安装官方 Codex CLI，并为工作台执行端设置 `ANTOU_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 在「设置 → 模型连接 → Codex 订阅」点「登录 ChatGPT」，在浏览器完成授权后可点「检查登录」。没有桌面的执行设备可在本机运行 `antou-worker codex-login --device-auth` 和 `antou-worker codex-status`。官方 CLI 在执行设备上保存授权。执行端上线后，Android 可在「任务选项」中选择 Codex 和具备相应能力的设备。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth)
+**连接 Codex 订阅。** 在执行设备安装官方 Codex CLI，并为工作台执行端设置 `CRAFTING_TABLE_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 在「设置 → 模型连接 → Codex 订阅」点「登录 ChatGPT」，在浏览器完成授权后可点「检查登录」。没有桌面的执行设备可在本机运行 `crafting-table-worker codex-login --device-auth` 和 `crafting-table-worker codex-status`。官方 CLI 在执行设备上保存授权。执行端上线后，Android 可在「任务选项」中选择 Codex 和具备相应能力的设备。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth)
 
 普通对话可附文件，也可归入已有项目。项目「资料」可共享原件、控制 AI 的写入权限和恢复误删文件。「搜索」可引用归档的对话、资料和线索。桌面在对话旁显示来源与产物，手机可在原对话展开查看。Dot 用项目里的关注项复查资料、任务结果和已添加的 RSS／Atom 订阅，给出原文和下一步。
 
@@ -34,11 +34,11 @@
 Rust 构建使用 [rust-toolchain.toml](rust-toolchain.toml) 锁定的 1.100.1，开发机和 CI 由 rustup 读取同一份配置。Rust 代码位于 `crates/center`、`crates/worker`、`crates/app` 和 `crates/mobile-platform`。从本目录可以构建 Windows 程序并运行业务回归，Android 的构建与签名见[手机构建说明](android/README.md)。
 
 ```powershell
-cargo build --locked --release -p antou-center -p antou-worker -p antou-app
-python tests/native_e2e.py --center target/release/antou-center.exe --worker target/release/antou-worker.exe
+cargo build --locked --release -p crafting-table-center -p crafting-table-worker -p crafting-table-app
+python tests/native_e2e.py --center target/release/crafting-table-center.exe --worker target/release/crafting-table-worker.exe
 ```
 
-接续已有 Codex 会话时，在原执行设备用 `antou-worker codex-bind <工作目录> <会话编号>` 登记该会话，再在工作台的「任务选项」填写会话编号。结果保存实际模型、工作目录和 Git 提交摘要。Windows MATLAB 仿真、GPU 计算和树莓派实测按执行端公布的能力分派，所需工具见[技术方案](TECHNICAL-PLAN.md)。
+接续已有 Codex 会话时，在原执行设备用 `crafting-table-worker codex-bind <工作目录> <会话编号>` 登记该会话，再在工作台的「任务选项」填写会话编号。结果保存实际模型、工作目录和 Git 提交摘要。Windows MATLAB 仿真、GPU 计算和树莓派实测按执行端公布的能力分派，所需工具见[技术方案](TECHNICAL-PLAN.md)。
 
 项目资料支持保存旧版本、按 SHA-256 回查输入与产物，以及流式上传和下载最多 256 MiB 的原件。原件可按任务授权流式交给设备并按版本回存。普通对话附件、正文提取和 MATLAB／树莓派特定的结构化输入以 12 MiB 为限。失败或结果待确认的任务可由本人确认重跑，保留与原任务的关联。
 
@@ -47,7 +47,7 @@ python tests/native_e2e.py --center target/release/antou-center.exe --worker tar
 Linux 归档以 glibc 2.28 为目标。开发环境准备好两种 Rust Linux 目标、Zig 和 cargo-zigbuild 后，从本目录运行以下命令即可重建。打包脚本使用 Python 3.11 或更高版本。
 
 ```sh
-cargo zigbuild --locked --release -p antou-center -p antou-worker --target x86_64-unknown-linux-gnu.2.28 --target aarch64-unknown-linux-gnu.2.28
+cargo zigbuild --locked --release -p crafting-table-center -p crafting-table-worker --target x86_64-unknown-linux-gnu.2.28 --target aarch64-unknown-linux-gnu.2.28
 python packaging/linux/build-archives.py --target-dir target
 ```
 
@@ -87,7 +87,7 @@ Linux 可用 `python3 -m venv .venv` 创建环境，再用 `.venv/bin/python` �
 
 ## 接入模型
 
-在实际发出模型请求的服务端或设备进程中设置相应环境变量，然后启动该进程。DeepSeek 使用 `ANTOU_DEEPSEEK_KEY`，MiniMax 使用 `ANTOU_MINIMAX_KEY`。目前分别连接 DeepSeek 官方 API 和 MiniMax 国内 API。密钥由对应进程本地读取。
+在实际发出模型请求的服务端或设备进程中设置相应环境变量，然后启动该进程。DeepSeek 使用 `CRAFTING_TABLE_DEEPSEEK_KEY`，MiniMax 使用 `CRAFTING_TABLE_MINIMAX_KEY`。目前分别连接 DeepSeek 官方 API 和 MiniMax 国内 API。密钥由对应进程本地读取。
 
 在任一管理客户端点 **AI 连接**，填入账号可用的模型 ID 并保存默认连接。发送前可改选执行位置或连接。选中具体连接后，可在 **本次模型 ID** 指定一次性模型，发出后恢复默认。另一台设备续聊时会收到这段对话已完成的文字上下文。结果中可查看执行设备、模型及服务商返回的请求编号。遇到额度或授权错误，任务显示原因，由你决定是否再发起。
 

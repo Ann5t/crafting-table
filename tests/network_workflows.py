@@ -5,7 +5,6 @@ from contextlib import ExitStack
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,7 +13,9 @@ from urllib.error import HTTPError
 from urllib.request import Request
 from uuid import uuid4
 
-from native_e2e import HIDDEN, HTTP, ROOT, api, free_port, stop, until
+from native_e2e import (
+    CENTER_BIN, HIDDEN, HTTP, ROOT, WORKER_BIN, api, fixture_environment, free_port, healthy, stop, until,
+)
 
 
 class ProxyFixture(BaseHTTPRequestHandler):
@@ -74,21 +75,28 @@ def run(center, worker, pdf):
             proxy.server_close()
 
         stack.callback(close_proxy)
-        environment = {key: value for key, value in os.environ.items() if not key.startswith("ANTOU_")}
-        if os.getenv("ANTOU_POPPLER_BIN"):
-            environment["ANTOU_POPPLER_BIN"] = os.environ["ANTOU_POPPLER_BIN"]
+        environment = fixture_environment()
         proxy_url = f"http://127.0.0.1:{proxy.server_port}"
         environment.update(
-            ANTOU_DEEPSEEK_KEY="isolated-network-fixture",
-            ANTOU_DEEPSEEK_ENDPOINT=proxy.expected_url,
-            ANTOU_OUTBOUND_PROXY=proxy_url,
+            CRAFTING_TABLE_DEEPSEEK_KEY="isolated-network-fixture",
+            CRAFTING_TABLE_DEEPSEEK_ENDPOINT=proxy.expected_url,
+            CRAFTING_TABLE_OUTBOUND_PROXY=proxy_url,
+            ANTOU_DEEPSEEK_KEY="unused-legacy-fixture",
+            ANTOU_DEEPSEEK_ENDPOINT="http://127.0.0.1:0/unused-legacy-endpoint",
+            ANTOU_OUTBOUND_PROXY="http://127.0.0.1:0",
             ALL_PROXY=proxy_url,
             HTTP_PROXY=proxy_url,
             HTTPS_PROXY=proxy_url,
         )
 
-        def start(*args, stderr=subprocess.DEVNULL):
-            proc = subprocess.Popen(args, cwd=root, env=environment, stdin=subprocess.DEVNULL,
+        disabled = {**environment, "CRAFTING_TABLE_DEEPSEEK_KEY": ""}
+        capabilities = subprocess.check_output(
+            [worker, "--capabilities"], cwd=root, env=disabled, timeout=10, creationflags=HIDDEN,
+        )
+        assert "deepseek" not in json.loads(capabilities)
+
+        def start(*args, stderr=subprocess.DEVNULL, env=None):
+            proc = subprocess.Popen(args, cwd=root, env=environment if env is None else env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=stderr, creationflags=HIDDEN)
             stack.callback(stop, proc)
             return proc
@@ -102,7 +110,7 @@ def run(center, worker, pdf):
         assert process.poll() is None, "the worker exited when the center was offline"
 
         start(center, "--data", state_dir, "serve", "--port", str(port))
-        until(lambda: api(url, "/api/v1/health")["ok"])
+        until(lambda: healthy(url))
         owner = (state_dir / "owner.key").read_text(encoding="utf-8").strip()
 
         local_pairing = root / "local-device.json"
@@ -147,6 +155,17 @@ def run(center, worker, pdf):
         assert successful["provider_request"] == "model-via-application-proxy"
         assert proxy.model_count == 1 and proxy.unexpected_count == 0
 
+        legacy = environment.copy()
+        for suffix in ("DEEPSEEK_KEY", "DEEPSEEK_ENDPOINT", "OUTBOUND_PROXY"):
+            legacy[f"ANTOU_{suffix}"] = legacy.pop(f"CRAFTING_TABLE_{suffix}")
+        stop(process)
+        start(worker, pairing, env=legacy)
+        compatible = submit(kind="chat", prompt="Verify the existing worker environment.",
+                            provider="deepseek", model="proxy-fixture-model")
+        assert compatible["status"] == "done", compatible["message"]
+        assert compatible["provider_request"] == "model-via-application-proxy"
+        assert proxy.model_count == 2 and proxy.unexpected_count == 0
+
         close_proxy()
         unavailable = submit(kind="chat", prompt="Verify that the stopped proxy is not bypassed.",
                              provider="deepseek", model="proxy-fixture-model")
@@ -159,14 +178,14 @@ def run(center, worker, pdf):
         archive = call(f"/api/artifacts/{document['id']}/pages.zip", raw=True)
         assert hashlib.sha256(archive).hexdigest() == document["result_sha256"]
         assert proxy.unexpected_count == 0, "center traffic reached the model proxy"
-        print("PASS offline worker recovery, fixed model proxy, and proxy failure without fallback")
+        print("PASS offline worker recovery, new environment precedence, legacy environment and proxy isolation")
         print("PASS local-only pairing, PDF, result ZIP, and source node checks")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--center", type=Path, required=True)
-    parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--center", type=Path, default=CENTER_BIN)
+    parser.add_argument("--worker", type=Path, default=WORKER_BIN)
     parser.add_argument("--pdf", type=Path, default=ROOT / "tests" / "two-pages.pdf")
     args = parser.parse_args()
     run(args.center.resolve(), args.worker.resolve(), args.pdf.resolve())

@@ -125,8 +125,9 @@ fn fetch(url: &str) -> std::result::Result<String, &'static str> {
         .redirects(0)
         .try_proxy_from_env(false)
         .timeout(Duration::from_secs(12));
-    if let Some(proxy) = env::var("ANTOU_OUTBOUND_PROXY")
-        .ok()
+    if let Some(proxy) = env::var_os("CRAFTING_TABLE_OUTBOUND_PROXY")
+        .or_else(|| env::var_os("ANTOU_OUTBOUND_PROXY"))
+        .and_then(|value| value.into_string().ok())
         .filter(|s| !s.is_empty())
     {
         resolve_public(&format!("{host}:443")).map_err(|_| "来源未解析到公网。")?;

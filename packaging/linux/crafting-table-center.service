@@ -1,14 +1,15 @@
 [Unit]
 Description=Crafting Table personal project center
 After=network.target
+Conflicts=antou-center.service
 
 [Service]
-User=antou
-Group=antou
+User=crafting-table
+Group=crafting-table
 UMask=0077
-StateDirectory=antou
+StateDirectory=crafting-table
 StateDirectoryMode=0700
-ExecStart=/usr/local/bin/antou-center --data /var/lib/antou serve
+ExecStart=/usr/local/bin/crafting-table-center --data /var/lib/crafting-table serve
 Restart=on-failure
 NoNewPrivileges=yes
 PrivateTmp=yes

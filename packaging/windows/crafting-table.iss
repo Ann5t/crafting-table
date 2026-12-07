@@ -4,14 +4,15 @@
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
-#define ReleaseVersion "0.2.1"
+#define ReleaseVersion "0.2.2"
 
 [Setup]
 AppId={{CA51651F-8D1B-487D-AB27-79BFBA295681}
 AppName={cm:ProductName}
 AppVersion={#ReleaseVersion}
 AppPublisher={cm:ProductName}
-DefaultDirName={localappdata}\Programs\Antou
+DefaultDirName={localappdata}\Programs\Crafting Table
+UsePreviousAppDir=no
 DefaultGroupName={cm:ProductName}
 DisableProgramGroupPage=yes
 UsePreviousGroup=no
@@ -20,9 +21,9 @@ LanguageDetectionMethod=uilanguage
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-UninstallDisplayIcon={app}\antou.exe
+UninstallDisplayIcon={app}\crafting-table.exe
 UninstallDisplayName={cm:ProductName}
-SetupIconFile=..\..\crates\app\ui\antou.ico
+SetupIconFile=..\..\crates\app\ui\crafting-table.ico
 OutputDir={#OutputDir}
 OutputBaseFilename=Crafting-Table-Setup-{#ReleaseVersion}-windows-x64
 VersionInfoVersion={#ReleaseVersion}
@@ -32,6 +33,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "en"; MessagesFile: "compiler:Default.isl"
@@ -52,20 +54,20 @@ zh_cn.LaunchProduct=打开工作台
 Name: desktopicon; Description: "{cm:DesktopShortcut}"; Flags: unchecked
 
 [Files]
-Source: "{#BuildDir}\antou.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\antou-center.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BuildDir}\antou-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\crafting-table.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\crafting-table-center.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BuildDir}\crafting-table-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Start-LocalCenter.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\backup_center.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\NETWORK-SETUP.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{cm:ProductName}"; Filename: "{app}\antou.exe"; WorkingDir: "{app}"; Check: CanWriteMenuShortcut
+Name: "{group}\{cm:ProductName}"; Filename: "{app}\crafting-table.exe"; WorkingDir: "{app}"; Check: CanWriteMenuShortcut
 Name: "{group}\{cm:StartLocalCenter}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "{code:LocalCenterArguments}"; WorkingDir: "{app}"; Check: CanWriteLocalCenterShortcut
-Name: "{userdesktop}\{cm:ProductName}"; Filename: "{app}\antou.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: CanWriteDesktopShortcut
+Name: "{userdesktop}\{cm:ProductName}"; Filename: "{app}\crafting-table.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: CanWriteDesktopShortcut
 
 [Run]
-Filename: "{app}\antou.exe"; Description: "{cm:LaunchProduct}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\crafting-table.exe"; Description: "{cm:LaunchProduct}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
@@ -79,10 +81,15 @@ const
 var
   PreviousInstallPath: String;
 
-function LocalCenterArguments(Param: String): String;
+function LocalCenterArgumentsAt(const Directory: String): String;
 begin
   Result := '-NoProfile -ExecutionPolicy Bypass -File "' +
-    ExpandConstant('{app}\Start-LocalCenter.ps1') + '"';
+    AddBackslash(Directory) + 'Start-LocalCenter.ps1"';
+end;
+
+function LocalCenterArguments(Param: String): String;
+begin
+  Result := LocalCenterArgumentsAt(ExpandConstant('{app}'));
 end;
 
 function LocalCenterExecutable: String;
@@ -118,7 +125,7 @@ end;
 
 function MatchesApplicationLink(const LinkPath: String): Boolean;
 begin
-  Result := MatchesInstallerLink(LinkPath, ExpandConstant('{app}\antou.exe'), '', ExpandConstant('{app}'));
+  Result := MatchesInstallerLink(LinkPath, ExpandConstant('{app}\crafting-table.exe'), '', ExpandConstant('{app}'));
 end;
 
 function MatchesCenterLink(const LinkPath: String): Boolean;
@@ -127,12 +134,25 @@ begin
     LinkPath, LocalCenterExecutable, LocalCenterArguments(''), ExpandConstant('{app}'));
 end;
 
+function MatchesPreviousApplicationLink(const LinkPath: String): Boolean;
+begin
+  Result := (PreviousInstallPath <> '') and (
+    MatchesInstallerLink(LinkPath, AddBackslash(PreviousInstallPath) + 'antou.exe', '', PreviousInstallPath) or
+    MatchesInstallerLink(LinkPath, AddBackslash(PreviousInstallPath) + 'crafting-table.exe', '', PreviousInstallPath));
+end;
+
+function MatchesPreviousCenterLink(const LinkPath: String): Boolean;
+begin
+  Result := (PreviousInstallPath <> '') and MatchesInstallerLink(
+    LinkPath, LocalCenterExecutable, LocalCenterArgumentsAt(PreviousInstallPath), PreviousInstallPath);
+end;
+
 function CanWriteMenuShortcut: Boolean;
 var
   LinkPath: String;
 begin
   LinkPath := ExpandConstant('{group}\{cm:ProductName}.lnk');
-  Result := (not FileExists(LinkPath)) or MatchesApplicationLink(LinkPath);
+  Result := (not FileExists(LinkPath)) or MatchesApplicationLink(LinkPath) or MatchesPreviousApplicationLink(LinkPath);
 end;
 
 function CanWriteLocalCenterShortcut: Boolean;
@@ -140,7 +160,7 @@ var
   LinkPath: String;
 begin
   LinkPath := ExpandConstant('{group}\{cm:StartLocalCenter}.lnk');
-  Result := (not FileExists(LinkPath)) or MatchesCenterLink(LinkPath);
+  Result := (not FileExists(LinkPath)) or MatchesCenterLink(LinkPath) or MatchesPreviousCenterLink(LinkPath);
 end;
 
 function CanWriteDesktopShortcut: Boolean;
@@ -148,7 +168,7 @@ var
   LinkPath: String;
 begin
   LinkPath := ExpandConstant('{userdesktop}\{cm:ProductName}.lnk');
-  Result := (not FileExists(LinkPath)) or MatchesApplicationLink(LinkPath);
+  Result := (not FileExists(LinkPath)) or MatchesApplicationLink(LinkPath) or MatchesPreviousApplicationLink(LinkPath);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -159,35 +179,51 @@ begin
   Result := '';
 end;
 
+procedure RegisterExtraCloseApplicationsResources;
+var
+  LegacyExecutable: String;
+begin
+  if PreviousInstallPath = '' then
+    Exit;
+  LegacyExecutable := AddBackslash(PreviousInstallPath) + 'antou.exe';
+  if FileExists(LegacyExecutable) then
+  begin
+#if Ver >= EncodeVer(7, 0, 0)
+    RegisterExtraCloseApplicationsResource(LegacyExecutable);
+#else
+    RegisterExtraCloseApplicationsResource(False, LegacyExecutable);
+#endif
+  end;
+end;
+
 procedure RemovePreviousShortcuts(const Name, CenterName: String);
 var
-  OldGroup, OldApp, OldCenter, OldDesktop: String;
+  OldGroup, OldApp, OldCenter, OldDesktop, NewApp, NewCenter, NewDesktop: String;
   Removed: Boolean;
 begin
-  if Name = CustomMessage('ProductName') then
-    Exit;
   OldGroup := ExpandConstant('{userprograms}\') + Name;
   OldApp := OldGroup + '\' + Name + '.lnk';
   OldCenter := OldGroup + '\' + CenterName + '.lnk';
   OldDesktop := ExpandConstant('{userdesktop}\') + Name + '.lnk';
+  NewApp := ExpandConstant('{group}\{cm:ProductName}.lnk');
+  NewCenter := ExpandConstant('{group}\{cm:StartLocalCenter}.lnk');
+  NewDesktop := ExpandConstant('{userdesktop}\{cm:ProductName}.lnk');
   Removed := False;
-  if MatchesApplicationLink(ExpandConstant('{group}\{cm:ProductName}.lnk')) and MatchesApplicationLink(OldApp) then
+  if (CompareText(OldApp, NewApp) <> 0) and MatchesApplicationLink(NewApp) and MatchesPreviousApplicationLink(OldApp) then
     Removed := DeleteFile(OldApp);
-  if MatchesCenterLink(ExpandConstant('{group}\{cm:StartLocalCenter}.lnk')) and MatchesCenterLink(OldCenter) then
+  if (CompareText(OldCenter, NewCenter) <> 0) and MatchesCenterLink(NewCenter) and MatchesPreviousCenterLink(OldCenter) then
     if DeleteFile(OldCenter) then
       Removed := True;
   if Removed then
     RemoveDir(OldGroup);
-  if (not WizardIsTaskSelected('desktopicon') or
-      MatchesApplicationLink(ExpandConstant('{userdesktop}\{cm:ProductName}.lnk'))) and
-      MatchesApplicationLink(OldDesktop) then
+  if MatchesPreviousApplicationLink(OldDesktop) and (not WizardIsTaskSelected('desktopicon') or
+      ((CompareText(OldDesktop, NewDesktop) <> 0) and MatchesApplicationLink(NewDesktop))) then
     DeleteFile(OldDesktop);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep <> ssPostInstall) or (PreviousInstallPath = '') or
-      (CompareText(RemoveBackslashUnlessRoot(PreviousInstallPath), RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) <> 0) then
+  if (CurStep <> ssPostInstall) or (PreviousInstallPath = '') then
     Exit;
   // Remove only the original paths once the upgrade has created a replacement.
   RemovePreviousShortcuts(LegacyProduct, ChineseCenterShortcut);

@@ -68,7 +68,7 @@ fn thermometer() -> Option<PathBuf> {
         .map(|p| p.join("temp"))
 }
 fn storage() -> Option<PathBuf> {
-    env::var_os("ANTOU_STORAGE_DIR")
+    crate::setting_os("CRAFTING_TABLE_STORAGE_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
 }

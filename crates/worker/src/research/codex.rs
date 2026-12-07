@@ -90,7 +90,7 @@ pub(crate) fn login(device_auth: bool) -> Result<()> {
 }
 
 fn workspace() -> Option<PathBuf> {
-    env::var_os("ANTOU_CODEX_WORKSPACE")
+    crate::setting_os("CRAFTING_TABLE_CODEX_WORKSPACE")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
         .and_then(|p| p.canonicalize().ok())
@@ -225,7 +225,8 @@ pub(crate) fn chat(job: &Value) -> Result<Value> {
     };
     let exe = executable("codex").context("未安装官方 Codex CLI")?;
     let mut cmd = command(exe.as_os_str());
-    let mode = if env::var("ANTOU_CODEX_MODE").as_deref() == Ok("workspace-write") {
+    let mode = if crate::setting("CRAFTING_TABLE_CODEX_MODE").as_deref() == Some("workspace-write")
+    {
         "workspace-write"
     } else {
         "read-only"

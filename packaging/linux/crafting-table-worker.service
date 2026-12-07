@@ -2,15 +2,16 @@
 Description=Crafting Table paired execution node
 After=network-online.target
 Wants=network-online.target
+Conflicts=antou-worker.service
 
 [Service]
-User=antou
-Group=antou
+User=crafting-table
+Group=crafting-table
 UMask=0077
-StateDirectory=antou
+StateDirectory=crafting-table
 StateDirectoryMode=0700
-EnvironmentFile=-/etc/antou/worker.env
-ExecStart=/usr/local/bin/antou-worker /var/lib/antou/node.device.json
+EnvironmentFile=-/etc/crafting-table/worker.env
+ExecStart=/usr/local/bin/crafting-table-worker /var/lib/crafting-table/node.device.json
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes

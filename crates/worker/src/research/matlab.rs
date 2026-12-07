@@ -2,7 +2,7 @@ use super::{command, executable, json_output, process};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    env, fs,
+    fs,
     io::ErrorKind,
     path::PathBuf,
     time::{Duration, Instant},
@@ -22,7 +22,7 @@ const JOB_LIMIT: Duration = Duration::from_secs(160);
 const WINDOWS_ACCESS_VIOLATION: i32 = 0xc000_0005_u32 as i32;
 
 pub(super) fn executable_path() -> Option<PathBuf> {
-    env::var_os("ANTOU_MATLAB")
+    crate::setting_os("CRAFTING_TABLE_MATLAB")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_file())
         .or_else(|| executable("matlab"))
@@ -46,12 +46,12 @@ pub(super) fn run(thermal: bool) -> Result<Value> {
                 .args(["-wait", "-singleCompThread"]);
         }
         cmd.current_dir(dir.path())
-            .env("ANTOU_MATLAB_CASE", dir.path())
+            .env("CRAFTING_TABLE_MATLAB_CASE", dir.path())
             .arg("-sd")
             .arg(dir.path())
             .args([
                 "-batch",
-                "run(fullfile(getenv('ANTOU_MATLAB_CASE'),'workbench_case.m'))",
+                "run(fullfile(getenv('CRAFTING_TABLE_MATLAB_CASE'),'workbench_case.m'))",
             ]);
         let execution = process(
             cmd,

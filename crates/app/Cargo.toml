@@ -1,12 +1,12 @@
 [package]
-name = "antou-app"
+name = "crafting-table-app"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 build = "build.rs"
 
 [[bin]]
-name = "antou"
+name = "crafting-table"
 path = "src/main.rs"
 
 [dependencies]

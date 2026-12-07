@@ -12,8 +12,8 @@ from zipfile import ZIP_STORED, ZipFile
 
 
 ENDPOINTS = {
-    "deepseek": ("https://api.deepseek.com/chat/completions", "ANTOU_DEEPSEEK_KEY"),
-    "minimax": ("https://api.minimax.cn/v1/chat/completions", "ANTOU_MINIMAX_KEY"),
+    "deepseek": ("https://api.deepseek.com/chat/completions", "CRAFTING_TABLE_DEEPSEEK_KEY"),
+    "minimax": ("https://api.minimax.cn/v1/chat/completions", "CRAFTING_TABLE_MINIMAX_KEY"),
 }
 MAX_INPUT = 12 * 1024 * 1024
 MAX_RESULT = 40 * 1024 * 1024
@@ -24,8 +24,15 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def provider_key(name):
+    key = os.getenv(name)
+    if key is None and name.startswith("CRAFTING_TABLE_"):
+        key = os.getenv("ANTOU_" + name.removeprefix("CRAFTING_TABLE_"))
+    return key
+
+
 def capabilities():
-    available = [name for name, (_, env) in ENDPOINTS.items() if os.getenv(env)]
+    available = [name for name, (_, env) in ENDPOINTS.items() if provider_key(env)]
     if find_spec("pypdfium2") and find_spec("PIL"):
         available.append("pdf")
     return available
@@ -99,7 +106,7 @@ def model_request(endpoint, key, payload):
 
 def chat(job):
     endpoint, env = ENDPOINTS[job["provider"]]
-    key = os.environ.get(env)
+    key = provider_key(env)
     if not key:
         raise ValueError("执行端尚未配置此连接的凭据。")
     messages = list(job["context"])

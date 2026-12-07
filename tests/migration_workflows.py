@@ -12,7 +12,7 @@ import tempfile
 from uuid import uuid4
 from zipfile import ZIP_STORED, ZipFile
 
-from native_e2e import HIDDEN, ROOT, api, free_port, stop, until
+from native_e2e import CENTER_BIN, HIDDEN, ROOT, api, free_port, healthy, stop, until
 
 sys.path.insert(0, str(ROOT))
 import library
@@ -86,7 +86,7 @@ def check_migration(center):
             service = subprocess.Popen([center, "--data", migration, "serve", "--port", str(port)],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
             try:
-                until(lambda: api(origin, "/api/v1/health")["ok"])
+                until(lambda: healthy(origin))
 
                 def call(path, *, raw=False):
                     return api(origin, path, token, raw=raw)
@@ -116,5 +116,5 @@ def check_migration(center):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--center", type=Path, required=True)
+    parser.add_argument("--center", type=Path, default=CENTER_BIN)
     check_migration(parser.parse_args().center.resolve())

@@ -6,7 +6,7 @@
 
 1. 在有公网地址的服务器上安装包含公网 HTTPS 改造的中心。中心在本机 `127.0.0.1:8765` 运行。客户端使用同一源码构建。[构建说明](README.md#开发与复验)
 2. 配置 HTTPS 反向代理，将公网入口转发到中心的回环端口。使用域名时，把 DNS 解析到服务器公网地址。使用 IP 时，给该 IP 配置各设备信任的 HTTPS 证书。
-3. 从服务器之外的设备访问 `https://worktable.example.com/api/v1/health`，用自己的地址替换示例。响应应有 `"service":"antou"` 和 `"ok":true`。用应用登录后，确认能打开项目。再关闭并重开应用，核对能用原地址自动连接。
+3. 从服务器之外的设备访问 `https://worktable.example.com/api/health`，用自己的地址替换示例。响应应有 `"service":"crafting-table"` 和 `"ok":true`。用应用登录后，确认能打开项目。再关闭并重开应用，核对能用原地址自动连接。
 
 安装、证书和端口示例见[Linux 安装与配对](packaging/linux/INSTALL.md#公网-https-入口)。
 

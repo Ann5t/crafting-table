@@ -1,10 +1,12 @@
 # 工作台（Crafting Table）个人部署
 
-## 公网 HTTPS 切换准备
+## 0.2.2 公网 HTTPS 切换
 
-已在阿里云成都 ECS 核验中心和同机执行端的状态，并通过现有备份工具备份、校验和试还原工作台数据。公网反向代理已配置为自动申请和续期 IP 证书。证书机构访问 TCP 443 和 TCP 80 均连接超时，待核对阿里云安全组入站规则后继续签发。切换时先用受信证书验证公网健康接口和管理凭据，再更新客户端及远程执行端的地址。
+阿里云成都 ECS 已启用 Let's Encrypt 签发的公网 IP 证书，Caddy 通过 TCP 443 自动续期。公网健康检查和管理凭据通过校验，原项目和任务可读。中心、同机执行端和公网反代均使用 `crafting-table` 服务名。数据迁入 `/var/lib/crafting-table`，沿用原管理凭据、设备配对和备份链。旧工作台服务及其私网 DNS 适配已停用。[公网部署](NETWORK-SETUP.md)
 
-华为 ALP-AL00 的 Android 10 真机已安装独立验收包，首次启动显示空白中心地址。正式公网登录和重开自动连接需在新入口通过证书校验后验收。
+Windows 安装到 `%LOCALAPPDATA%\Programs\Crafting Table`，沿用 DPAPI 管理凭据和 `windows` 设备配对。树莓派以原身份 `rpi4b` 上线，执行端、配对配置和监督日志迁到各自的 `crafting-table` 目录。两台设备均经公网 HTTPS 上报心跳。
+
+华为 ALP-AL00 的 Android 10 真机安装了正式签名的 `dev.craftingtable.desk`。首次打开时中心地址为空，填入公网地址和管理凭据后可读原有项目和对话。应用强制停止后再次启动会自动连接，运行中切换 Wi-Fi 和移动数据也能继续同步。旧 Android 应用仍保存原来的本机草稿。[Android 升级说明](android/README.md)
 
 ## 0.2.1 升级记录
 
@@ -34,13 +36,13 @@ Windows 已从 0.1.2 覆盖升级到 0.2.1，沿用原登录和开始菜单入�
 在云机运行以下命令检查中心和同机执行端。
 
 ~~~sh
-systemctl status antou-center antou-worker --no-pager
-curl --noproxy '*' -fsS http://127.0.0.1:8765/api/v1/health
+systemctl status crafting-table-center crafting-table-worker crafting-table-public-https --no-pager
+curl --noproxy '*' -fsS http://127.0.0.1:8765/api/health
 ~~~
 
-中心的持久数据在 /var/lib/antou。管理凭据留在云机的 owner.key 和已登录的个人客户端。树莓派只保存自己的设备配对凭据，执行端日志位于 ~/.local/state/antou/worker.log。
+中心的持久数据在 `/var/lib/crafting-table`。管理凭据保存在云机的 `owner.key` 和已登录的个人客户端。树莓派使用自己的设备配对凭据，执行端日志位于 `~/.local/state/crafting-table/worker.log`。
 
-迁移到公网时，先验证新入口，再更新各客户端的连接地址及远程执行端配对文件的 `server` 字段。确认设备登录、心跳和结果下载均通过新入口后，若云机启用了旧安装包的 DNS 适配服务，可运行 `sudo systemctl disable --now antou-aliyun-dns.service` 停用它。[公网部署](NETWORK-SETUP.md)
+迁移到公网时，先验证新入口，再更新各客户端的连接地址及远程执行端配对文件的 `server` 字段，最后核对登录、心跳和结果下载。[公网部署](NETWORK-SETUP.md)
 
 ## 正式 0.2.1 的模型与 Windows 执行端
 

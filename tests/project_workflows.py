@@ -4,7 +4,6 @@ import base64
 import hashlib
 import http.client
 import json
-import os
 import subprocess
 import tempfile
 import time
@@ -14,7 +13,7 @@ from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
 
-from native_e2e import HIDDEN, free_port, stop, until
+from native_e2e import CENTER_BIN, HIDDEN, WORKER_BIN, fixture_environment, free_port, healthy, stop, until
 
 def uid():
     return str(uuid4())
@@ -108,20 +107,20 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
         computer=root/"computer.device.json"
         disk=root/"storage"
         disk.mkdir()
-        environment={k:v for k,v in os.environ.items() if not k.startswith("ANTOU_")}
-        environment["ANTOU_STORAGE_DIR"]=str(disk)
+        environment = fixture_environment()
+        environment["CRAFTING_TABLE_STORAGE_DIR"] = str(disk)
         if codex:
             workspace=root/"study"
             workspace.mkdir()
-            environment["ANTOU_CODEX_WORKSPACE"]=str(workspace)
+            environment["CRAFTING_TABLE_CODEX_WORKSPACE"] = str(workspace)
         procs=[]
         def start(*args):
             child=subprocess.Popen(args,cwd=root,env=environment,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=HIDDEN)
             procs.append(child)
             return child
-        def call(path,body=None,*,raw=False,owner=True):
-            token=(state/"owner.key").read_text().strip() if owner else None
-            headers={"Authorization":"Bearer "+token} if owner else {}
+        def call(path,body=None,*,raw=False):
+            token=(state/"owner.key").read_text().strip()
+            headers={"Authorization":"Bearer "+token}
             if body is not None:headers["Content-Type"]="application/json"
             req=Request(root_url+path,headers=headers,data=None if body is None else json.dumps(body).encode())
             with direct.open(req,timeout=8) as res:
@@ -152,7 +151,7 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             return matches[0]
         try:
             start(center,"--data",state,"serve","--port",str(port))
-            until(lambda:call("/api/v1/health",owner=False))
+            until(lambda: healthy(root_url))
             subprocess.run([center,"--data",state,"pair","desktop","--out",computer,"--server",root_url],
                 env=environment,stdout=subprocess.DEVNULL,creationflags=HIDDEN,check=True)
             start(worker,computer)
@@ -266,8 +265,8 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser()
-    p.add_argument("--center",type=Path,required=True)
-    p.add_argument("--worker",type=Path,required=True)
+    p.add_argument("--center", type=Path, default=CENTER_BIN)
+    p.add_argument("--worker", type=Path, default=WORKER_BIN)
     p.add_argument("--matlab",action="store_true")
     p.add_argument("--codex-account",action="store_true")
     p.add_argument("--large-files", action="store_true")

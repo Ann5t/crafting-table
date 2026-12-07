@@ -1,4 +1,4 @@
-package dev.antou.desk;
+package dev.craftingtable.desk;
 
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
@@ -29,18 +29,18 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 /** Connects the native Rust window to Android's document picker and Keystore. */
-public final class AntouActivity extends NativeActivity {
+public final class CraftingTableActivity extends NativeActivity {
     private static final int OPEN_DOCUMENT = 1;
     private static final int CREATE_DOCUMENT = 2;
     private static final String KEYSTORE = "AndroidKeyStore";
-    private static final String KEY_ALIAS = "dev.antou.desk.settings.v1";
+    private static final String KEY_ALIAS = "dev.craftingtable.desk.settings.v1";
     private static final String SETTINGS_KEY = "settings.v1";
     private static final String CIPHER = "AES/GCM/NoPadding";
     private static final int IV_LENGTH = 12;
     private static final int AUTH_TAG_BITS = 128;
 
     static {
-        System.loadLibrary("antou_mobile_platform");
+        System.loadLibrary("crafting_table_mobile_platform");
     }
 
     private final ExecutorService documents = Executors.newSingleThreadExecutor();
@@ -206,7 +206,7 @@ public final class AntouActivity extends NativeActivity {
     }
 
     private SharedPreferences settings() {
-        return getSharedPreferences("antou", MODE_PRIVATE);
+        return getSharedPreferences("crafting_table", MODE_PRIVATE);
     }
 
     private static SecretKey secretKey(boolean create) throws GeneralSecurityException, IOException {

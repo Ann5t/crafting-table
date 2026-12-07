@@ -1,22 +1,22 @@
-use crate::{NodeClient, net};
+use crate::{NodeClient, net, setting};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{env, time::Duration};
+use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
 const PROVIDERS: [(&str, &str, &str, &str); 2] = [
     (
         "deepseek",
-        "ANTOU_DEEPSEEK_KEY",
-        "ANTOU_DEEPSEEK_ENDPOINT",
+        "CRAFTING_TABLE_DEEPSEEK_KEY",
+        "CRAFTING_TABLE_DEEPSEEK_ENDPOINT",
         "https://api.deepseek.com/chat/completions",
     ),
     (
         "minimax",
-        "ANTOU_MINIMAX_KEY",
-        "ANTOU_MINIMAX_ENDPOINT",
+        "CRAFTING_TABLE_MINIMAX_KEY",
+        "CRAFTING_TABLE_MINIMAX_ENDPOINT",
         "https://api.minimax.cn/v1/chat/completions",
     ),
 ];
@@ -25,10 +25,7 @@ pub fn capabilities() -> Vec<&'static str> {
     let mut capabilities: Vec<&'static str> = PROVIDERS
         .iter()
         .filter_map(|&(name, key, _, _)| {
-            env::var(key)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .map(|_| name)
+            setting(key).filter(|v| !v.trim().is_empty()).map(|_| name)
         })
         .collect();
     if crate::research::codex_available() {
@@ -106,7 +103,7 @@ pub fn chat(job: &Value, remote: &NodeClient) -> Result<Value> {
             }
         }
     } else {
-        let Ok(key) = env::var(key_name) else {
+        let Some(key) = setting(key_name) else {
             return Ok(receipt.failure("credential", "此执行节点尚未配置模型凭据。"));
         };
         Zeroizing::new(key)
@@ -115,13 +112,11 @@ pub fn chat(job: &Value, remote: &NodeClient) -> Result<Value> {
         return Ok(receipt.failure("credential", "模型凭据格式无效。"));
     }
     // A center-managed key always goes to the fixed provider URL, even on a node with a legacy override.
-    let custom = (!managed).then(|| env::var(address_name).ok()).flatten();
+    let custom = (!managed).then(|| setting(address_name)).flatten();
     let Ok(address) = net::endpoint(custom.as_deref().unwrap_or(default_address)) else {
         return Ok(receipt.failure("network", "模型服务地址无效。"));
     };
-    let proxy = env::var("ANTOU_OUTBOUND_PROXY")
-        .ok()
-        .filter(|p| !p.trim().is_empty());
+    let proxy = setting("CRAFTING_TABLE_OUTBOUND_PROXY").filter(|p| !p.trim().is_empty());
     let Ok(http) = net::client(Duration::from_secs(240), proxy.as_deref()) else {
         return Ok(receipt.failure("network", "执行节点的模型代理配置无效。"));
     };

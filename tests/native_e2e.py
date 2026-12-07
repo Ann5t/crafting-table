@@ -21,6 +21,23 @@ from zipfile import ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 HTTP = build_opener(ProxyHandler({}))
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+BIN_SUFFIX = ".exe" if os.name == "nt" else ""
+CENTER_BIN = ROOT / "target" / "release" / f"crafting-table-center{BIN_SUFFIX}"
+WORKER_BIN = ROOT / "target" / "release" / f"crafting-table-worker{BIN_SUFFIX}"
+
+
+def fixture_environment():
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("CRAFTING_TABLE_", "ANTOU_", "NEXUS_"))
+    }
+    poppler = os.getenv("CRAFTING_TABLE_POPPLER_BIN")
+    if poppler is None:
+        poppler = os.getenv("ANTOU_POPPLER_BIN")
+    if poppler is not None:
+        environment["CRAFTING_TABLE_POPPLER_BIN"] = poppler
+    return environment
 
 
 def free_port():
@@ -37,6 +54,10 @@ def api(url, path, token=None, payload=None, raw=False):
     with HTTP.open(Request(url + path, data, headers), timeout=10) as res:
         result = res.read()
         return result if raw else json.loads(result)
+
+
+def healthy(url):
+    return api(url, "/api/health") == {"service": "crafting-table", "protocol": 1, "ok": True}
 
 
 def until(call, seconds=25):
@@ -83,8 +104,8 @@ class ModelFixture(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--center", required=True, type=Path)
-    parser.add_argument("--worker", required=True, type=Path)
+    parser.add_argument("--center", default=CENTER_BIN, type=Path)
+    parser.add_argument("--worker", default=WORKER_BIN, type=Path)
     parser.add_argument("--nexus", type=Path)
     parser.add_argument("--work-dir", type=Path, help="Parent directory for a disposable integration environment")
     args = parser.parse_args()
@@ -94,12 +115,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=args.work_dir) as td, ThreadingHTTPServer(("127.0.0.1", 0), ModelFixture) as fixture:
         root = Path(td).resolve()
         data_dir = root / "state"
-        environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("ANTOU_", "NEXUS_"))}
-        if os.getenv("ANTOU_POPPLER_BIN"):
-            environment["ANTOU_POPPLER_BIN"] = os.environ["ANTOU_POPPLER_BIN"]
-        environment.update(ANTOU_DEEPSEEK_KEY="local-fixture-only",
-                           ANTOU_DEEPSEEK_ENDPOINT=f"http://127.0.0.1:{fixture.server_port}/v1/chat/completions")
+        environment = fixture_environment()
+        environment.update(CRAFTING_TABLE_DEEPSEEK_KEY="local-fixture-only",
+                           CRAFTING_TABLE_DEEPSEEK_ENDPOINT=f"http://127.0.0.1:{fixture.server_port}/v1/chat/completions")
         fixture.requests = []
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         procs = []
@@ -112,7 +130,7 @@ def main():
 
         def launch_center():
             proc = start(center_bin, "--data", str(data_dir), "serve", "--port", str(port))
-            until(lambda: api(url, "/api/v1/health").get("service") == "antou")
+            until(lambda: healthy(url))
             return proc
 
         try:
@@ -144,7 +162,7 @@ def main():
             subprocess.run([center_bin, "--data", str(data_dir), "pair", "rpi4b", "--server", url,
                             "--out", str(pi_cfg)], check=True, env=environment, capture_output=True)
             pi_environment = environment.copy()
-            del pi_environment["ANTOU_DEEPSEEK_KEY"]
+            del pi_environment["CRAFTING_TABLE_DEEPSEEK_KEY"]
             pi = start(worker_bin, str(pi_cfg), env=pi_environment)
             until(lambda: any(d["id"] == "rpi4b" and "pdf" in d["caps"] and "deepseek" not in d["caps"]
                               for d in state()["devices"]))
@@ -325,7 +343,7 @@ def main():
                 base = f"http://127.0.0.1:{address}"
                 until(lambda: api(base, "/api/state", token).get("nodes"), 15)
                 snapshot = subprocess.run([worker_bin, "nexus-devices", base],
-                                          env={**environment, "ANTOU_NEXUS_TOKEN": token},
+                                          env={**environment, "CRAFTING_TABLE_NEXUS_TOKEN": token},
                                           check=True, capture_output=True)
                 result = json.loads(snapshot.stdout)
                 assert result["devices"] and result["version"] == "1.1.8"

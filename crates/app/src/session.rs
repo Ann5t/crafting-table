@@ -176,7 +176,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
     let codex_platform = platform.clone();
     std::thread::Builder::new()
-        .name("antou-network".into())
+        .name("crafting-table-network".into())
         .spawn(move || {
             let mut worker = Worker::new(platform.as_ref());
             while let Ok(command) = commands.recv() {
@@ -328,7 +328,7 @@ fn local_codex(ui: &MainWindow, platform: Arc<dyn Platform>, login: bool) {
     );
     let weak = ui.as_weak();
     if std::thread::Builder::new()
-        .name("antou-codex-login".into())
+        .name("crafting-table-codex-login".into())
         .spawn(move || {
             let status = platform
                 .local_codex_status(login)

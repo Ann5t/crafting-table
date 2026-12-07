@@ -6,8 +6,8 @@
 
 | 部件 | 0.2.0 的行为 |
 |---|---|
-| 中心 | `antou-center` 通过 axum 提供 API，SQLite 保存项目、会话、设备、租约和归档状态，文件按 SHA-256 存放。记录资料版本、任务前因后果、归档来源和结果的后续用途。模型密钥加密保存，登记设备按任务取用。 |
-| 执行端 | `antou-worker` 主动向中心领取本机任务，空闲时每 2 秒查询一次，执行中每 6 秒续约。先把回执写入本机，再送到中心。支持 Poppler、DeepSeek、MiniMax、Codex 原会话、MATLAB CPU 仿真与 GPU FFT、ARM 温度实测和存储接力。通过 `nexus-devices` 可只读查看 Nexus 1.1.8 设备。 |
+| 中心 | `crafting-table-center` 通过 axum 提供 API，SQLite 保存项目、会话、设备、租约和归档状态，文件按 SHA-256 存放。记录资料版本、任务前因后果、归档来源和结果的后续用途。模型密钥加密保存，登记设备按任务取用。 |
+| 执行端 | `crafting-table-worker` 主动向中心领取本机任务，空闲时每 2 秒查询一次，执行中每 6 秒续约。先把回执写入本机，再送到中心。支持 Poppler、DeepSeek、MiniMax、Codex 原会话、MATLAB CPU 仿真与 GPU FFT、ARM 温度实测和存储接力。通过 `nexus-devices` 可只读查看 Nexus 1.1.8 设备。 |
 | 原生界面 | Slint 负责桌面和移动布局，Windows 使用原生文件对话框与 DPAPI，Android 使用系统文档选择器和 Keystore。客户端在系统保护下保存连接凭据，应用带上状态游标来读取有变更的区段。桌面在对话旁展示证据，手机使用单列布局并跟随系统字号。 |
 | 项目线索 | 中心围绕关注词和对话中的未决问题，在资料、任务结果及获准的 RSS／Atom 订阅里复查。新证据带出处与下一步，匹配同一内容时合并，可归档与恢复。 |
 
@@ -47,11 +47,11 @@ Windows 与 Android 的平台适配层负责文件选择和凭据保护。Window
 
 手机、电脑和执行端通过配置的 HTTPS 地址访问中心，传输调度信息、项目文件和执行结果。应用使用系统 DNS 和可信证书验证。使用回环 HTTP 测试时，`localhost` 只解析到回环地址。
 
-模型调用和外部检索走实际执行设备的出口。需要显式使用代理时，给对应进程设置 `ANTOU_OUTBOUND_PROXY`。代理失败由任务报告，项目访问和执行端心跳继续使用中心连接。
+模型调用和外部检索走实际执行设备的出口。需要显式使用代理时，给对应进程设置 `CRAFTING_TABLE_OUTBOUND_PROXY`。代理失败由任务报告，项目访问和执行端心跳继续使用中心连接。
 
 ## Rust 实现
 
-首版使用一个 Cargo 工作区。服务入口为 `antou-center --data <目录> serve`，执行端入口为 `antou-worker <配对文件>`。桌面与移动应用、无界面程序共用任务与文件协议。服务端使用 Tokio 和 axum，应用使用 reqwest，执行端使用 ureq。远程中心连接使用 HTTPS。SQLite 和 rusqlite 管理元数据与持久任务队列。首次连接先访问 `GET /api/v1/health`，再使用凭据访问受保护的中心状态。工作区提交 Cargo.lock。[axum](https://docs.rs/axum/latest/axum/) · [rusqlite](https://docs.rs/rusqlite/latest/rusqlite/)
+首版使用一个 Cargo 工作区。服务入口为 `crafting-table-center --data <目录> serve`，执行端入口为 `crafting-table-worker <配对文件>`。桌面与移动应用、无界面程序共用任务与文件协议。服务端使用 Tokio 和 axum，应用使用 reqwest，执行端使用 ureq。远程中心连接使用 HTTPS。SQLite 和 rusqlite 管理元数据与持久任务队列。首次连接先访问 `GET /api/health`，再使用凭据访问受保护的中心状态。工作区提交 Cargo.lock。[axum](https://docs.rs/axum/latest/axum/) · [rusqlite](https://docs.rs/rusqlite/latest/rusqlite/)
 
 | 部分 | 实现决定 |
 |---|---|

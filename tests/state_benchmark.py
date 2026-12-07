@@ -10,10 +10,11 @@ from statistics import median
 import subprocess
 import tempfile
 from time import perf_counter
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from uuid import UUID
 
-from native_e2e import HIDDEN, api, free_port, stop, until
+from native_e2e import CENTER_BIN, HIDDEN, api, free_port, healthy, stop, until
 
 
 def sample(executable, folder):
@@ -21,8 +22,17 @@ def sample(executable, folder):
     url = f"http://127.0.0.1:{port}"
     process = subprocess.Popen([executable, "--data", folder, "serve", "--port", str(port)],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=HIDDEN)
+    def ready():
+        try:
+            return healthy(url)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            error.close()
+            return api(url, "/api/v1/health") == {"service": "antou", "protocol": 1, "ok": True}
+
     try:
-        until(lambda: api(url, "/api/v1/health")["ok"])
+        until(ready)
     except BaseException:
         stop(process)
         raise
@@ -81,13 +91,13 @@ def measure(executable, folder, job_count, requests):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--center", type=Path, action="append", required=True)
+    parser.add_argument("--center", type=Path, action="append")
     parser.add_argument("--jobs", type=int, default=2000)
     parser.add_argument("--requests", type=int, default=70)
     args = parser.parse_args()
     if args.jobs < 1 or args.requests < 1:
         parser.error("--jobs and --requests must be positive")
-    binaries = [path.resolve(strict=True) for path in args.center]
+    binaries = [path.resolve(strict=True) for path in args.center or [CENTER_BIN]]
     with tempfile.TemporaryDirectory(prefix="crafting-state-benchmark-") as scratch:
         folder = Path(scratch)
         populate(binaries[0], folder, args.jobs)
