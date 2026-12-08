@@ -2,13 +2,24 @@
 
 在 Windows 和 Android 上使用同一个工作台。对话、资料和任务由你自己的服务器同步，普通任务优先在云端执行。
 
+## 下载 0.3.0
+
+| 平台 | 安装包 |
+|---|---|
+| Windows | [x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/Crafting-Table-Setup-0.3.0-windows-x64.exe) |
+| Android 10 及以上 | [ARM64 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/Crafting-Table-0.3.0-android-arm64.apk) |
+| Linux 云服务器 | [x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-x86_64-unknown-linux-gnu.tar.gz) · [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) |
+| 树莓派（64 位系统） | [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) · [接入为独立执行端](packaging/linux/INSTALL.md#独立执行端) |
+
+[0.3.0 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.0) · [SHA-256 校验清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/SHA256SUMS.txt)
+
 ## 从零部署
 
-1. **装一次中心。** 在云机上解压与你的机器架构匹配的 Linux 服务包。支持引导安装的版本可运行 `sudo ./install-server.sh --guided`，输入自己的公网域名或 IP。安装器会启动服务、配置 HTTPS 并给出连接码。[Linux x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.5/crafting-table-0.2.5-x86_64-unknown-linux-gnu.tar.gz) · [Linux ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.5/crafting-table-0.2.5-aarch64-unknown-linux-gnu.tar.gz) · [部署步骤](packaging/linux/INSTALL.md#首次部署)
-2. **装客户端并连接。** 在「管理凭据或连接码」粘贴安装器给出的整行连接码，再点击「连接中枢」。在其他设备重复这一步即可同步。[Windows x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.5/Crafting-Table-Setup-0.2.5-windows-x64.exe) · [Android 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.5/Crafting-Table-0.2.5-android-arm64.apk)（Android 10 及以上，ARM64）
+1. **部署中枢。** 在云服务器上解压与机器架构匹配的服务包，运行 `sudo ./install-server.sh --guided`，输入自己的公网域名或 IP。安装器会启动服务、配置 HTTPS 并给出连接码。[部署步骤](packaging/linux/INSTALL.md#首次部署)
+2. **安装客户端并连接。** 在「管理凭据或连接码」粘贴整行连接码，再点击「连接中枢」。其他设备使用同一个连接码即可同步。
 3. **在软件里选模型。** 打开「设置 → 模型连接」，选择服务商并保存 API 密钥，或登录 Codex 订阅。可读取模型列表，也可手填模型 ID。聊天选项显示已接入且可执行的连接。
 
-[Windows 本机试用](docs/network-setup.md#windows-本机试用) · [云端 Codex 授权](docs/network-setup.md#云端-codex-授权) · [树莓派与独立执行端](docs/network-setup.md#接入独立执行端) · [0.2.5 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.5) · [SHA-256 清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.2.5/SHA256SUMS.txt)
+[Windows 本机试用](docs/network-setup.md#windows-本机试用) · [云端 Codex 授权](docs/network-setup.md#云端-codex-授权)
 
 ## 助手自动跟进
 

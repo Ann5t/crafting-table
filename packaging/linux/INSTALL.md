@@ -8,7 +8,7 @@
 
 在云安全组和系统防火墙放行公网 TCP 443。选择域名时，把 DNS 指向这台云机。也可以直接用自己的固定公网 IPv4 或 IPv6。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
 
-在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.5)
+在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.0)
 
 ```sh
 scp ./crafting-table-版本-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
@@ -25,7 +25,7 @@ cd ~/crafting-table-版本-x86_64-unknown-linux-gnu
 sudo ./install-server.sh --guided
 ```
 
-输入自己的公网域名或 IP。安装器会登记同机执行端、启动中心与 HTTPS 服务，在证书和健康接口通过检查后给出一行连接码。打开新版工作台，把这行粘贴到「管理凭据或连接码」，点「连接中心」。连接码包含管理凭据，请私下保管。
+输入自己的公网域名或 IP。安装器会登记同机执行端、启动中心与 HTTPS 服务，在证书和健康接口通过检查后给出一行连接码。打开新版工作台，把这行粘贴到「管理凭据或连接码」，点「连接中枢」。连接码包含管理凭据，请私下保管。
 
 如果证书还在签发，确认 DNS 和 TCP 443 后，从解压目录用下面的命令再查看。Linux 云机上的操作可用 `--public-address 你的域名或公网IP` 代替交互输入。只在服务器本机试用时，可以在引导中留下空白。
 
