@@ -1,53 +1,41 @@
 package dev.craftingtable.desk;
 
+import android.Manifest;
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
-import android.util.Base64;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
 import android.webkit.MimeTypeMap;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.security.GeneralSecurityException;
-import java.security.Key;
-import java.security.KeyStore;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Connects the native Rust window to Android's file and credential services. */
 public final class CraftingTableActivity extends NativeActivity {
     private static final int OPEN_DOCUMENT = 1;
     private static final int CREATE_DOCUMENT = 2;
-    private static final String KEYSTORE = "AndroidKeyStore";
-    private static final String KEY_ALIAS = "dev.craftingtable.desk.settings.v1";
-    private static final String SETTINGS_KEY = "settings.v1";
-    private static final String CIPHER = "AES/GCM/NoPadding";
-    private static final int IV_LENGTH = 12;
-    private static final int AUTH_TAG_BITS = 128;
+    private static final int NOTIFICATION_PERMISSION = 3;
 
     static {
         System.loadLibrary("crafting_table_mobile_platform");
     }
 
     private final ExecutorService documents = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean openedFromAssistant = new AtomicBoolean();
     private int pickerRequest;
     private long pickerTicket;
     private long nextDropTicket = 1;
@@ -61,6 +49,7 @@ public final class CraftingTableActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        handleAssistantIntent(getIntent());
         getWindow().getDecorView().setOnDragListener((view, event) -> {
             switch (event.getAction()) {
                 case DragEvent.ACTION_DRAG_STARTED:
@@ -78,6 +67,67 @@ public final class CraftingTableActivity extends NativeActivity {
                     return true;
             }
         });
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        handleAssistantIntent(intent);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        AssistantNotificationJob.foreground = true;
+        documents.execute(() -> AssistantNotificationJob.updateSchedule(this));
+    }
+
+    @Override
+    protected void onPause() {
+        AssistantNotificationJob.foreground = false;
+        super.onPause();
+    }
+
+    private void handleAssistantIntent(Intent intent) {
+        if (intent != null && AssistantNotificationJob.OPEN_ASSISTANT.equals(intent.getAction())) {
+            openedFromAssistant.set(true);
+        }
+    }
+
+    public boolean takeAssistantNotificationOpen() {
+        return openedFromAssistant.getAndSet(false);
+    }
+
+    public void notifyAssistant(String notification) {
+        AssistantNotificationJob.show(this, notification);
+    }
+
+    public void enableAssistantNotifications() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                            != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    && !getPreferences(MODE_PRIVATE).getBoolean("asked_notifications", false)) {
+                getPreferences(MODE_PRIVATE).edit().putBoolean("asked_notifications", true).apply();
+                requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+            } else {
+                Intent settings = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                try {
+                    startActivity(settings);
+                } catch (ActivityNotFoundException ignored) {
+                    return;
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request == NOTIFICATION_PERMISSION) {
+            documents.execute(() -> AssistantNotificationJob.updateSchedule(this));
+        }
     }
 
     private boolean dropDocument(DragEvent event) {
@@ -248,73 +298,14 @@ public final class CraftingTableActivity extends NativeActivity {
         return "application/octet-stream";
     }
 
-    public synchronized byte[] loadLocal(String record) throws GeneralSecurityException, IOException {
-        String stored = settings().getString(storageKey(record), null);
-        if (stored == null) {
-            return null;
-        }
-        ByteBuffer encoded = ByteBuffer.wrap(Base64.decode(stored, Base64.NO_WRAP));
-        if (encoded.remaining() < IV_LENGTH + AUTH_TAG_BITS / Byte.SIZE) {
-            throw new IOException("Stored local data is incomplete");
-        }
-        byte[] iv = new byte[IV_LENGTH];
-        encoded.get(iv);
-        byte[] encrypted = new byte[encoded.remaining()];
-        encoded.get(encrypted);
-        Cipher cipher = Cipher.getInstance(CIPHER);
-        cipher.init(Cipher.DECRYPT_MODE, secretKey(false), new GCMParameterSpec(AUTH_TAG_BITS, iv));
-        return cipher.doFinal(encrypted);
+    public byte[] loadLocal(String record) throws GeneralSecurityException, IOException {
+        return LocalRecords.load(this, record);
     }
 
-    public synchronized void storeLocal(String record, byte[] payload) throws GeneralSecurityException, IOException {
-        SharedPreferences.Editor settings = settings().edit();
-        if (payload == null) {
-            settings.remove(storageKey(record));
-        } else {
-            Cipher cipher = Cipher.getInstance(CIPHER);
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey(true));
-            byte[] iv = cipher.getIV();
-            if (iv.length != IV_LENGTH) {
-                throw new GeneralSecurityException("Invalid IV from Android Keystore");
-            }
-            byte[] encrypted = cipher.doFinal(payload);
-            byte[] stored = ByteBuffer.allocate(iv.length + encrypted.length).put(iv).put(encrypted).array();
-            settings.putString(storageKey(record), Base64.encodeToString(stored, Base64.NO_WRAP));
+    public void storeLocal(String record, byte[] payload) throws GeneralSecurityException, IOException {
+        LocalRecords.store(this, record, payload);
+        if ("connection".equals(record)) {
+            AssistantNotificationJob.updateSchedule(this);
         }
-        if (!settings.commit()) {
-            throw new IOException("Could not save local data");
-        }
-    }
-
-    private static String storageKey(String record) {
-        switch (record) {
-            case "connection": return SETTINGS_KEY;
-            case "drafts": return "drafts.v1";
-            default: throw new IllegalArgumentException("Unknown local record");
-        }
-    }
-
-    private SharedPreferences settings() {
-        return getSharedPreferences("crafting_table", MODE_PRIVATE);
-    }
-
-    private static SecretKey secretKey(boolean create) throws GeneralSecurityException, IOException {
-        KeyStore keyStore = KeyStore.getInstance(KEYSTORE);
-        keyStore.load(null);
-        Key existing = keyStore.getKey(KEY_ALIAS, null);
-        if (existing instanceof SecretKey) {
-            return (SecretKey) existing;
-        }
-        if (!create) {
-            throw new GeneralSecurityException("Connection settings key is unavailable");
-        }
-        KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE);
-        generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build());
-        return generator.generateKey();
     }
 }

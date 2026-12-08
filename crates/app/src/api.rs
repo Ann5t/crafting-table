@@ -1,5 +1,9 @@
 use crate::platform::{InputFile, Platform, Settings};
-use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    write::EncoderWriter,
+};
 use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
@@ -30,17 +34,23 @@ pub(crate) struct State {
     pub projects: Vec<Project>,
     pub materials: Vec<Material>,
     pub devices: Vec<Device>,
+    #[serde(default)]
+    pub clients: Vec<ClientDevice>,
     pub jobs: Vec<Job>,
     #[serde(default)]
     pub default: String,
     #[serde(default)]
     pub models: Models,
     #[serde(default)]
+    pub model_efforts: BTreeMap<String, String>,
+    #[serde(default)]
     pub connections: Option<BTreeMap<String, ModelConnection>>,
     #[serde(default)]
     pub features: Vec<String>,
     #[serde(default)]
     pub dot: Option<Dot>,
+    #[serde(default)]
+    pub assistant_followups: Vec<Followup>,
     #[serde(default)]
     pub notices: Option<Vec<Notice>>,
     #[serde(default)]
@@ -67,15 +77,45 @@ impl State {
             .map(|job| job.project.as_deref().unwrap_or_default())
     }
 
-    pub fn supports(&self, feature: &str) -> bool {
-        self.features.iter().any(|item| item == feature)
+    pub fn conversation_archived(&self, id: &str) -> Option<bool> {
+        self.conversations
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|conversation| conversation.id == id)
+            .map(|conversation| conversation.archived)
+            .or_else(|| {
+                self.jobs
+                    .iter()
+                    .find(|job| job.conversation == id)
+                    .map(|job| job.archived)
+            })
     }
 
-    pub fn has_codex(&self) -> bool {
-        self.default == "codex"
-            || !self.models.codex.is_empty()
-            || self.supports("codex")
-            || self.devices.iter().any(|device| device.supports("codex"))
+    pub fn recent_conversation(&self, project: &str, archived: bool) -> Option<&str> {
+        let is_assistant = |id: &str| self.dot.as_ref().is_some_and(|dot| dot.conversation == id);
+        if let Some(conversations) = &self.conversations {
+            return conversations
+                .iter()
+                .find(|thread| {
+                    !is_assistant(&thread.id)
+                        && thread.project.as_deref().unwrap_or_default() == project
+                        && thread.archived == archived
+                })
+                .map(|thread| thread.id.as_str());
+        }
+        self.jobs
+            .iter()
+            .find(|job| {
+                !is_assistant(&job.conversation)
+                    && job.project.as_deref().unwrap_or_default() == project
+                    && job.archived == archived
+            })
+            .map(|job| job.conversation.as_str())
+    }
+
+    pub fn supports(&self, feature: &str) -> bool {
+        self.features.iter().any(|item| item == feature)
     }
 }
 
@@ -92,14 +132,17 @@ pub(crate) struct StatePatch {
     projects: Option<Vec<Project>>,
     materials: Option<Vec<Material>>,
     devices: Option<Vec<Device>>,
+    clients: Option<Vec<ClientDevice>>,
     jobs: Option<Vec<Job>>,
     pub default: Option<String>,
     pub models: Option<Models>,
+    model_efforts: Option<BTreeMap<String, String>>,
     features: Option<Vec<String>>,
     #[serde(deserialize_with = "present")]
     connections: Option<Option<BTreeMap<String, ModelConnection>>>,
     #[serde(deserialize_with = "present")]
     dot: Option<Option<Dot>>,
+    assistant_followups: Option<Vec<Followup>>,
     #[serde(deserialize_with = "present")]
     notices: Option<Option<Vec<Notice>>>,
     #[serde(deserialize_with = "present")]
@@ -127,12 +170,15 @@ impl StatePatch {
             projects,
             materials,
             devices,
+            clients,
             jobs,
             default,
             models,
+            model_efforts,
             features,
             connections,
             dot,
+            assistant_followups,
             notices,
             conversations,
         );
@@ -188,12 +234,32 @@ pub(crate) struct JobReference {
     pub excerpt: String,
     pub revision: Option<u64>,
     pub sha: Option<String>,
+    pub url: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct Dot {
     pub conversation: String,
     pub unread: Option<String>,
+    pub unread_conversation: Option<String>,
+}
+
+impl Dot {
+    pub(crate) fn unread_update(&self) -> Option<(&str, &str)> {
+        Some((
+            self.unread.as_deref()?,
+            self.unread_conversation
+                .as_deref()
+                .unwrap_or(&self.conversation),
+        ))
+    }
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(crate) struct Followup {
+    pub conversation: String,
+    pub status: String,
+    pub next_check: Option<f64>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -216,23 +282,33 @@ pub(crate) struct Models {
     pub deepseek: String,
     pub minimax: String,
     pub codex: String,
+    #[serde(flatten)]
+    extra: BTreeMap<String, String>,
 }
 
 #[derive(Default, Deserialize, PartialEq)]
 pub(crate) struct ModelConnection {
     pub configured: bool,
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ModelCatalog {
     pub ids: Vec<String>,
     pub source: String,
+    #[serde(default)]
+    pub efforts: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct CloudCodexModel {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -256,7 +332,7 @@ impl Models {
             "deepseek" => &self.deepseek,
             "minimax" => &self.minimax,
             "codex" => &self.codex,
-            _ => "",
+            _ => self.extra.get(provider).map_or("", String::as_str),
         }
     }
 }
@@ -301,7 +377,13 @@ pub(crate) struct Material {
 pub(crate) struct Device {
     pub id: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub registered: bool,
+    #[serde(default)]
+    pub started: bool,
     #[serde(default)]
     pub caps: Vec<String>,
 }
@@ -310,6 +392,14 @@ impl Device {
     pub fn supports(&self, capability: &str) -> bool {
         self.caps.iter().any(|value| value == capability)
     }
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(crate) struct ClientDevice {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -331,28 +421,21 @@ pub(crate) struct Job {
     pub model: Option<String>,
     pub filename: Option<String>,
     #[serde(default)]
-    pub attachment_sha256: Option<String>,
-    #[serde(default)]
     pub attachment_text_length: u64,
+    #[serde(default)]
+    pub attachment_excerpt: String,
     pub message: Option<String>,
     pub actual_model: Option<String>,
-    pub provider_request: Option<String>,
     #[serde(default)]
-    pub credential_source: Option<String>,
-    #[serde(default)]
-    pub billing_source: Option<String>,
+    pub actual_effort: String,
     #[serde(default)]
     pub request_node: Option<String>,
     #[serde(default)]
     pub failure_code: Option<String>,
     #[serde(default)]
-    pub session: Option<String>,
+    pub recovery_hint: String,
     #[serde(default)]
-    pub workspace: Option<String>,
-    #[serde(default)]
-    pub workspace_revision: Option<String>,
-    #[serde(default)]
-    pub retry_of: Option<String>,
+    pub can_retry_elsewhere: bool,
     #[serde(default)]
     pub retried_as: Option<String>,
     pub pages: Option<u16>,
@@ -361,9 +444,17 @@ pub(crate) struct Job {
     #[serde(default)]
     pub outputs: Vec<Source>,
     #[serde(default)]
+    pub saved_parts: Vec<SavedPart>,
+    #[serde(default)]
     pub references: Vec<JobReference>,
     #[serde(default)]
     pub archived: bool,
+}
+
+#[derive(Deserialize, PartialEq)]
+pub(crate) struct SavedPart {
+    pub project: String,
+    pub part: String,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -397,7 +488,7 @@ pub(crate) struct MaterialUse {
     pub job: String,
     pub conversation: String,
     pub prompt: String,
-    pub sha: Option<String>,
+    pub revision: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -514,6 +605,27 @@ fn center_url(raw: &str) -> Result<Url, Error> {
     Ok(url)
 }
 
+pub(crate) fn connection_code(raw: &str) -> Option<Result<Settings, Error>> {
+    let encoded = raw.trim().strip_prefix("ct-connect-v1:")?;
+    Some((|| {
+        let invalid = || Error::from("连接码不完整。请重新复制中心提供的连接码。");
+        if encoded.is_empty() || encoded.len() > 8192 {
+            return Err(invalid());
+        }
+        let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?);
+        let settings: Settings = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        center_url(&settings.url)?;
+        if !valid_token(settings.token.trim()) {
+            return Err(invalid());
+        }
+        Ok(settings)
+    })())
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 1024 && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 pub(crate) struct Connection {
     url: Url,
     authorization: HeaderValue,
@@ -529,10 +641,7 @@ impl Connection {
     pub fn new(settings: &Settings) -> Result<Self, Error> {
         let url = center_url(&settings.url)?;
         let token = settings.token.trim();
-        if token.is_empty()
-            || token.len() > 1024
-            || token.bytes().any(|byte| !byte.is_ascii_graphic())
-        {
+        if !valid_token(token) {
             return Err("请输入有效的管理凭据。".into());
         }
         let value = Zeroizing::new(format!("Bearer {token}"));
@@ -561,7 +670,7 @@ impl Connection {
         format!("{:x}", hash.finalize())
     }
 
-    pub fn verify(&self) -> Result<State, Error> {
+    pub fn verify(&self, client_id: Option<&str>) -> Result<State, Error> {
         #[derive(Deserialize)]
         struct Health {
             service: String,
@@ -588,7 +697,7 @@ impl Connection {
                 checked(response)?;
             }
         }
-        self.get(&["api", "state"])
+        read_json(checked(self.state_request(client_id)?.send()?)?)
     }
 
     pub(crate) fn replies(&self, cursor: Option<&str>) -> Result<crate::replies::Updates, Error> {
@@ -601,18 +710,37 @@ impl Connection {
         read_json(checked(request.send()?)?)
     }
 
-    pub fn state(&self, cursor: Option<&str>) -> Result<StateUpdate, Error> {
-        let route = ["api", "state"];
+    fn state_request(
+        &self,
+        client_id: Option<&str>,
+    ) -> Result<reqwest::blocking::RequestBuilder, Error> {
         let request = self
-            .request("GET", &route)?
+            .request("GET", &["api", "state"])?
             .timeout(Duration::from_secs(12));
+        let platform = match std::env::consts::OS {
+            "windows" => "windows",
+            "android" => "android",
+            _ => "desktop",
+        };
+        Ok(match client_id {
+            Some(id) => request.query(&[("client", id), ("platform", platform)]),
+            None => request,
+        })
+    }
+
+    pub fn state(
+        &self,
+        cursor: Option<&str>,
+        client_id: Option<&str>,
+    ) -> Result<StateUpdate, Error> {
+        let request = self.state_request(client_id)?;
         let Some(cursor) = cursor else {
             return read_json(checked(request.send()?)?).map(StateUpdate::Full);
         };
         let response = checked(request.query(&[("cursor", cursor)]).send()?)?;
         match read_json(response) {
             Ok(update) => Ok(update),
-            Err(_) => self.state(None),
+            Err(_) => self.state(None, None),
         }
     }
 
@@ -677,6 +805,31 @@ impl Connection {
         Ok((decode_preview(&bytes)?, pages))
     }
 
+    pub fn attachment_text(&self, job: &str) -> Result<String, Error> {
+        #[derive(Deserialize)]
+        struct PreviewText {
+            text: String,
+        }
+        let file: PreviewText = self.get(&["api", "jobs", job, "attachment-text"])?;
+        Ok(file.text)
+    }
+
+    pub fn text_preview(&self, path: &[&str]) -> Result<String, Error> {
+        const LIMIT: usize = 128 * 1024;
+        let mut preview = Vec::new();
+        checked(self.request("GET", path)?.send()?)?
+            .take((LIMIT + 1) as u64)
+            .read_to_end(&mut preview)
+            .map_err(|_| "无法读取文件预览。")?;
+        let shortened = preview.len() > LIMIT;
+        preview.truncate(LIMIT);
+        let mut text = String::from_utf8_lossy(&preview).into_owned();
+        if shortened {
+            text.push_str("\n\n… 下载可查看完整文件。");
+        }
+        Ok(text)
+    }
+
     pub fn model_catalog(&self, provider: &str) -> Result<ModelCatalog, Error> {
         self.get(&["api", "connections", provider, "models"])
     }
@@ -700,14 +853,17 @@ impl Connection {
         &self,
         provider: &str,
         key: &str,
+        base_url: Option<&str>,
     ) -> Result<ModelConnection, Error> {
         #[derive(Serialize)]
         struct Update<'a> {
             key: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            base_url: Option<&'a str>,
         }
         let response = self
             .request("POST", &["api", "connections", provider])?
-            .json(&Update { key })
+            .json(&Update { key, base_url })
             .send()?;
         read_model_connection(response)
     }
@@ -1073,5 +1229,54 @@ mod tests {
         ] {
             assert!(center_url(raw).is_err(), "{raw}");
         }
+    }
+
+    #[test]
+    fn connection_codes_use_the_same_tls_and_credential_rules() {
+        let code = |url, token| {
+            let payload = serde_json::json!({"url":url, "token":token});
+            format!(
+                "ct-connect-v1:{}",
+                URL_SAFE_NO_PAD.encode(payload.to_string())
+            )
+        };
+        let pair = code("https://sync.example.com", "sample-owner-key");
+        let pair = connection_code(&format!(" {pair}\n"))
+            .and_then(Result::ok)
+            .unwrap();
+        assert_eq!(pair.url, "https://sync.example.com");
+        assert_eq!(pair.token, "sample-owner-key");
+        assert!(connection_code("sample-owner-key").is_none());
+        assert!(connection_code("ct-connect-v1:bad!").unwrap().is_err());
+        for (url, token) in [
+            ("http://sync.example.com", "owner"),
+            ("https://sync.example.com/?token=owner", "owner"),
+            ("https://sync.example.com", "bad token"),
+        ] {
+            assert!(connection_code(&code(url, token)).unwrap().is_err());
+        }
+        assert!(
+            connection_code(&code("http://127.0.0.1:8765", "owner"))
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn project_resume_uses_canonical_assignment_and_archive_filter() {
+        let state: State = serde_json::from_value(serde_json::json!({
+            "projects":[], "materials":[], "devices":[], "jobs":[],
+            "conversations":[
+                {"id":"archived", "project":"work", "archived":true},
+                {"id":"other", "project":"elsewhere", "archived":false},
+                {"id":"current", "project":"work", "archived":false},
+                {"id":"older", "project":"work", "archived":false}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(state.recent_conversation("work", false), Some("current"));
+        assert_eq!(state.recent_conversation("work", true), Some("archived"));
+        assert_eq!(state.recent_conversation("elsewhere", true), None);
+        assert_eq!(state.conversation_archived("archived"), Some(true));
     }
 }

@@ -18,6 +18,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import public_https
+
 
 BUNDLE = Path(__file__).resolve().parent
 STATE = Path("/var/lib/crafting-table")
@@ -29,7 +31,10 @@ UNITS = Path("/etc/systemd/system")
 RUN = Path("/run")
 ACCOUNT = "crafting-table"
 PREFIX = "crafting-table-"
-LOOPBACK = "http://127.0.0.1:8765"
+LOOPBACK = public_https.LOOPBACK
+HTTPS_CONFIG = Path("/etc/crafting-table-https")
+HTTPS_UNIT = f"{PREFIX}https.service"
+HTTPS_BINARY = f"{PREFIX}caddy"
 PAIRING = "node.device.json"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -136,6 +141,49 @@ def check_center():
     raise RuntimeError("工作台中心健康检查未通过。请查看 journalctl -u crafting-table-center。")
 
 
+def installed_public_origin():
+    location = HTTPS_CONFIG / "public-url"
+    if not available(location):
+        return None
+    try:
+        return public_https.public_origin(location.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise RuntimeError(f"已保存的公网地址无效。请检查 {location}。") from exc
+
+
+def print_connection_code(endpoint):
+    key = STATE / "owner.key"
+    if not available(key) or not key.is_file():
+        raise RuntimeError("还没有找到中心管理凭据。请先安装并启动工作台中心。")
+    print(public_https.connection_code(endpoint, key.read_text(encoding="utf-8").strip()))
+
+
+def export_connection_code(requested):
+    managed = installed_public_origin()
+    endpoint = requested or managed or LOOPBACK
+    if endpoint != LOOPBACK and not public_https.https_ready(endpoint, local=endpoint == managed, wait=8):
+        raise RuntimeError(
+            "HTTPS 尚未通过证书与工作台健康检查。请核对公网地址、TCP 443 和反代状态。"
+        )
+    print_connection_code(endpoint)
+
+
+def print_next_step(args):
+    endpoint = args.public_address or LOOPBACK
+    if args.public_address:
+        if not public_https.https_ready(endpoint, local=True):
+            print(f"中心和 HTTPS 服务已启动。{endpoint} 正等待有效证书。")
+            print("请核对公网 TCP 443 和 DNS，稍后运行 sudo ./install-server.sh --connection-code。")
+            print(f"证书日志：sudo journalctl -u {HTTPS_UNIT} -n 50")
+            return
+        print(f"公网 HTTPS 已通过证书与工作台健康检查 {endpoint}")
+    if not sys.stdout.isatty():
+        print(f"在私有终端运行 sudo ./install-server.sh --connection-code {endpoint} 查看连接码。")
+        return
+    print("在新版工作台的「管理凭据或连接码」粘贴下面一整行，再点「连接中心」。请自行保管连接码。")
+    print_connection_code(endpoint)
+
+
 class Installation:
     def __init__(self, args, scratch, uid, gid):
         self.args, self.scratch, self.uid, self.gid = args, scratch, uid, gid
@@ -234,6 +282,41 @@ class Installation:
         changed = self.publish(source, path, 0o600, self.uid, self.gid)
         return env_changed or changed
 
+    def prepare_https(self):
+        active, enabled = service_status(HTTPS_UNIT)
+        self.original_units[HTTPS_UNIT] = active, enabled
+        if active != "active":
+            public_https.ensure_free_port()
+        new_config_folder = not available(HTTPS_CONFIG)
+        directory(HTTPS_CONFIG, 0, 0, 0o755)
+        if new_config_folder:
+            HTTPS_CONFIG.chmod(0o755)
+        if not HTTPS_CONFIG.stat().st_mode & stat.S_IXOTH:
+            raise RuntimeError(f"HTTPS 服务需要读取安装器配置目录 {HTTPS_CONFIG}。")
+        binary = BIN / HTTPS_BINARY
+        current = ""
+        if available(binary) and self.args.caddy_archive is None:
+            current = command(binary, "version", capture=True, check=False).stdout
+        binary_changed = False
+        if not current.startswith(f"v{public_https.VERSION} ") and current.strip() != f"v{public_https.VERSION}":
+            print(f"正在准备公网 HTTPS 代理 Caddy {public_https.VERSION}。", flush=True)
+            source = public_https.obtain_caddy(self.scratch, self.args.caddy_archive)
+            binary_changed = self.publish(source, binary, 0o755, validation="version")
+
+        config = self.scratch / "Caddyfile"
+        config.write_text(public_https.caddyfile(self.args.public_address), encoding="utf-8")
+        try:
+            command("env", f"XDG_DATA_HOME={self.scratch}", f"XDG_CONFIG_HOME={self.scratch}",
+                    binary, "validate", "--config", config, "--adapter", "caddyfile", capture=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError("HTTPS 配置校验失败。\n" + exc.stderr.strip()) from exc
+        config_changed = self.publish(config, HTTPS_CONFIG / "Caddyfile", 0o644)
+        unit_changed = self.publish(BUNDLE / HTTPS_UNIT, UNITS / HTTPS_UNIT, 0o644)
+        origin = self.scratch / "public-url"
+        origin.write_text(self.args.public_address + "\n", encoding="utf-8")
+        self.publish(origin, HTTPS_CONFIG / "public-url", 0o600)
+        return binary_changed or config_changed or unit_changed
+
     def activate(self, name, changed):
         old_active, old_enabled = self.original_units[name]
         if old_active == "active" and old_enabled == "enabled" and not changed:
@@ -253,6 +336,7 @@ class Installation:
             for file in (BUNDLE / f"{PREFIX}{role}", BUNDLE / name):
                 if not file.is_file():
                     raise RuntimeError(f"安装包缺少 {file.name}")
+        https_changed = self.prepare_https() if self.args.public_address else None
         changed = {}
         for role in self.units:
             binary = f"{PREFIX}{role}"
@@ -273,6 +357,10 @@ class Installation:
                 check_center()
             if service_status(name)[0] != "active":
                 raise RuntimeError(f"请检查服务状态 {name}")
+        if https_changed is not None:
+            self.activate(HTTPS_UNIT, https_changed)
+            if service_status(HTTPS_UNIT)[0] != "active":
+                raise RuntimeError(f"HTTPS 服务未能启动。请查看 journalctl -u {HTTPS_UNIT}。")
         for role in self.units:
             if self.legacy[role][1] in ("enabled", "enabled-runtime"):
                 name = f"antou-{role}.service"
@@ -327,11 +415,39 @@ def parse_args():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--with-worker", action="store_true", help="同时安装云机上的同机执行端")
     mode.add_argument("--worker-only", action="store_true", help="只安装或迁移独立执行端")
+    public = parser.add_mutually_exclusive_group()
+    public.add_argument("--guided", action="store_true", help="输入公网域名或 IP，自动配置中心和 HTTPS")
+    public.add_argument("--public-address", help="直接指定要安装的公网 HTTPS 域名或 IP")
+    public.add_argument("--connection-code", nargs="?", const="", metavar="HTTPS地址",
+                        help="只显示连接码；省略地址时沿用上次设置")
+    parser.add_argument("--caddy-archive", type=Path, help="公网安装时使用预下载的官方 Caddy 发行包")
     parser.add_argument("--device-config", type=Path, help="独立执行端首次安装时使用的配对文件")
     parser.add_argument("--server", help="修改独立执行端的中心 HTTPS 地址并保留设备身份")
     args = parser.parse_args()
     if (args.device_config or args.server) and not args.worker_only:
         parser.error("--device-config 和 --server 需要与 --worker-only 一起使用。")
+    if args.worker_only and (args.guided or args.public_address or args.connection_code is not None):
+        parser.error("独立执行端不配置中心或 HTTPS。")
+    if args.connection_code is not None and (args.with_worker or args.caddy_archive):
+        parser.error("--connection-code 只查看连接码，请单独使用。")
+    if args.public_address is not None and not args.public_address.strip():
+        parser.error("--public-address 需要输入自己的公网域名或 IP。")
+    if args.guided:
+        try:
+            args.public_address = input("输入自己的公网域名或 IP（仅本机试用可留空）\n> ").strip()
+        except EOFError:
+            parser.error("未读到地址。无人值守安装可用 --public-address。")
+    if args.caddy_archive and not args.public_address:
+        parser.error("--caddy-archive 需要指定公网地址。")
+    if args.guided or args.public_address:
+        args.with_worker = True
+    for name in ("public_address", "connection_code"):
+        address = getattr(args, name)
+        if address and not (name == "connection_code" and address == LOOPBACK):
+            try:
+                setattr(args, name, public_https.public_origin(address))
+            except ValueError as exc:
+                parser.error(str(exc))
     if args.server:
         try:
             parsed = urllib.parse.urlsplit(args.server)
@@ -354,6 +470,9 @@ def main():
     if os.geteuid() != 0:
         raise RuntimeError("请用 sudo 运行服务端安装。")
     os.umask(0o077)
+    if args.connection_code is not None:
+        export_connection_code(args.connection_code)
+        return
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
     locks = [installer_lock(RUN / "crafting-table-install")]
@@ -381,6 +500,8 @@ def main():
             shutil.rmtree(scratch)
         for fd in locks:
             os.close(fd)
+    if args.guided or args.public_address:
+        print_next_step(args)
 
 
 if __name__ == "__main__":

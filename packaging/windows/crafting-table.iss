@@ -4,7 +4,7 @@
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
-#define ReleaseVersion "0.2.4"
+#define ReleaseVersion "0.2.5"
 
 [Setup]
 AppId={{CA51651F-8D1B-487D-AB27-79BFBA295681}
@@ -62,7 +62,7 @@ Source: "..\backup_center.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\docs\network-setup.md"; DestDir: "{app}"; DestName: "NETWORK-SETUP.md"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{cm:ProductName}"; Filename: "{app}\crafting-table.exe"; WorkingDir: "{app}"; Check: CanWriteMenuShortcut
+Name: "{group}\{cm:ProductName}"; Filename: "{app}\crafting-table.exe"; WorkingDir: "{app}"; AppUserModelID: "dev.craftingtable.desk"; Check: CanWriteMenuShortcut
 Name: "{group}\{cm:StartLocalCenter}"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "{code:LocalCenterArguments}"; WorkingDir: "{app}"; Check: CanWriteLocalCenterShortcut
 Name: "{userdesktop}\{cm:ProductName}"; Filename: "{app}\crafting-table.exe"; WorkingDir: "{app}"; Tasks: desktopicon; Check: CanWriteDesktopShortcut
 

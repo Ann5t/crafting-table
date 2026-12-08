@@ -1,8 +1,13 @@
-use serde_json::Value;
+use std::io::{Read, Seek};
+
+use image::ImageFormat;
+use serde_json::{Value, json};
 
 use crate::{
+    auth,
     error::{Problem, Result},
     library,
+    storage::Blob,
     validate::{MAX_INPUT, decode},
 };
 
@@ -10,6 +15,37 @@ pub(crate) struct Attachment<'a> {
     pub name: &'a str,
     pub bytes: Vec<u8>,
     pub convert_pages: bool,
+}
+
+pub(crate) fn image_mime(blob: &mut Blob) -> Result<Option<&'static str>> {
+    let mut header = [0; 16];
+    let bytes = match blob {
+        Blob::Disk(file) => {
+            let length = file.metadata()?.len().min(header.len() as u64) as usize;
+            file.read_exact(&mut header[..length])?;
+            file.rewind()?;
+            &header[..length]
+        }
+        Blob::Legacy(bytes) => &bytes[..bytes.len().min(header.len())],
+    };
+    Ok(match image::guess_format(bytes) {
+        Ok(ImageFormat::Jpeg) => Some("image/jpeg"),
+        Ok(ImageFormat::Png) => Some("image/png"),
+        Ok(ImageFormat::Gif) => Some("image/gif"),
+        Ok(ImageFormat::WebP) => Some("image/webp"),
+        _ => None,
+    })
+}
+
+pub(crate) fn image_metadata(mut blob: Blob, sha: Option<&str>) -> Result<Option<Value>> {
+    let Some(mime) = image_mime(&mut blob)? else {
+        return Ok(None);
+    };
+    let sha = match &blob {
+        Blob::Legacy(bytes) => auth::digest(bytes),
+        Blob::Disk(_) => sha.unwrap_or_default().to_owned(),
+    };
+    Ok(Some(json!({"mime":mime,"sha":sha,"bytes":blob.size()?})))
 }
 
 pub(crate) fn read<'a>(

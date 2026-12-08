@@ -16,6 +16,8 @@ const DEVICE_NAMES: &[(&str, &[&str])] = &[
     ("电脑", &["windows", "win"]),
     ("阿里云", &["center"]),
     ("云端", &["center"]),
+    ("中枢", &["center"]),
+    ("枢纽", &["center"]),
     ("中心", &["center"]),
 ];
 

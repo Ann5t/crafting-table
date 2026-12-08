@@ -1,5 +1,7 @@
 use super::{App, JsonInput, SMALL_JSON, download, payload};
-use crate::{discovery, error::Result, project_history, research, storage::now};
+use crate::{
+    discovery, error::Result, library::chat_materials, project_history, research, storage::now,
+};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -14,6 +16,10 @@ pub(super) fn routes() -> Router<App> {
         .route("/api/conversations/{id}/project", post(associate))
         .route("/api/projects/{p}/timeline", get(timeline).post(note))
         .route("/api/projects/{p}/sources", get(sources).post(edit_source))
+        .route(
+            "/api/projects/{p}/materials/from-chat",
+            post(save_chat_material),
+        )
         .route("/api/projects/{p}/materials/{id}/history", get(history))
         .route(
             "/api/projects/{p}/materials/{id}/versions/{revision}",
@@ -70,6 +76,17 @@ async fn history(
 ) -> Result<Json<Value>> {
     app.store
         .run(move |_, db| project_history::history(db, &p, &id))
+        .await
+        .map(Json)
+}
+async fn save_chat_material(
+    State(app): State<App>,
+    Path(p): Path<String>,
+    input: JsonInput,
+) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |store, db| chat_materials::save(store, db, &p, &body))
         .await
         .map(Json)
 }

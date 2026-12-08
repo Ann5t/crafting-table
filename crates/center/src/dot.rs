@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 pub(crate) mod assistant;
 mod evidence;
+pub(crate) mod followup;
 
 use crate::{
     error::{Problem, Result},
@@ -96,7 +97,7 @@ pub(crate) fn set_archive(db: &Connection, notice: &str, body: &Value) -> Result
         params![archived, notice],
     )? == 0
     {
-        return Err(Problem::missing("未找到这条 Dot 消息。"));
+        return Err(Problem::missing("未找到这条助手消息。"));
     }
     Ok(json!({"id":notice,"archived":archived}))
 }

@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::error::{Problem, Result};
 
 pub(crate) const MAX_TEXT: usize = 256 * 1024;
+const MAX_REASONING: usize = 8 * 1024;
 const MAX_ACTIVE: usize = 16;
 const MAX_EVENTS: usize = 256;
 const MAX_EVENT_BYTES: usize = 512 * 1024;
@@ -31,6 +32,7 @@ struct Feed {
 struct ActiveReply {
     sequence: u64,
     text: String,
+    thinking: bool,
     touched: time::Instant,
 }
 
@@ -39,6 +41,7 @@ pub(crate) struct Write {
     pub(crate) sequence: u64,
     pub(crate) offset: Option<usize>,
     pub(crate) text: String,
+    reasoning: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -46,6 +49,8 @@ struct Change {
     id: String,
     offset: Option<usize>,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -70,7 +75,13 @@ impl Replies {
     }
 
     pub(crate) fn publish(&self, id: String, write: Write) -> Result<()> {
-        if write.text.len() > MAX_TEXT || write.text.contains('\0') || write.sequence == 0 {
+        if write.sequence == 0
+            || write.text.len() > MAX_TEXT
+            || write.text.contains('\0')
+            || write.reasoning.as_ref().is_some_and(|content| {
+                !write.text.is_empty() || content.len() > MAX_REASONING || content.contains('\0')
+            })
+        {
             return Err(Problem::bad("回复片段格式无效或过长。"));
         }
         let mut result = Ok(());
@@ -127,34 +138,44 @@ impl Feed {
             .or_insert_with(|| ActiveReply {
                 sequence: 0,
                 text: String::new(),
+                thinking: false,
                 touched: time::Instant::now(),
             });
         if write.sequence <= reply.sequence {
             return Ok(());
         }
+        let thinking = write.reasoning.is_some();
+        let piece = write.reasoning.as_ref().unwrap_or(&write.text);
+        let limit = if thinking { MAX_REASONING } else { MAX_TEXT };
         match write.offset {
-            Some(offset) if offset == reply.text.len() && offset + write.text.len() <= MAX_TEXT => {
-                reply.text.push_str(&write.text);
+            Some(offset)
+                if thinking == reply.thinking
+                    && offset == reply.text.len()
+                    && offset + piece.len() <= limit =>
+            {
+                reply.text.push_str(piece);
             }
             Some(_) => return Err(Problem::conflict("请从头同步当前回复。")),
-            None => reply.text.clone_from(&write.text),
+            None => reply.text.clone_from(piece),
         }
         reply.sequence = write.sequence;
         reply.touched = time::Instant::now();
+        reply.thinking = thinking;
         self.sequence += 1;
-        self.event_bytes += write.text.len();
+        self.event_bytes += piece.len();
         self.events.push_back((
             self.sequence,
             Change {
                 id,
                 offset: write.offset,
                 text: write.text,
+                reasoning: write.reasoning,
             },
         ));
         while self.events.len() > MAX_EVENTS || self.event_bytes > MAX_EVENT_BYTES {
             if let Some((sequence, change)) = self.events.pop_front() {
                 self.oldest = sequence;
-                self.event_bytes -= change.text.len();
+                self.event_bytes -= change.reasoning.as_ref().unwrap_or(&change.text).len();
             }
         }
         Ok(())
@@ -185,7 +206,12 @@ impl Feed {
                 .map(|(id, reply)| Change {
                     id: id.clone(),
                     offset: None,
-                    text: reply.text.clone(),
+                    text: if reply.thinking {
+                        String::new()
+                    } else {
+                        reply.text.clone()
+                    },
+                    reasoning: reply.thinking.then(|| reply.text.clone()),
                 })
                 .collect()
         };

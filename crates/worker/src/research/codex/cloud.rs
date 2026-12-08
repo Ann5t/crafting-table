@@ -1,4 +1,4 @@
-use super::{Login, codex_executable, command, login_state, valid_model, workspace};
+use super::{Login, codex_executable, command, login_state, valid_effort, valid_model, workspace};
 use crate::NodeClient;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -317,7 +317,15 @@ impl Rpc {
                     .as_str()
                     .filter(|name| !name.is_empty())
                     .unwrap_or(id);
-                Some(json!({"id":id,"name":name}))
+                let efforts: Vec<_> = entry["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|option| option["reasoningEffort"].as_str())
+                    .filter(|effort| valid_effort(effort))
+                    .take(8)
+                    .collect();
+                Some(json!({"id":id,"name":name,"efforts":efforts,"default":entry["isDefault"]==true}))
             })
             .take(64)
             .collect())

@@ -1,9 +1,8 @@
 use crate::{
-    auth::Device,
     error::{Problem, Result},
-    jobs::{self, Artifact},
+    jobs::{Artifact, LiveJob},
     library, project_history,
-    storage::{Store, write_transaction},
+    storage::Store,
     validate::{bounded, identifier, uuid},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,7 +29,7 @@ pub(crate) fn previous_device(db: &Connection, conversation: &str) -> Result<Opt
     Ok(db
         .query_row(
             "SELECT device FROM codex_sessions WHERE conversation=?1
-             UNION ALL SELECT target FROM (SELECT target FROM jobs WHERE conversation=?1 AND provider='codex'
+             UNION ALL SELECT target FROM (SELECT target FROM jobs WHERE conversation=?1 AND kind='chat' AND provider='codex'
              AND (status IN ('queued','running') OR NOT EXISTS (SELECT 1 FROM conversation_projects WHERE id=?1))
              ORDER BY created,id LIMIT 1)
              LIMIT 1",
@@ -235,28 +234,17 @@ pub(crate) fn input(store: &Store, db: &Connection, job: &str, streamed: bool) -
     Ok(result)
 }
 
-pub(crate) fn leased_input(
-    store: &Store,
-    db: &mut Connection,
-    device: &Device,
-    body: &Value,
-) -> Result<Artifact> {
-    let tx = write_transaction(db)?;
-    device.authenticate(&tx)?;
-    let job = jobs::live_job(&tx, device, body)?;
+pub(crate) fn leased_input(store: &Store, db: &Connection, job: &LiveJob) -> Result<Artifact> {
     let project = job
         .project
         .as_deref()
-        .filter(|_| job.kind == "research")
         .ok_or_else(|| Problem::forbidden("当前任务无权读取科研输入。"))?;
-    let input = input_version(&tx, project, &job.id)?
+    let input = input_version(db, project, &job.id)?
         .ok_or_else(|| Problem::missing("任务没有指定输入资料。"))?;
     if input.bytes > crate::validate::MAX_MATERIAL {
         return Err(Problem::bad("输入原件超出大小限制。"));
     }
-    let artifact = serve_input(store, &tx, project, &job.id, &input)?;
-    tx.commit()?;
-    Ok(artifact)
+    serve_input(store, db, project, &job.id, &input)
 }
 
 pub(crate) fn complete(

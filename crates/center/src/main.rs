@@ -2,6 +2,7 @@ mod api;
 mod attachments;
 mod auth;
 mod cloud_codex;
+mod devices;
 mod discovery;
 mod dispatch;
 mod dot;
@@ -9,6 +10,8 @@ mod error;
 mod jobs;
 mod library;
 mod model_catalog;
+#[path = "../../../shared/model_providers.rs"]
+mod model_providers;
 mod previews;
 mod project_history;
 mod references;

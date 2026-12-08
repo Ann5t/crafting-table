@@ -8,14 +8,9 @@ use zeroize::Zeroizing;
 
 pub fn endpoint(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("地址格式无效"))?;
-    let local = match url.host() {
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
     ensure!(
-        url.host().is_some() && (url.scheme() == "https" || (url.scheme() == "http" && local)),
+        url.host().is_some()
+            && (url.scheme() == "https" || (url.scheme() == "http" && loopback(&url))),
         "远程连接需要 HTTPS，本机回环地址可使用 HTTP"
     );
     ensure!(
@@ -26,6 +21,15 @@ pub fn endpoint(raw: &str) -> Result<Url> {
         "地址应只包含协议、主机、端口与路径"
     );
     Ok(url)
+}
+
+pub(crate) fn loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
 }
 
 pub fn client(timeout: Duration, proxy: Option<&str>) -> Result<Agent> {

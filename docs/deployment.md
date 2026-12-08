@@ -52,7 +52,7 @@ curl --noproxy '*' -fsS http://127.0.0.1:8765/api/health
 
 ## 正式 0.2.1 的模型与 Windows 执行端
 
-默认 MiniMax 连接使用 MiniMax-M4，密钥由中心加密保存并授权给云端执行端。华为真机从中心收到真实回复。Windows 以 `windows` 身份登记，当前用户登录后由「Crafting Table Windows Worker」计划任务启动。手机把热仿真交给这台电脑后，原对话收到了 MATLAB R2026a 的结果。Windows 客户端保存的产物与中心摘要一致。[实测记录](verification.md#对话分派与-dot-验收)
+默认 MiniMax 连接使用 MiniMax-M4，密钥由中心加密保存并授权给云端执行端。华为真机从中心收到真实回复。Windows 以 `windows` 身份登记，当前用户登录后由「Crafting Table Windows Worker」计划任务启动。手机把热仿真交给这台电脑后，原对话收到了 MATLAB R2026a 的结果。Windows 客户端保存的产物与中心摘要一致。[实测记录](verification.md#对话分派与助手验收)
 
 随后通过正式中心接口在同一段对话提交 `thermal-test`，指定 `rpi4b` 读取这份 Windows 仿真原件的第 1 版。树莓派每秒读取一次板载温度，共得到 40.407、40.407、39.920、38.946 °C。结果中记录的输入 SHA-256 与电脑保存的仿真 JSON 一致。由原件版本也能查到这次板上任务及其结果。此时云端、Windows 和树莓派三个执行端均在线。
 

@@ -3,9 +3,10 @@ use slint::{Image, Model, SharedString};
 
 #[derive(Clone)]
 pub(crate) struct MediaItem {
-    pub id: SharedString,
-    pub kind: MediaKind,
+    id: SharedString,
+    kind: MediaKind,
     title: SharedString,
+    page: u16,
 }
 
 impl From<&TimelineItem> for MediaItem {
@@ -13,13 +14,23 @@ impl From<&TimelineItem> for MediaItem {
         Self {
             id: row.id.clone(),
             kind: row.media,
-            title: row.media_title.clone(),
+            title: row.attachment.clone(),
+            page: 1,
         }
     }
 }
 
 impl MediaItem {
-    fn request(&self, page: u16, thumbnail: bool, modern: bool) -> Command {
+    fn result(row: &TimelineItem, index: usize, title: SharedString) -> Self {
+        Self {
+            id: row.id.clone(),
+            kind: MediaKind::Pages,
+            title,
+            page: (index + 1) as u16,
+        }
+    }
+
+    fn preview(&self, page: u16, thumbnail: bool, modern: bool) -> Command {
         Command::Preview {
             job: self.id.to_string(),
             page,
@@ -33,48 +44,87 @@ impl MediaItem {
 pub(crate) struct Gallery {
     items: Vec<MediaItem>,
     position: usize,
-    pages: u16,
+    pdf_pages: Option<u16>,
+    output: Option<Output>,
+}
+
+struct Output {
+    index: i32,
+    path: Vec<String>,
 }
 
 impl Gallery {
-    pub(crate) fn open(ui: &MainWindow, id: &str) -> Option<Self> {
+    pub(crate) fn open(ui: &MainWindow, id: &str, result_page: i32) -> Option<Self> {
         let rows = ui.get_turns();
         let row = rows.iter().find(|row| row.id.as_str() == id)?;
-        let pages = u16::try_from(row.media_pages).ok()?.max(1);
-        let (items, position) = match row.media {
-            MediaKind::None => return None,
-            MediaKind::Image => {
-                let items: Vec<_> = rows
-                    .iter()
-                    .filter(|row| row.media == MediaKind::Image)
-                    .map(|row| MediaItem::from(&row))
-                    .collect();
-                let position = items.iter().position(|item| item.id.as_str() == id)? + 1;
-                (items, position)
+        let (items, position, pdf_pages) = if result_page > 0 {
+            let items: Vec<_> = row
+                .page_files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| MediaItem::result(&row, index, file.name))
+                .collect();
+            if result_page as usize > items.len() {
+                return None;
             }
-            MediaKind::Pdf | MediaKind::Pages => (vec![MediaItem::from(&row)], 1),
+            (items, result_page as usize, None)
+        } else {
+            match row.media {
+                MediaKind::None | MediaKind::Pages => return None,
+                MediaKind::Image => {
+                    let items: Vec<_> = rows
+                        .iter()
+                        .filter(|row| row.media == MediaKind::Image)
+                        .map(|row| MediaItem::from(&row))
+                        .collect();
+                    let position = items.iter().position(|item| item.id.as_str() == id)? + 1;
+                    (items, position, None)
+                }
+                MediaKind::Pdf => (
+                    vec![MediaItem::from(&row)],
+                    1,
+                    Some(u16::try_from(row.media_pages).ok()?.max(1)),
+                ),
+                MediaKind::Document | MediaKind::File => (vec![MediaItem::from(&row)], 1, None),
+            }
         };
         Some(Self {
             items,
             position,
-            pages,
+            pdf_pages,
+            output: None,
         })
     }
 
-    fn current(&self) -> &MediaItem {
-        &self.items[if self.images() { self.position - 1 } else { 0 }]
+    pub(crate) fn output(job: &str, index: i32, name: &str, path: Vec<String>) -> Self {
+        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        let kind = match ext.to_ascii_lowercase().as_str() {
+            "md" | "txt" | "json" | "csv" | "tsv" | "log" => MediaKind::Document,
+            _ => MediaKind::File,
+        };
+        Self {
+            items: vec![MediaItem {
+                id: job.into(),
+                title: name.into(),
+                kind,
+                page: 1,
+            }],
+            position: 1,
+            pdf_pages: None,
+            output: Some(Output { index, path }),
+        }
     }
 
-    fn images(&self) -> bool {
-        self.items[0].kind == MediaKind::Image
+    fn current(&self) -> &MediaItem {
+        &self.items[if self.pdf_pages.is_some() {
+            0
+        } else {
+            self.position - 1
+        }]
     }
 
     fn count(&self) -> usize {
-        if self.images() {
-            self.items.len()
-        } else {
-            usize::from(self.pages)
-        }
+        self.pdf_pages.map_or(self.items.len(), usize::from)
     }
 
     pub(crate) fn step(&mut self, by: i32) -> bool {
@@ -89,33 +139,38 @@ impl Gallery {
         true
     }
 
-    pub(crate) fn request(&self, ui: &MainWindow, modern: bool) -> Command {
-        ui.set_preview_title(self.current().title.clone());
-        ui.set_preview_save_label(if self.current().kind == MediaKind::Pages {
-            "保存当前页".into()
-        } else {
-            "保存原件".into()
-        });
+    pub(crate) fn request(&self, ui: &MainWindow, modern: bool) -> Option<Command> {
+        let item = self.current();
+        ui.set_preview_title(item.title.clone());
+        ui.set_preview_kind(item.kind);
         ui.set_preview_position(self.position as i32);
         ui.set_preview_count(self.count() as i32);
-        ui.set_preview_loading(true);
         ui.set_preview_error("".into());
-        self.current().request(
-            if self.images() {
-                1
-            } else {
-                self.position as u16
-            },
-            false,
-            modern,
-        )
+        ui.set_preview_text("".into());
+        ui.set_preview_loading(item.kind != MediaKind::File);
+        match item.kind {
+            MediaKind::File | MediaKind::None => None,
+            MediaKind::Document => Some(self.output.as_ref().map_or_else(
+                || Command::AttachmentText(item.id.to_string()),
+                |output| Command::TextPreview(output.path.clone()),
+            )),
+            _ => Some(item.preview(
+                if self.pdf_pages.is_some() {
+                    self.position as u16
+                } else {
+                    item.page
+                },
+                false,
+                modern,
+            )),
+        }
     }
 
     pub(crate) fn received(&mut self, ui: &MainWindow, image: Image, pages: Option<u16>) {
-        if self.current().kind == MediaKind::Pdf
+        if self.pdf_pages.is_some()
             && let Some(pages) = pages
         {
-            self.pages = pages;
+            self.pdf_pages = Some(pages);
             ui.set_preview_count(i32::from(pages));
         }
         ui.set_preview_loading(false);
@@ -123,44 +178,70 @@ impl Gallery {
     }
 
     pub(crate) fn download(&self) -> (Action, SharedString, i32) {
-        let action = if self.current().kind == MediaKind::Pages {
+        let item = self.current();
+        if let Some(output) = &self.output {
+            return (Action::DownloadOutput, item.id.clone(), output.index);
+        }
+        let action = if item.kind == MediaKind::Pages {
             Action::DownloadPage
         } else {
             Action::DownloadAttachment
         };
-        (action, self.current().id.clone(), self.position as i32)
+        (action, item.id.clone(), i32::from(item.page))
     }
 }
 
 pub(crate) fn next_thumbnail(ui: &MainWindow) -> Option<(MediaItem, Command)> {
     let model = ui.get_turns();
-    let (index, mut row) = (0..model.row_count())
+    for (index, mut row) in (0..model.row_count())
         .rev()
         .filter_map(|index| model.row_data(index).map(|row| (index, row)))
-        .filter(|(_, row)| row.media != MediaKind::None)
+        .filter(|(_, row)| {
+            matches!(row.media, MediaKind::Image | MediaKind::Pdf) || row.page_files.row_count() > 0
+        })
         .take(8)
-        .find(|(_, row)| !row.thumbnail_requested)?;
-    row.thumbnail_requested = true;
-    let item = MediaItem::from(&row);
-    model.set_row_data(index, row);
-    let command = item.request(1, true, true);
-    Some((item, command))
+    {
+        if matches!(row.media, MediaKind::Image | MediaKind::Pdf) && !row.thumbnail_requested {
+            row.thumbnail_requested = true;
+            let item = MediaItem::from(&row);
+            model.set_row_data(index, row);
+            let command = item.preview(1, true, true);
+            return Some((item, command));
+        }
+        if let Some((index, mut file)) = row
+            .page_files
+            .iter()
+            .take(6)
+            .enumerate()
+            .find(|(_, file)| !file.requested)
+        {
+            file.requested = true;
+            let item = MediaItem::result(&row, index, file.name.clone());
+            row.page_files.set_row_data(index, file);
+            let command = item.preview(item.page, true, true);
+            return Some((item, command));
+        }
+    }
+    None
 }
 
 pub(crate) fn show_thumbnail(ui: &MainWindow, item: &MediaItem, image: Image, pages: Option<u16>) {
     let model = ui.get_turns();
-    if let Some((index, mut row)) = model
-        .iter()
-        .enumerate()
-        .find(|(_, row)| row.id == item.id && row.media == item.kind)
-    {
-        row.thumbnail = image;
-        row.thumbnail_requested = true;
-        if row.media == MediaKind::Pdf
-            && let Some(pages) = pages
-        {
-            row.media_pages = i32::from(pages);
+    if let Some((index, mut row)) = model.iter().enumerate().find(|(_, row)| row.id == item.id) {
+        if item.kind == MediaKind::Pages {
+            let index = usize::from(item.page - 1);
+            if let Some(mut file) = row.page_files.row_data(index) {
+                file.thumbnail = image;
+                row.page_files.set_row_data(index, file);
+            }
+        } else if row.media == item.kind {
+            row.thumbnail = image;
+            if row.media == MediaKind::Pdf
+                && let Some(pages) = pages
+            {
+                row.media_pages = i32::from(pages);
+            }
+            model.set_row_data(index, row);
         }
-        model.set_row_data(index, row);
     }
 }

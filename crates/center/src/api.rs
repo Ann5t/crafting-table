@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
-    sync::Semaphore,
+    sync::{Notify, Semaphore},
 };
 use tokio_util::io::ReaderStream;
 
@@ -27,7 +27,7 @@ use crate::{
     cloud_codex, dot,
     error::{Problem, Result},
     jobs::{self, Artifact},
-    library, model_catalog, previews, replies, research,
+    library, model_catalog, previews, replies,
     search::{self, Criteria},
     storage::{Blob, StagedBlob, Store, write_transaction},
     synchronization,
@@ -48,6 +48,7 @@ struct App {
     uploads: Arc<Semaphore>,
     previews: Arc<Semaphore>,
     replies: replies::Replies,
+    job_ready: Arc<Notify>,
     cloud_codex: cloud_codex::CloudCodex,
 }
 
@@ -58,14 +59,24 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         uploads: Arc::new(Semaphore::new(4)),
         previews: Arc::new(Semaphore::new(2)),
         replies: replies::Replies::new(),
+        job_ready: Arc::new(Notify::new()),
         cloud_codex: cloud_codex::CloudCodex::default(),
     };
     let owner_routes = Router::new()
         .merge(project_routes::routes())
         .route("/api/state", get(get_state))
         .route(
+            "/api/devices/{kind}/{id}/name",
+            post(rename_device).layer(DefaultBodyLimit::max(SMALL_JSON)),
+        )
+        .route(
             "/api/dot/read",
             post(mark_dot_read).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route("/api/assistant/notification", get(assistant_notification))
+        .route(
+            "/api/assistant/followups/{conversation}",
+            post(set_followup).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/replies", get(live_replies))
         .route("/api/search", get(search_records))
@@ -105,6 +116,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         )
         .route("/api/artifacts/{job}/{name}", get(artifact))
         .route("/api/jobs/{job}/attachment", get(job_attachment))
+        .route("/api/jobs/{job}/attachment-text", get(job_attachment_text))
         .route("/api/previews/{job}/{source}/{page}", get(media_preview))
         .route(
             "/api/config",
@@ -279,20 +291,39 @@ fn payload(input: JsonInput) -> Result<Value> {
 #[derive(Deserialize)]
 struct StateQuery {
     cursor: Option<String>,
+    client: Option<String>,
+    platform: Option<String>,
 }
 
 async fn get_state(
     State(app): State<App>,
     query: std::result::Result<Query<StateQuery>, QueryRejection>,
 ) -> Result<Json<synchronization::StateResponse>> {
-    let cursor = query.ok().and_then(|Query(query)| query.cursor);
+    let query = query.ok().map(|Query(query)| query);
     app.store
         .run(move |store, db| {
+            if let Some(query) = &query
+                && let (Some(id), Some(platform)) = (&query.client, &query.platform)
+            {
+                crate::devices::touch(db, id, platform)?;
+            }
             Ok(synchronization::response(
                 jobs::state(store, db)?,
-                cursor.as_deref(),
+                query.as_ref().and_then(|query| query.cursor.as_deref()),
             ))
         })
+        .await
+        .map(Json)
+}
+
+async fn rename_device(
+    State(app): State<App>,
+    Path((kind, id)): Path<(String, String)>,
+    input: JsonInput,
+) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| crate::devices::rename(db, &kind, &id, &body))
         .await
         .map(Json)
 }
@@ -443,6 +474,25 @@ async fn mark_dot_read(State(app): State<App>, input: JsonInput) -> Result<Json<
         .map(Json)
 }
 
+async fn assistant_notification(State(app): State<App>) -> Result<Json<dot::assistant::Status>> {
+    app.store
+        .run(|_, db| dot::assistant::status(db))
+        .await
+        .map(Json)
+}
+
+async fn set_followup(
+    State(app): State<App>,
+    Path(conversation): Path<String>,
+    input: JsonInput,
+) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| dot::followup::set_paused(db, &conversation, &body))
+        .await
+        .map(Json)
+}
+
 async fn material_action(
     State(app): State<App>,
     Path(project): Path<String>,
@@ -541,6 +591,17 @@ async fn job_attachment(State(app): State<App>, Path(job): Path<String>) -> Resu
     download(artifact).await
 }
 
+async fn job_attachment_text(
+    State(app): State<App>,
+    Path(job): Path<String>,
+) -> Result<Json<Value>> {
+    let text = app
+        .store
+        .run(move |_, db| jobs::attachment_text(db, &job))
+        .await?;
+    Ok(Json(json!({"text":text})))
+}
+
 #[derive(Deserialize)]
 struct PreviewQuery {
     #[serde(default)]
@@ -591,10 +652,13 @@ async fn retry_task(
     input: JsonInput,
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
-    app.store
-        .run(move |_, db| jobs::retry(db, &job, &body))
-        .await
-        .map(Json)
+    let result = app
+        .store
+        .run(move |store, db| jobs::retry(store, db, &job, &body))
+        .await?;
+    app.job_ready.notify_waiters();
+    app.replies.refresh(None);
+    Ok(Json(result))
 }
 
 async fn submit(State(app): State<App>, input: JsonInput) -> Result<(StatusCode, Json<Value>)> {
@@ -603,6 +667,7 @@ async fn submit(State(app): State<App>, input: JsonInput) -> Result<(StatusCode,
         .store
         .run(move |store, db| jobs::submit(store, db, body))
         .await?;
+    app.job_ready.notify_waiters();
     app.replies.refresh(None);
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -648,10 +713,29 @@ async fn claim(
     input: JsonInput,
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
-    app.store
-        .run(move |store, db| jobs::claim(store, db, &device, &body))
-        .await
-        .map(Json)
+    let claim = || {
+        let device = device.clone();
+        let body = body.clone();
+        app.store
+            .run(move |store, db| jobs::claim(store, db, &device, &body))
+    };
+    let ready = app.job_ready.notified();
+    tokio::pin!(ready);
+    // Subscribe before checking the queue so a concurrent submission cannot slip past us.
+    ready.as_mut().enable();
+    let mut job = claim().await?;
+    if job.is_null() && body["wait_for_job"] == true {
+        if tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .is_ok()
+        {
+            job = claim().await?;
+        }
+        if job.is_null() {
+            return Ok(Json(json!({"idle":true})));
+        }
+    }
+    Ok(Json(job))
 }
 
 async fn pulse(
@@ -702,7 +786,7 @@ async fn node_input(
     let body = payload(input)?;
     let artifact = app
         .store
-        .run(move |store, db| research::leased_input(store, db, &device, &body))
+        .run(move |store, db| jobs::leased_input(store, db, &device, &body))
         .await?;
     download(artifact).await
 }

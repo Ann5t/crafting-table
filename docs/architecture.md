@@ -12,7 +12,7 @@
 | 推进项目 | 同一项目有多段对话和一份共享资料池。本人可增删、改名，AI 按授权读取、引用或整理。保留版本、来源、运行记录与产物去向。普通对话可归到已有项目。 |
 | 跨设备执行 | 云端能做的就地处理。专用任务分派到 Windows 的已有工作会话或板上实际环境。执行设备可直接请求获授权模型，断线后补报。 |
 | 掌握模型和费用 | 中心管理默认连接，单次可指定模型和执行位置。分别记录请求发起设备、所用模型与计费来源。DeepSeek、MiniMax 接 API，Pro 100 通过设备上已登录的 Codex 接续原会话，目标型号为 GPT‑6.2 Sol。 |
-| 回顾与主动发现 | 归档、跨项目检索、时间线可找回原始问题和依据。Dot 围绕未决问题推送有出处且有新意的线索，重复内容保持安静，未回复也能归档找回。 |
+| 回顾与主动发现 | 归档、跨项目检索、时间线可找回原始问题和依据。助手围绕未决问题推送有出处且有新意的线索，重复内容保持安静。 |
 
 浅暖白底、深灰中文正文、舒适字号与留白，接近 Codex 的阅读习惯。普通正文用比例字体，等宽字体留给代码。桌面左侧是项目和最近对话，正文与底部输入框对齐，执行设备在「任务选项」中选择。桌面可在对话旁查看依据与产物。手机用单列，默认正文 17 逻辑像素并跟随系统字号，输入区和附件动作靠近底部。上传、断网、失败与完成有明确反馈，新增结果保留正在阅读的位置。切换项目或重开应用时，可继续编辑本机保存的文字草稿。常用按钮直接描述动作，任务选项有单次变更时会显示提示。[0.1.2 桌面参考图](screenshots/工作台-Windows.png) · [0.1.2 手机参考图](screenshots/工作台-360px.png)
 
@@ -23,7 +23,7 @@
 | 中心 | `crafting-table-center` 通过 axum 提供 API，SQLite 保存项目、会话、设备、租约和归档状态，文件按 SHA-256 存放。记录资料版本、任务前因后果、归档来源和结果的后续用途。模型密钥加密保存，登记设备按任务取用。 |
 | 执行端 | `crafting-table-worker` 主动向中心领取本机任务，空闲时每 2 秒查询一次，执行中每 6 秒续约。先把回执写入本机，再送到中心。支持 Poppler、DeepSeek、MiniMax、Codex 原会话、MATLAB CPU 仿真与 GPU FFT、ARM 温度实测和存储接力。通过 `nexus-devices` 可只读查看 Nexus 1.1.8 设备。 |
 | 原生界面 | Slint 负责桌面和移动布局，Windows 使用原生文件对话框与 DPAPI，Android 使用系统文档选择器和 Keystore。客户端在系统保护下保存连接凭据，应用带上状态游标来读取有变更的区段。桌面在对话旁展示证据，手机使用单列布局并跟随系统字号。 |
-| Dot | 每个中心提供一条固定的 Dot 对话。项目的新资料或任务结果会唤醒已登记的跟进。中心保存有新意的回报和原文版本，Windows 和 Android 同步同一条消息和已读状态。以前的资料匹配记录可通过搜索找回。 |
+| 工作台助手 | 普通对话和项目对话都可以在有待定事项时自动触发一次后台复查。原对话收到有新依据的消息和可打开的出处，Windows 和 Android 同步消息及已读状态。早期已登记的项目跟进仍能接收项目证据。 |
 
 资料原件最多 256 MiB，可由应用或设备分块上传、流式下载。对话附件、正文提取和专用科研工具的结构化输入上限为 12 MiB。每个 PDF 最多 100 页，转换输出上限 40 MiB。自 0.2.1 起，客户端统一用对话附件提交原件。中心将明确的逐页转图指令匹配到本机工具，并保留旧版专用任务格式以继续查看、派发和重跑历史任务。
 
@@ -73,15 +73,29 @@ Windows 与 Android 的平台适配层负责文件选择和凭据保护。Window
 | 资料与工程原件 | SQLite 存项目、版本、权限、内容摘要和上下游引用。资料及产物原件在中心文件系统按摘要存放。执行端按任务授权下载指定版本，以有界缓冲流式收发。上传写临时文件、校验后发布原件，再通过数据库事务登记可见版本。回传按领取凭证幂等提交，确认重跑后通过新任务标识关联原任务。 |
 | 中断与恢复 | 领取时发任务租约，设备保存待回传回执。关手机后任务继续。网络恢复后补报，重复回报只提交一次结果。设备进程退出后，按工具的检查点决定是否能续跑。结果未知的付费推理和有副作用的实测进入待确认。 |
 | 模型与已有会话 | 模型连接、执行位置、出网路径分别选择。云端和获准的设备均可直接请求所选模型，凭据依连接和节点授权。Codex 由所在设备预先绑定会话编号和工作目录，记录实际工作目录及完整 Git 提交标识，恢复后核对新增结果仍归原会话。Pro 100 单独验证账号、目标部署与实际计费，额度异常保留停点。[Codex 会话接口](https://learn.chatgpt.com/docs/app-server) |
-| Dot 后台跟进 | 中心按项目保存用户明确交代的问题。资料或结果提交后唤醒 SQLite 队列，领取失败或进程重启后可恢复。默认 DeepSeek 或 MiniMax 可用时，中心请求无工具的证据判断。只有回复附的引文能在具体版本中核对才写入回复。默认 Codex 或无可用 API 时，后台可核对明确的实测片段。 |
+| 助手后台跟进 | 普通对话完成后，如果出现可能随时间变化且尚未确定的事项，中心在同一对话下排入一次延迟复查。执行端优先处理用户当前的请求。继续聊天或归档会取消旧检查，丢失租约的检查最多恢复一次。只有选择所用连接能核对的公开来源、并确认有值得提醒的新进展时，才回到原对话发消息。 |
 
 日常安装分为客户端和服务端。Windows 与 Android 共用客户端代码，移动适配负责 Android 启动、系统文件选择与本机凭据存储，随 APK 交付。Linux 服务包包含中心和执行端。中心负责数据、同步与任务分派，执行端负责模型调用及工具任务，也可以独立安装到 Windows 或树莓派。
 
-Dot 的触发和结果送达用工作台现有的 Rust、SQLite 和跨端同步实现。跟进消息与引用同事务提交。前台对话选择项目后，支持工具的模型可通过原有执行端检索、读取该项目的资料，权限随这一轮的执行租约。后台只检查已登记项目里的新资料和结果。 [OpenDot 调度与去重](https://github.com/defog-ai/opendot/blob/687c15b5ca18c0b90853a8b02e33158e3fae5e6b/src/opendot/schedules.py#L208-L285) · [DeepSeek Harness 对话送达](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/subsystems/schedule.md#L125-L142) · [Pi Durable 的信号与恢复](https://github.com/earendil-works/pi/blob/1174d0a0469da799fae5ebb24bd175bdb35acb37/packages/durable/README.md#signals)
+后台复查复用中心的 SQLite 队列、执行租约和同步，默认等待 45 分钟。复查到期后的领取窗口为 12 小时，每个中心 24 小时内最多领取八次。Codex 用独立的只读会话执行实时搜索。DeepSeek 使用公开搜索接口，MiniMax 的搜索需要支持 Token Plan 搜索的凭据。执行端核对实际检索结果中的链接及引文，中心在同一事务提交提醒和出处。完成或已经买到的事项、重复结论和无来源的结果保持安静。 [Codex 实时搜索](https://learn.chatgpt.com/docs/web-search) · [DeepSeek Search & Fetch](https://api-docs.deepseek.com/guides/search/) · [MiniMax Search](https://github.com/MiniMax-AI/MiniMax-Coding-Plan-MCP)
+
+项目跟进和队列恢复的设计参考了开源实现。 [OpenDot 调度与去重](https://github.com/defog-ai/opendot/blob/687c15b5ca18c0b90853a8b02e33158e3fae5e6b/src/opendot/schedules.py#L208-L285) · [DeepSeek Harness 对话送达](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/subsystems/schedule.md#L125-L142) · [Pi Durable 的信号与恢复](https://github.com/earendil-works/pi/blob/1174d0a0469da799fae5ebb24bd175bdb35acb37/packages/durable/README.md#signals)
+
+侧栏的「助手」显示最近发回原对话的进展，以及待复查、正在复查和已暂停的事项。点击进展可回到原对话查看。暂停立即停止待执行的检查，也忽略正在运行的检查返回的旧结果。Windows 安装版在客户端运行期间显示系统通知。Android 从同一 HTTPS 中心获取未读标记，后台检查间隔至少 15 分钟，由系统调度。助手页可打开 Android 系统通知设置。[Windows 安装标识](https://learn.microsoft.com/en-us/windows/win32/shell/enable-desktop-toast-with-appusermodelid) · [Android 后台调度](https://developer.android.com/reference/android/app/job/JobInfo.Builder#setPeriodic(long))
+
+「设置 → 设备」展示每台设备在线状态和已报告的能力。PDF 转图及允许迁移的只读 API 对话失败后，可以确认切换到另一台在线执行端。用途依赖原设备或工作目录的任务保留原设备，已有 Codex 会话继续沿用其绑定。回执保存原任务与重跑之间的关系。
+
+项目资料和聊天附件支持读取 DOCX、XLSX 和 PPTX 中可提取的文本。扫描 PDF 可以用中心的 Poppler 和 Tesseract 提取文字。将 `CRAFTING_TABLE_TESSERACT_BIN` 指向 Tesseract 的绝对路径，已有中英文识别包时设置 `CRAFTING_TABLE_OCR_LANG=chi_sim+eng`。原件始终可下载。[Tesseract 命令行](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html)
 
 ## 模型连接与 Codex
 
-在「设置 → 模型连接」填写 DeepSeek 或 MiniMax 的密钥。设置默认连接时，先选服务商，再从该服务商的型号里选择。型号列表可向已配置的服务商刷新。中心加密保存凭据，已配对的执行端凭当前任务取用。输入框的滑杆图标可为这一次请求选择模型和执行位置。云端及设备进程可用 `CRAFTING_TABLE_OUTBOUND_PROXY` 设置自己的公网代理。PDF 转图直接使用 Poppler。
+「设置 → 模型连接」为各服务商保存默认模型和思考强度。对话的「任务选项」可单独选择执行位置、服务商、模型和思考强度。界面按厂商显示模型，并按模型显示可用档位。Codex 的档位由登录后的模型目录返回。回复用一行文字显示中枢或设备、服务商、模型和已应用的档位。[DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/) · [MiniMax OpenAI 兼容接口](https://platform.minimax.io/docs/api-reference/text-openai-api) · [Codex 模型目录](https://learn.chatgpt.com/docs/app-server#models)
+
+只发附件时，中枢保存原件及用户消息，下一条问题才创建模型请求。带文字时保留用户输入，附件和引用资料独立提供给执行端。对话直接展示图片、PDF 预览和文档提取的正文。PDF 转图结果以文件展示，可在单张预览里下载，也可以一次下载含全部原图的 ZIP。
+
+在「设置 → 模型连接」选择服务商并保存密钥。聊天只展示有在线执行端和可选模型的连接。可设置各连接的默认模型，也可把一项连接设为聊天默认。密钥由中心加密保存，执行端凭当前任务的租约取得对应密钥和请求地址。云端及设备进程可用 `CRAFTING_TABLE_OUTBOUND_PROXY` 设置自己的公网代理。PDF 转图使用 Poppler。
+
+OpenAI API、OpenRouter、Google Gemini、通义千问、Kimi、智谱 GLM、xAI Grok 和自定义网关共用现有 Rust Chat Completions 调用与流式转发。模型目录从对应基础地址的 `/models` 读取，没有目录时可以在设置里手填模型 ID。自定义回环地址由中枢同机的执行端调用。服务商预设定义在 [model_providers.rs](../shared/model_providers.rs)。[Pi 模型配置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md) · [DeepSeek Harness 模型接入](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.zh.md)
 
 在执行设备安装官方 Codex CLI，并为工作台执行端设置 `CRAFTING_TABLE_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 或 Android 可在「设置 → 模型连接 → Codex 订阅」发起云端登录。中心的本机执行端通过标准输入输出运行 Codex App Server，中心只在内存中转交一次性设备码。官方 Codex 在执行端保存授权并提供可选模型。已经在 Windows 使用官方 Codex 的用户仍可打开「Windows 本机登录」。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth) · [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 

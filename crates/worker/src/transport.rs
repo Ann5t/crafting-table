@@ -5,15 +5,16 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
+use tempfile::{Builder, NamedTempFile};
 use uuid::Uuid;
 
 use crate::{NodeClient, net, sync_directory};
 
 const MAX_OBJECT: u64 = 256 * 1024 * 1024;
+const MAX_CHAT_IMAGE: u64 = 12 * 1024 * 1024;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) fn copy_hashed(
@@ -47,20 +48,34 @@ pub(super) fn download_input(
     if input.is_null() || !input["data"].is_null() {
         return Ok(None);
     }
+    let mut temp = Builder::new();
+    let limit = if let Some(mime) = input["mime"].as_str() {
+        let suffix = match mime {
+            "image/jpeg" => ".jpg",
+            "image/png" => ".png",
+            "image/gif" => ".gif",
+            "image/webp" => ".webp",
+            _ => bail!("不支持的聊天图片格式"),
+        };
+        temp.suffix(suffix);
+        MAX_CHAT_IMAGE
+    } else {
+        MAX_OBJECT
+    };
     let length = input["bytes"]
         .as_u64()
-        .filter(|bytes| *bytes <= MAX_OBJECT)
+        .filter(|bytes| *bytes <= limit)
         .context("任务输入长度无效")?;
     let expected = input["sha"].as_str().context("任务输入缺少摘要")?;
     let request = remote
         .request_builder("POST", "input")
         .timeout(TRANSFER_TIMEOUT);
     let response = net::post(request, identity)?;
-    let mut file = NamedTempFile::new_in(dir)?;
+    let mut file = temp.tempfile_in(dir)?;
     let (sha, bytes) = copy_hashed(response.into_reader(), file.as_file_mut(), length)?;
     ensure!(
         sha == expected && bytes == length,
-        "科研输入原件的长度或摘要不符"
+        "任务输入原件的长度或摘要不符"
     );
     file.as_file_mut().flush()?;
     Ok(Some(file))

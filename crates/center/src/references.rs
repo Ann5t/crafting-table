@@ -24,6 +24,8 @@ pub(crate) struct Reference {
     excerpt: String,
     revision: Option<i64>,
     sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     #[serde(default)]
     automatic: bool,
 }
@@ -66,7 +68,8 @@ pub(crate) fn capture(db: &Connection, job: &str, input: &Value) -> Result<()> {
                 "SELECT CASE WHEN p.id IS NULL THEN j.project ELSE p.project END,
                  j.conversation,j.prompt,
                  CASE WHEN j.filename IS NULL THEN j.message ELSE j.message || char(10) || j.filename || char(10) || j.input_text END,
-                 NULL,j.input_sha FROM jobs j LEFT JOIN conversation_projects p ON p.id=j.conversation WHERE j.id=?1",
+                 NULL,j.input_sha FROM jobs j LEFT JOIN conversation_projects p ON p.id=j.conversation
+                 WHERE j.id=?1 AND j.kind<>'followup'",
                 [&id],
                 Source::read,
             ),
@@ -128,11 +131,38 @@ pub(crate) fn capture(db: &Connection, job: &str, input: &Value) -> Result<()> {
             excerpt,
             revision: source.revision,
             sha: source.sha,
+            url: None,
             automatic: false,
         };
         persist(db, job, position, &snapshot)?;
     }
     Ok(())
+}
+
+pub(crate) fn capture_web(
+    db: &Connection,
+    job: &str,
+    title: &str,
+    url: &str,
+    quote: &str,
+) -> Result<()> {
+    persist(
+        db,
+        job,
+        0,
+        &Reference {
+            kind: "web".into(),
+            id: job.into(),
+            project: None,
+            conversation: None,
+            title: title.into(),
+            excerpt: quote.into(),
+            revision: None,
+            sha: None,
+            url: Some(url.into()),
+            automatic: true,
+        },
+    )
 }
 
 fn persist(db: &Connection, job: &str, position: usize, reference: &Reference) -> Result<()> {
@@ -227,6 +257,7 @@ pub(crate) fn capture_project_archive(
                 excerpt: row.get(3)?,
                 revision: None,
                 sha: None,
+                url: None,
                 automatic: true,
             })
         },
@@ -272,7 +303,9 @@ pub(crate) fn append_prompt(prompt: &mut String, references: &[Reference]) {
         prompt.push_str("\n\n工作记录（仅供参考）：");
     }
     for (index, reference) in references.iter().enumerate() {
-        let source = if reference.automatic {
+        let source = if reference.kind == "web" {
+            "公开来源 · "
+        } else if reference.automatic {
             "项目归档 · "
         } else {
             ""
@@ -280,6 +313,9 @@ pub(crate) fn append_prompt(prompt: &mut String, references: &[Reference]) {
         let _ = write!(prompt, "\n[{}] {source}{}", index + 1, reference.title);
         if let Some(revision) = reference.revision {
             let _ = write!(prompt, " v{revision}");
+        }
+        if let Some(url) = &reference.url {
+            let _ = write!(prompt, "\n{url}");
         }
         let _ = write!(prompt, "\n{}", reference.excerpt);
     }

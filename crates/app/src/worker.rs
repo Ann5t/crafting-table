@@ -2,11 +2,12 @@ use crate::api::{
     CloudCodex, Connection, Error, ExternalSources, MaterialHistory, ModelCatalog, Models,
     PreparedFile, ProjectTimeline, ReferenceInput, SearchPage, State, StateUpdate, UploadField,
 };
-use crate::{InputFile, Platform, Settings};
+use crate::{InputFile, LocalRecord, Platform, Settings};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 #[cfg(not(target_os = "android"))]
 use std::{fs::File, path::PathBuf};
 use uuid::Uuid;
@@ -16,11 +17,11 @@ use zeroize::Zeroizing;
 pub(crate) struct Draft {
     pub prompt: String,
     pub project: Option<String>,
-    pub dot_project: Option<String>,
     pub conversation: Option<String>,
     pub target: String,
     pub provider: String,
     pub model: String,
+    pub effort: String,
     pub attachment: Option<String>,
     pub manage_files: bool,
     pub codex_session: Option<String>,
@@ -46,9 +47,9 @@ impl Draft {
         .ok()?;
         let mut digest = Sha256::new();
         digest.update(request);
-        if let Some(project) = &self.dot_project {
-            digest.update([0]);
-            digest.update(project);
+        if !self.effort.is_empty() {
+            digest.update([1]);
+            digest.update(&self.effort);
         }
         Some(format!("{:x}", digest.finalize()))
     }
@@ -73,7 +74,10 @@ pub(crate) struct SearchQuery {
 }
 
 pub(crate) enum ModelConnectionChange {
-    Save(Zeroizing<String>),
+    Save {
+        key: Zeroizing<String>,
+        base_url: Option<String>,
+    },
     Clear,
 }
 
@@ -150,7 +154,9 @@ pub(crate) enum Command {
     },
     SaveModels {
         provider: &'static str,
+        default: String,
         model: String,
+        effort: Option<String>,
         legacy: Option<Models>,
     },
     ReadModels(&'static str),
@@ -160,6 +166,16 @@ pub(crate) enum Command {
     ChangeModelConnection {
         provider: &'static str,
         change: ModelConnectionChange,
+    },
+    RenameDevice {
+        client: bool,
+        id: String,
+        name: String,
+    },
+    SaveChatMaterial {
+        project: String,
+        job: String,
+        part: String,
     },
     MaterialHistory {
         project: String,
@@ -190,9 +206,16 @@ pub(crate) enum Command {
         thumbnail: bool,
         modern: bool,
     },
+    AttachmentText(String),
+    TextPreview(Vec<String>),
     RetryJob {
         previous: String,
         id: String,
+        elsewhere: bool,
+    },
+    SetFollowup {
+        conversation: String,
+        paused: bool,
     },
     AssignConversation {
         id: String,
@@ -217,6 +240,7 @@ pub(crate) enum Event {
     Link {
         url: String,
         saved: bool,
+        local_client: Option<String>,
         snapshot: Option<(State, String)>,
         replies: Option<Arc<Connection>>,
         notice: Option<Error>,
@@ -248,6 +272,7 @@ pub(crate) enum Event {
         pages: Option<u16>,
         image: SharedPixelBuffer<Rgba8Pixel>,
     },
+    AttachmentText(String),
     Retried(String),
     AssignedConversation {
         id: String,
@@ -277,6 +302,8 @@ pub(crate) enum Event {
     },
     Changed(&'static str),
     Downloaded,
+    ModelsSaved,
+    DeviceRenamed,
     Cancelled,
 }
 
@@ -284,6 +311,19 @@ pub(crate) struct Worker<'a> {
     platform: &'a dyn Platform,
     connection: Option<Arc<Connection>>,
     attachment: Option<PreparedFile>,
+    client_id: Option<String>,
+    last_presence: Instant,
+}
+
+fn client_identity(platform: &dyn Platform) -> Option<String> {
+    if let Some(bytes) = platform.load_local(LocalRecord::ClientIdentity).ok()? {
+        return Uuid::try_parse_ascii(&bytes).ok().map(|id| id.to_string());
+    }
+    let id = Uuid::new_v4().to_string();
+    platform
+        .store_local(LocalRecord::ClientIdentity, id.as_bytes())
+        .ok()?;
+    Some(id)
 }
 
 impl<'a> Worker<'a> {
@@ -292,6 +332,8 @@ impl<'a> Worker<'a> {
             platform,
             connection: None,
             attachment: None,
+            client_id: client_identity(platform),
+            last_presence: Instant::now(),
         }
     }
 
@@ -304,7 +346,7 @@ impl<'a> Worker<'a> {
             Command::Restore { url } => self.restore(url),
             Command::Connect(mut settings) => {
                 let connection = Connection::new(&settings)?;
-                let state = connection.verify()?;
+                let state = connection.verify(self.client_id.as_deref())?;
                 settings.url = settings.url.trim().to_owned();
                 let url = settings.url.clone();
                 let warning = self.platform.store_settings(&settings).err();
@@ -345,6 +387,7 @@ impl<'a> Worker<'a> {
                 Ok(Event::Link {
                     url: String::new(),
                     saved: false,
+                    local_client: None,
                     snapshot: None,
                     replies: None,
                     notice: None,
@@ -358,26 +401,28 @@ impl<'a> Worker<'a> {
                 return Err("请输入所填中心地址对应的管理凭据。".into());
             }
             let connection = Connection::new(&settings)?;
-            let state = connection.verify()?;
+            let state = connection.verify(self.client_id.as_deref())?;
             return Ok(self.linked(connection, state, url, true, None));
         }
         if !saved {
             return Ok(Event::Link {
                 url,
                 saved,
+                local_client: None,
                 snapshot: None,
                 replies: None,
                 notice: None,
             });
         }
         match Connection::new(&settings).and_then(|connection| {
-            let state = connection.verify()?;
+            let state = connection.verify(self.client_id.as_deref())?;
             Ok((connection, state))
         }) {
             Ok((connection, state)) => Ok(self.linked(connection, state, url, saved, None)),
             Err(error) => Ok(Event::Link {
                 url,
                 saved,
+                local_client: None,
                 snapshot: None,
                 replies: None,
                 notice: Some(error),
@@ -398,9 +443,11 @@ impl<'a> Worker<'a> {
         let replies = state.supports("live_replies").then(|| connection.clone());
         self.connection = Some(connection);
         self.attachment = None;
+        self.last_presence = Instant::now();
         Event::Link {
             url,
             saved,
+            local_client: self.client_id.clone(),
             snapshot: Some((state, scope)),
             replies,
             notice,
@@ -418,7 +465,28 @@ impl<'a> Worker<'a> {
                 if let Some(message) = read_dot {
                     connection.post(&["api", "dot", "read"], &json!({"message":message}))?;
                 }
-                Ok(Event::Snapshot(connection.state(cursor.as_deref())?))
+                let announce = self.last_presence.elapsed() >= Duration::from_secs(30);
+                let client_id = self.client_id.as_deref().filter(|_| announce);
+                let state = connection.state(cursor.as_deref(), client_id)?;
+                if announce {
+                    self.last_presence = Instant::now();
+                }
+                Ok(Event::Snapshot(state))
+            }
+            Command::RenameDevice { client, id, name } => {
+                let kind = if client { "client" } else { "executor" };
+                connection.post(
+                    &["api", "devices", kind, &id, "name"],
+                    &json!({"name":name}),
+                )?;
+                Ok(Event::DeviceRenamed)
+            }
+            Command::SaveChatMaterial { project, job, part } => {
+                connection.post(
+                    &["api", "projects", &project, "materials", "from-chat"],
+                    &json!({"job":job,"part":part}),
+                )?;
+                Ok(Event::Changed("已加入项目资料。"))
             }
             Command::Attach(input) => {
                 let Some(source) = input.open(self.platform)? else {
@@ -443,11 +511,11 @@ impl<'a> Worker<'a> {
                     "model": fields.model,
                     "manage_files": fields.manage_files
                 });
+                if !fields.effort.is_empty() {
+                    value["effort"] = json!(fields.effort);
+                }
                 if let Some(session) = &fields.codex_session {
                     value["session"] = json!(session);
-                }
-                if let Some(project) = &fields.dot_project {
-                    value["dot_project"] = json!(project);
                 }
                 if let Some(research) = &fields.research {
                     value["operation"] = json!(research.operation);
@@ -560,7 +628,9 @@ impl<'a> Worker<'a> {
             }
             Command::SaveModels {
                 provider,
+                default,
                 model,
+                effort,
                 legacy,
             } => {
                 let mut models = legacy.map_or_else(
@@ -568,11 +638,12 @@ impl<'a> Worker<'a> {
                     |models| json!({"deepseek":models.deepseek,"minimax":models.minimax}),
                 );
                 models[provider] = json!(model);
-                connection.post(
-                    &["api", "config"],
-                    &json!({"default":provider,"models":models}),
-                )?;
-                Ok(Event::Changed("模型设置已保存。"))
+                let mut body = json!({"default":default,"models":models});
+                if let Some(effort) = effort {
+                    body["model_efforts"][provider] = json!(effort);
+                }
+                connection.post(&["api", "config"], &body)?;
+                Ok(Event::ModelsSaved)
             }
             Command::ReadModels(provider) => Ok(Event::ModelCatalog {
                 provider,
@@ -587,8 +658,12 @@ impl<'a> Worker<'a> {
             )),
             Command::ChangeModelConnection { provider, change } => {
                 let message = match change {
-                    ModelConnectionChange::Save(key) => {
-                        connection.save_model_connection(provider, key.as_str())?;
+                    ModelConnectionChange::Save { key, base_url } => {
+                        connection.save_model_connection(
+                            provider,
+                            key.as_str(),
+                            base_url.as_deref(),
+                        )?;
                         "模型密钥已保存到中心。"
                     }
                     ModelConnectionChange::Clear => {
@@ -680,16 +755,43 @@ impl<'a> Worker<'a> {
                 let (image, pages) = connection.preview(&job, page, original, thumbnail, modern)?;
                 Ok(Event::Preview { pages, image })
             }
-            Command::RetryJob { previous, id } => {
+            Command::AttachmentText(job) => {
+                Ok(Event::AttachmentText(connection.attachment_text(&job)?))
+            }
+            Command::TextPreview(path) => {
+                let path: Vec<_> = path.iter().map(String::as_str).collect();
+                Ok(Event::AttachmentText(connection.text_preview(&path)?))
+            }
+            Command::RetryJob {
+                previous,
+                id,
+                elsewhere,
+            } => {
                 #[derive(serde::Deserialize)]
                 struct RetryReceipt {
                     id: String,
                 }
-                let receipt: RetryReceipt = connection.post_response(
-                    &["api", "jobs", &previous, "retry"],
-                    &json!({"id":id,"confirmed":true}),
-                )?;
+                let mut request = json!({"id":id,"confirmed":true});
+                if elsewhere {
+                    request["target"] = json!("auto");
+                }
+                let receipt: RetryReceipt =
+                    connection.post_response(&["api", "jobs", &previous, "retry"], &request)?;
                 Ok(Event::Retried(receipt.id))
+            }
+            Command::SetFollowup {
+                conversation,
+                paused,
+            } => {
+                connection.post(
+                    &["api", "assistant", "followups", &conversation],
+                    &json!({"paused":paused}),
+                )?;
+                Ok(Event::Changed(if paused {
+                    "已暂停这条对话的跟进。"
+                } else {
+                    "已恢复跟进。"
+                }))
             }
             Command::AssignConversation { id, project } => {
                 connection.post(
@@ -723,7 +825,7 @@ impl<'a> Worker<'a> {
                     &json!({"archived": archived}),
                 )?;
                 Ok(Event::Changed(if archived {
-                    "对话已归档。可在最近对话的归档列表继续。"
+                    "对话已归档。可在侧栏的「归档对话」里查看。"
                 } else {
                     "对话已恢复。"
                 }))

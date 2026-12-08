@@ -1,10 +1,10 @@
 # 工作台连接与试用
 
-一台自部署的中心供 Windows、Android 和执行设备使用。客户端首次启动时填写自己的 HTTPS 地址和管理凭据。云机安装、证书和健康检查在服务器首次部署时完成。[服务器首次部署](https://github.com/Ann5t/crafting-table/blob/main/packaging/linux/INSTALL.md#首次部署) · [客户端三步入门](https://github.com/Ann5t/crafting-table#从零部署)
+一台自部署的中心供 Windows、Android 和执行设备使用。首次装中心后，把安装器给出的连接码粘贴到新版客户端的「管理凭据或连接码」，点「连接中枢」。旧版可继续分别填写中心地址和管理凭据。[服务器首次部署](../packaging/linux/INSTALL.md#首次部署) · [客户端三步入门](../README.md#从零部署)
 
 ## Windows 本机试用
 
-从开始菜单打开「启动本机测试中心」，再打开「工作台」。中心地址填 `http://127.0.0.1:8765`，管理凭据使用启动窗口提示的 `owner.key`。要试一次文件任务，可在对话里附上两页 PDF 并发送「把附件逐页转成 PNG」。实际执行设备需要安装 Poppler。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.4/tests/two-pages.pdf)
+从开始菜单打开「启动本机测试中心」，再打开「工作台」。把启动窗口给出的连接码粘贴到「管理凭据或连接码」。旧版中心地址填 `http://127.0.0.1:8765`，管理凭据使用窗口提示的 `owner.key`。要试一次文件任务，可在对话里附上两页 PDF 并发送「把附件逐页转成 PNG」。实际执行设备需要安装 Poppler。[两页 PDF 样本](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.2.4/tests/two-pages.pdf)
 
 ## 接入独立执行端
 
@@ -79,7 +79,7 @@ CRAFTING_TABLE_OUTBOUND_PROXY=http://127.0.0.1:17890
 
 | 表现 | 检查 |
 | --- | --- |
-| 公网健康接口打不开 | 核对云服务器的公网 IP 或 DNS、HTTPS 端口、安全组及 Caddy 状态，再在服务器本机访问 `http://127.0.0.1:8765/api/health` 区分反代与中心故障。 |
-| HTTPS 证书错误 | 确认证书覆盖客户端填写的域名或 IP，且云机上的 Caddy 进程能正常续期。 |
+| 公网健康接口打不开 | 核对公网 IP 或 DNS、TCP 443、云安全组及反代状态。在服务器本机访问 `http://127.0.0.1:8765/api/health` 可以先核对中心。 |
+| HTTPS 证书错误或连接码尚未显示 | 确认证书覆盖客户端填写的域名或 IP。引导安装可用 `sudo journalctl -u crafting-table-https -n 50` 查看签发情况。证书就绪后运行 `sudo ./install-server.sh --connection-code` 取码。 |
 | 中心可达，应用无法登录 | 核对客户端、中心的版本和中心地址。管理凭据用这台服务器的 `/var/lib/crafting-table/owner.key`。 |
 | 设备不在线或缺少能力 | 在该机器检查 `systemctl status crafting-table-worker` 和 `journalctl -u crafting-table-worker -n 50`。确认配对文件的地址能访问，以及设备装有所需的应用或工具。 |

@@ -7,6 +7,10 @@ mod desktop;
 mod dictation;
 mod drafts;
 mod media;
+#[path = "../../../shared/model_providers.rs"]
+mod model_providers;
+#[cfg(windows)]
+mod notifications;
 mod platform;
 mod replies;
 mod session;

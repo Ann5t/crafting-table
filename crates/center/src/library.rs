@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Cursor, Read},
+    io::{self, Read},
     path::Path,
 };
 
@@ -11,7 +11,6 @@ use serde_json::{
     ser::{Formatter, Serializer},
 };
 use uuid::Uuid;
-use zip::ZipArchive;
 
 use crate::{
     auth::{self, Device},
@@ -28,6 +27,10 @@ const TEXT_EXTENSIONS: [&str; 12] = [
     "txt", "md", "csv", "tsv", "json", "yaml", "yml", "log", "py", "toml", "tex", "xml",
 ];
 
+pub(crate) mod chat_materials;
+mod ocr;
+mod office;
+
 pub(crate) fn filename(value: &Value) -> Result<&str> {
     let name = bounded(value, 220, false)?;
     if matches!(name, "." | "..")
@@ -40,14 +43,18 @@ pub(crate) fn filename(value: &Value) -> Result<&str> {
 }
 
 pub(crate) fn extract_text(name: &str, data: &[u8]) -> String {
+    extract(name, data, true)
+}
+
+fn extract(name: &str, data: &[u8], allow_ocr: bool) -> String {
     let extension = Path::new(name)
         .extension()
         .and_then(|suffix| suffix.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     match extension.as_str() {
-        "docx" => docx_text(data).unwrap_or_default(),
-        "pdf" => pdf_text(data).unwrap_or_default(),
+        "docx" | "xlsx" | "pptx" => office::extract(&extension, data).unwrap_or_default(),
+        "pdf" => pdf_text(data, allow_ocr).unwrap_or_default(),
         extension if TEXT_EXTENSIONS.contains(&extension) => plain_text(data),
         _ => String::new(),
     }
@@ -70,51 +77,29 @@ fn plain_text(data: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-fn docx_text(data: &[u8]) -> Option<String> {
-    const XML_LIMIT: u64 = 8 * 1024 * 1024;
-    const WORD: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-    let mut archive = ZipArchive::new(Cursor::new(data)).ok()?;
-    let document = archive.by_name("word/document.xml").ok()?;
-    if document.size() > XML_LIMIT {
-        return None;
-    }
-    let mut xml = String::new();
-    document.take(XML_LIMIT + 1).read_to_string(&mut xml).ok()?;
-    if xml.len() as u64 > XML_LIMIT {
-        return None;
-    }
-    let document = roxmltree::Document::parse(&xml).ok()?;
-    let characters = document
-        .descendants()
-        .filter(|node| node.has_tag_name((WORD, "p")))
-        .flat_map(|paragraph| {
-            paragraph
-                .descendants()
-                .filter(|node| node.has_tag_name((WORD, "t")))
-                .filter_map(|node| node.text())
-                .flat_map(str::chars)
-                .chain(std::iter::once('\n'))
-        });
-    let mut contents: String = characters.take(MAX_TEXT).collect();
-    if contents.ends_with('\n') {
-        contents.pop();
-    }
-    Some(contents)
-}
-
-fn pdf_text(data: &[u8]) -> Option<String> {
+fn pdf_text(data: &[u8], allow_ocr: bool) -> Option<String> {
     let document = lopdf::Document::load_mem(data).ok()?;
     let mut contents = String::new();
     let mut remaining = MAX_TEXT;
+    let mut scanner = None;
     for page in document.get_pages().into_keys().take(100) {
-        let Ok(text) = document.extract_text(&[page]) else {
+        let mut text = document.extract_text(&[page]).unwrap_or_default();
+        if allow_ocr
+            && text.trim().is_empty()
+            && let Some(scanner) = scanner.get_or_insert_with(|| ocr::Scanner::new(data))
+            && let Some(scanned) = scanner.recognize(page)
+        {
+            text = format!("第 {page} 页扫描文字\n{scanned}");
+        }
+        let text = text.trim();
+        if text.is_empty() {
             continue;
-        };
+        }
         if !contents.is_empty() {
             contents.push('\n');
             remaining -= 1;
         }
-        for character in text.trim().chars().take(remaining) {
+        for character in text.chars().take(remaining) {
             contents.push(character);
             remaining -= 1;
         }
@@ -206,7 +191,7 @@ pub(crate) fn inventory(db: &Connection) -> Result<Vec<Material>> {
     select(
         db,
         "SELECT id,project,name,sha,bytes,actor,revision,status,length(extracted) FROM materials
-        WHERE status<>'purged' ORDER BY created DESC,id",
+        WHERE status IN ('active','trash') ORDER BY created DESC,id",
         &[],
         |row| {
             Ok(Material {
@@ -398,14 +383,14 @@ pub(crate) fn job_output(
     actor: &str,
 ) -> Result<()> {
     let id = Uuid::new_v4().to_string();
-    let contents = extract_text(name, data);
+    let contents = extract(name, data, false);
     let material = NewMaterial {
         id: &id,
         project,
         name,
         actor,
     };
-    put(store, db, &material, store.stage(data)?, &contents)?;
+    put_with_status(store, db, &material, store.stage(data)?, &contents, true)?;
     db.execute(
         "INSERT INTO job_outputs(job,material) VALUES(?1,?2)",
         params![job, id],
@@ -438,7 +423,7 @@ pub(crate) fn streamed_job_output(
         if data.len() as u64 != size {
             return Err(missing());
         }
-        extract_text(name, &data)
+        extract(name, &data, false)
     } else {
         String::new()
     };
@@ -448,7 +433,7 @@ pub(crate) fn streamed_job_output(
         name,
         actor,
     };
-    insert_material(db, &material, sha, bytes, &extracted)?;
+    insert_material(db, &material, sha, bytes, &extracted, true)?;
     db.execute(
         "INSERT INTO job_outputs(job,material) VALUES(?1,?2)",
         params![job, id],
@@ -492,12 +477,27 @@ fn put(
     blob: StagedBlob,
     extracted: &str,
 ) -> Result<Value> {
+    put_with_status(store, db, material, blob, extracted, false)
+}
+
+fn put_with_status(
+    store: &Store,
+    db: &Connection,
+    material: &NewMaterial<'_>,
+    blob: StagedBlob,
+    extracted: &str,
+    pending: bool,
+) -> Result<Value> {
     if !existing_material(db, material, &blob.sha)? {
         let bytes = i64::try_from(blob.length).map_err(Problem::internal)?;
         let digest = store.publish(blob)?;
-        insert_material(db, material, &digest, bytes, extracted)?;
+        insert_material(db, material, &digest, bytes, extracted, pending)?;
     }
-    Ok(material.receipt())
+    let mut receipt = material.receipt();
+    if pending {
+        receipt["status"] = json!("pending");
+    }
+    Ok(receipt)
 }
 
 fn insert_material(
@@ -506,10 +506,11 @@ fn insert_material(
     digest: &str,
     bytes: i64,
     extracted: &str,
+    pending: bool,
 ) -> Result<()> {
     db.execute(
-        "INSERT INTO materials(id,project,original_name,name,sha,bytes,extracted,actor,created)
-            VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8)",
+        "INSERT INTO materials(id,project,original_name,name,sha,bytes,extracted,actor,created,status)
+            VALUES (?1,?2,?3,?3,?4,?5,?6,?7,?8,?9)",
         params![
             material.id,
             material.project,
@@ -518,9 +519,13 @@ fn insert_material(
             bytes,
             extracted,
             material.actor,
-            now()
+            now(),
+            if pending { "pending" } else { "active" }
         ],
     )?;
+    if pending {
+        return Ok(());
+    }
     dot::index_material(
         db,
         material.project,
@@ -639,8 +644,29 @@ pub(crate) fn tool(
         .ok_or_else(|| Problem::bad("工具名称无效。"))?;
     let response = match action {
         "find_materials" => find(&tx, &grant.project, args)?,
-        "read_material" => read(&tx, &grant, args)?,
-        "save_note" | "rename_material" | "remove_material"
+        "read_material" => {
+            let id = uuid(&args["id"])?;
+            let mut document = MaterialText::load(&tx, &grant.project, &id)?;
+            if let Some(format) = document.legacy_office_format() {
+                tx.commit()?;
+                document.extracted =
+                    document.extract_legacy_office(store, db, &grant.project, &id, format)?;
+                let tx = write_transaction(db)?;
+                device.authenticate(&tx)?;
+                let checked = job_grant(&tx, device, body)?;
+                if checked.project != grant.project
+                    || !document.is_current(&tx, &checked.project, &id)?
+                {
+                    return Err(material_changed());
+                }
+                let result = read(&tx, &checked, args, &id, &document)?;
+                tx.commit()?;
+                return Ok(result);
+            }
+            read(&tx, &grant, args, &id, &document)?
+        }
+        "save_note" => write_tool(store, &tx, &grant, body, action, args)?,
+        "rename_material" | "remove_material"
             if grant.manage && project_info(&tx, &grant.project)?.ai_write != 0 =>
         {
             write_tool(store, &tx, &grant, body, action, args)?
@@ -672,11 +698,99 @@ fn find(db: &Connection, project: &str, args: &Value) -> Result<Value> {
     Ok(json!({"files":rows,"next_offset":next}))
 }
 
-fn read(db: &Connection, grant: &Grant, args: &Value) -> Result<Value> {
-    let id = uuid(&args["id"])?;
-    let (name, sha, extracted, revision) = db.query_row("SELECT name,sha,extracted,revision FROM materials WHERE id=?1 AND project=?2 AND status='active'",
-        params![id,grant.project], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_,i64>(3)?)))
-        .optional()?.ok_or_else(|| Problem::missing("本项目中找不到这份可读资料。"))?;
+struct MaterialText {
+    name: String,
+    sha: String,
+    extracted: String,
+    revision: i64,
+    bytes: i64,
+}
+
+fn material_changed() -> Problem {
+    Problem::conflict("资料版本已变化，请重新读取。")
+}
+
+impl MaterialText {
+    fn load(db: &Connection, project: &str, id: &str) -> Result<Self> {
+        db.query_row(
+            "SELECT name,sha,extracted,revision,bytes FROM materials
+             WHERE id=?1 AND project=?2 AND status='active'",
+            params![id, project],
+            |row| {
+                Ok(Self {
+                    name: row.get(0)?,
+                    sha: row.get(1)?,
+                    extracted: row.get(2)?,
+                    revision: row.get(3)?,
+                    bytes: row.get(4)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Problem::missing("本项目中找不到这份可读资料。"))
+    }
+
+    fn legacy_office_format(&self) -> Option<&'static str> {
+        if !self.extracted.is_empty() || !(1..=MAX_INPUT as i64).contains(&self.bytes) {
+            return None;
+        }
+        let suffix = Path::new(&self.name).extension()?.to_str()?;
+        ["xlsx", "pptx"]
+            .into_iter()
+            .find(|format| suffix.eq_ignore_ascii_case(format))
+    }
+
+    fn extract_legacy_office(
+        &self,
+        store: &Store,
+        db: &Connection,
+        project: &str,
+        id: &str,
+        format: &str,
+    ) -> Result<String> {
+        let original = crate::project_history::version(store, db, project, id, self.revision)?;
+        let mismatch = || Problem::conflict("资料原件与保存的版本不一致。");
+        if original.length != self.bytes as u64 || original.name != self.name {
+            return Err(mismatch());
+        }
+        let document = match original.blob {
+            Blob::Disk(file) => {
+                let mut data = Vec::new();
+                file.take(self.bytes as u64 + 1).read_to_end(&mut data)?;
+                std::borrow::Cow::Owned(data)
+            }
+            Blob::Legacy(ref data) => std::borrow::Cow::Borrowed(data.as_ref()),
+        };
+        if document.len() as i64 != self.bytes || auth::digest(&document) != self.sha {
+            return Err(mismatch());
+        }
+        Ok(office::extract(format, &document).unwrap_or_default())
+    }
+
+    fn is_current(&self, db: &Connection, project: &str, id: &str) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM materials WHERE id=?1 AND project=?2 AND revision=?3
+              AND sha=?4 AND name=?5 AND bytes=?6 AND status='active')",
+            params![id, project, self.revision, self.sha, self.name, self.bytes],
+            |row| row.get(0),
+        )?)
+    }
+}
+
+fn read(
+    db: &Connection,
+    grant: &Grant,
+    args: &Value,
+    id: &str,
+    document: &MaterialText,
+) -> Result<Value> {
+    let MaterialText {
+        name,
+        sha,
+        extracted,
+        revision,
+        ..
+    } = document;
     let mut start = usize::try_from(offset(args)?).map_err(|_| Problem::bad("起始位置无效。"))?;
     let query = optional_text(args, "query", 200)?;
     if !query.is_empty() {
@@ -695,7 +809,7 @@ fn read(db: &Connection, grant: &Grant, args: &Value) -> Result<Value> {
     let mut slice = extracted.chars().skip(start);
     let text: String = slice.by_ref().take(5000).collect();
     if !text.is_empty() {
-        record_read(db, &grant.job, &id, &name, &sha, revision)?;
+        record_read(db, &grant.job, id, name, sha, *revision)?;
     }
     let next = slice.next().map(|_| start + text.chars().count());
     Ok(
@@ -761,7 +875,14 @@ fn write_tool(
             name: &name,
             actor: "AI",
         };
-        let result = put(store, db, &material, store.stage(text.as_bytes())?, text)?;
+        let result = put_with_status(
+            store,
+            db,
+            &material,
+            store.stage(text.as_bytes())?,
+            text,
+            true,
+        )?;
         db.execute(
             "INSERT OR IGNORE INTO job_outputs(job,material) VALUES(?1,?2)",
             params![grant.job, id],

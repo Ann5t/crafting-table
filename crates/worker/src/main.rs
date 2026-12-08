@@ -1,3 +1,4 @@
+mod followup;
 mod model;
 mod net;
 mod nexus;
@@ -148,14 +149,20 @@ fn flush(remote: &NodeClient, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
+fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> Result<Duration> {
     flush(remote, dir)?;
     let job = remote.post(
         "claim",
-        &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true,"live_replies":true}),
+        &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true,"live_replies":true,
+            "chat_images":true,"conversation_followup":true,"model_effort":true,"literal_chat":true,
+            "wait_for_job":wait_for_job}),
     )?;
     if job.is_null() {
-        return Ok(false);
+        // A center without long polling still returns null immediately.
+        return Ok(Duration::from_secs(2));
+    }
+    if job["idle"] == true {
+        return Ok(Duration::ZERO);
     }
     let id = Uuid::parse_str(job["id"].as_str().context("任务缺少编号")?)?;
     let lease = job["lease"]
@@ -179,14 +186,17 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
                 .context("任务缺少 PDF")
                 .and_then(pdf::convert)
                 .map(|receipt| (receipt, None)),
-            Some("chat") => {
+            Some("chat" | "followup") => (|| {
                 let reply = if job["live_replies"] == true {
-                    replies::Reply::start(scope, remote, identity)
+                    replies::Reply::start(scope, remote, identity, job["live_reasoning"] == true)
                 } else {
                     replies::Reply::default()
                 };
-                model::chat(&job, remote, &reply).map(|receipt| (receipt, None))
-            }
+                let image = transport::download_input(remote, dir, identity, &job["image"])
+                    .context("原图未能传到执行端，图片仍保存在对话里。")?;
+                model::chat(&job, remote, &reply, image.as_ref().map(|file| file.path()))
+                    .map(|receipt| (receipt, None))
+            })(),
             Some("research") => (|| {
                 let input =
                     transport::download_input(remote, dir, identity, &job["research"]["input"])?;
@@ -213,7 +223,7 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str]) -> Result<bool> {
     receipt["lease"] = identity["lease"].clone();
     save_receipt(dir, id, &receipt)?;
     flush(remote, dir)?;
-    Ok(true)
+    Ok(Duration::ZERO)
 }
 
 fn capabilities() -> Vec<&'static str> {
@@ -292,19 +302,15 @@ fn main() -> Result<()> {
             caps = capabilities();
             refresh = Instant::now() + CAPABILITY_REFRESH;
         }
-        let tick = cycle(&remote, &dir, &caps);
+        let tick = cycle(&remote, &dir, &caps, !once);
         if once {
             tick?;
             return Ok(());
         }
         let wait = match tick {
-            Ok(busy) => {
+            Ok(wait) => {
                 previous.clear();
-                if busy {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(2)
-                }
+                wait
             }
             Err(error) => {
                 let message = error.to_string();

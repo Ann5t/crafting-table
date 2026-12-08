@@ -41,6 +41,10 @@ pub(super) fn completion(input: impl Read, secret: &str, reply: &Reply) -> Resul
         tail: String::new(),
         secret,
     };
+    let mut reasoning_redactor = Redactor {
+        tail: String::new(),
+        secret,
+    };
     loop {
         line.clear();
         let read = input
@@ -65,7 +69,7 @@ pub(super) fn completion(input: impl Read, secret: &str, reply: &Reply) -> Resul
             }
             let event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
             data.clear();
-            if answer.add(event, |text: &str| reply.append(&redactor.feed(text)))? {
+            if answer.add(event, reply, &mut redactor, &mut reasoning_redactor)? {
                 break;
             }
         }
@@ -78,7 +82,13 @@ pub(super) fn completion(input: impl Read, secret: &str, reply: &Reply) -> Resul
 }
 
 impl Completion {
-    fn add(&mut self, event: Value, mut text: impl FnMut(&str)) -> Result<bool, Failure> {
+    fn add(
+        &mut self,
+        event: Value,
+        reply: &Reply,
+        redactor: &mut Redactor<'_>,
+        reasoning_redactor: &mut Redactor<'_>,
+    ) -> Result<bool, Failure> {
         provider_status(&event)?;
         if event.get("error").is_some_and(|error| !error.is_null()) {
             return Err(Failure::new("provider", "模型服务报告本轮回复未完成。"));
@@ -103,7 +113,14 @@ impl Completion {
         let delta = &choice["delta"];
         if let Some(content) = delta["content"].as_str() {
             self.content.push_str(content);
-            text(content);
+            reply.append(&redactor.feed(content));
+        }
+        if reply.reasoning_enabled()
+            && self.content.is_empty()
+            && let Some(thought) = delta["reasoning_content"].as_str()
+            && !thought.is_empty()
+        {
+            reply.thinking(&reasoning_redactor.feed(thought));
         }
         append(&mut self.reasoning, &delta["reasoning_content"]);
         if let Some(details) = delta["reasoning_details"].as_array() {

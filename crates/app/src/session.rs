@@ -1,21 +1,25 @@
 use crate::api::{
     CloudCodex, Error, MaterialHistory, ModelCatalog, Models, ProjectEvent, ReferenceInput,
-    SearchHit, State, StateUpdate,
+    SearchHit, Source, State, StateUpdate, connection_code,
 };
 use crate::drafts::{Attempt, Drafts, Location};
 use crate::media::{self, Gallery, MediaItem};
+use crate::model_providers::{self, COMPATIBLE_API, PROVIDERS, Route};
 use crate::replies::Replies;
 use crate::view::{
-    device_options, provider_name, render, render_external_sources, render_history,
-    render_materials, render_model_connection, render_search, render_timeline, rows,
-    safe_source_url,
+    device_options, effort_name, model_name, page_name, provider_name, render,
+    render_external_sources, render_history, render_materials, render_model_connection,
+    render_search, render_timeline, rows, safe_source_url,
 };
 use crate::worker::{
     AttachmentInput, Command, Draft, Event, ExternalSourceChange, ModelConnectionChange,
     ResearchOrder, SearchQuery, Submission, Worker,
 };
-use crate::{Action, FileDrop, MainWindow, NameDialog, Pane, Platform, Settings, SettingsTab};
-use slint::{ComponentHandle, Image, Timer, TimerMode};
+use crate::{
+    Action, ConversationTransfer, FileDrop, MainWindow, ModelGroup, NameDialog, Pane, Platform,
+    Settings, SettingsTab,
+};
+use slint::{ComponentHandle, DataTransfer, Image, SharedString, Timer, TimerMode};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -25,8 +29,12 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(5);
-const PROVIDERS: [&str; 3] = ["deepseek", "minimax", "codex"];
 const MAX_REFERENCES: usize = 8;
+
+struct DraggedConversation {
+    id: SharedString,
+    project: SharedString,
+}
 
 struct ResearchOperation {
     capability: &'static str,
@@ -130,6 +138,9 @@ enum Flight {
 
 struct Session {
     send: mpsc::SyncSender<Command>,
+    platform: Arc<dyn Platform>,
+    local_client: Option<String>,
+    last_assistant_alert: Option<String>,
     active: Option<Flight>,
     deferred: Option<(Command, Flight)>,
     next_poll: Instant,
@@ -163,7 +174,6 @@ struct Session {
     timeline_before: Option<f64>,
     timeline_next_offset: Option<u32>,
     pending_timeline: Option<TimelineDraft>,
-    dot_project: Option<String>,
     gallery: Option<Gallery>,
     preview_version: u64,
     pending_thumbnail: Option<MediaItem>,
@@ -173,6 +183,7 @@ struct Session {
 pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
+    ui.set_assistant_notification_control(cfg!(target_os = "android"));
     ui.set_codex_local_login(platform.supports_local_codex());
     if ui.get_codex_local_login() {
         ui.set_codex_status_text("检查本机的 ChatGPT 登录状态。".into());
@@ -204,6 +215,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         }
     }));
     let codex_platform = platform.clone();
+    let session_platform = platform.clone();
     std::thread::Builder::new()
         .name("crafting-table-network".into())
         .spawn(move || {
@@ -223,6 +235,9 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
     let session = Rc::new(RefCell::new(Session {
         send,
+        platform: session_platform,
+        local_client: None,
+        last_assistant_alert: None,
         active: None,
         deferred: None,
         next_poll: Instant::now(),
@@ -256,7 +271,6 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         timeline_before: None,
         timeline_next_offset: None,
         pending_timeline: None,
-        dot_project: None,
         gallery: None,
         preview_version: 0,
         pending_thumbnail: None,
@@ -264,6 +278,18 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     }));
 
     let timer = Rc::new(Timer::default());
+    let transfer = ui.global::<ConversationTransfer>();
+    transfer.on_start(|id, project| {
+        let mut data = DataTransfer::default();
+        data.set_user_data(Rc::new(DraggedConversation { id, project }));
+        data
+    });
+    transfer.on_for_project(|data, project| {
+        data.user_data()
+            .and_then(|value| value.downcast::<DraggedConversation>().ok())
+            .filter(|drag| drag.project != project)
+            .map_or_else(SharedString::default, |drag| drag.id.clone())
+    });
     #[cfg(not(target_os = "android"))]
     watch_desktop_events(&ui, session.clone(), timer.clone());
     let weak = ui.as_weak();
@@ -271,6 +297,27 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     let deadline = timer.clone();
     ui.on_action(move |action, id, arg| {
         if let Some(ui) = weak.upgrade() {
+            if action == Action::OpenCitation
+                && let Some(url) = owner
+                    .borrow()
+                    .state
+                    .jobs
+                    .iter()
+                    .find(|job| job.id == id.as_str())
+                    .and_then(|job| selected(&job.references, arg))
+                    .and_then(|source| source.url.as_deref())
+                    .filter(|url| url.starts_with("https://"))
+                    .and_then(safe_source_url)
+            {
+                if cfg!(target_os = "android") {
+                    if let Err(error) = codex_platform.open_browser(url) {
+                        notice(&ui, &error, true);
+                    }
+                } else {
+                    ui.invoke_show_web_source(url.into());
+                }
+                return;
+            }
             if action == Action::CloudCodexOpen {
                 if !ui.get_cloud_codex_code().is_empty()
                     && let Err(error) =
@@ -318,9 +365,12 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     let owner = session.clone();
     ui.on_toggle_history(move || {
         if let Some(ui) = weak.upgrade() {
-            let session = owner.borrow();
+            let mut session = owner.borrow_mut();
             ui.set_history_archived(!ui.get_history_archived());
-            session.render(&ui);
+            let navigation = ui.get_nav_open();
+            let project = session.project.clone();
+            session.open_project(&ui, &project);
+            ui.set_nav_open(navigation);
         }
     });
 
@@ -376,16 +426,57 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
 fn watch_desktop_events(ui: &MainWindow, session: Rc<RefCell<Session>>, timer: Rc<Timer>) {
     use slint::winit_030::{
         EventResult, WinitWindowAccessor,
-        winit::event::{Ime, WindowEvent},
+        winit::event::{ElementState, Ime, MouseButton, WindowEvent},
     };
 
     let weak = ui.as_weak();
+    let mut mouse_move = None;
     ui.window().on_winit_window_event(move |_, event| {
         if let Some(ui) = weak.upgrade() {
             match event {
                 WindowEvent::Ime(Ime::Preedit(text, _)) => ui.set_ime_composing(!text.is_empty()),
-                WindowEvent::Ime(Ime::Commit(_) | Ime::Disabled) | WindowEvent::Focused(false) => {
+                WindowEvent::Ime(Ime::Commit(_) | Ime::Disabled) => {
                     ui.set_ime_composing(false);
+                }
+                WindowEvent::Focused(false) => {
+                    ui.set_ime_composing(false);
+                    let transfer = ui.global::<ConversationTransfer>();
+                    transfer.set_pointer_pressed(false);
+                    transfer.set_drag_title(SharedString::default());
+                    transfer.set_drag_from_project(false);
+                    mouse_move = None;
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    let transfer = ui.global::<ConversationTransfer>();
+                    if transfer.get_pointer_pressed() {
+                        let position = position.to_logical(f64::from(ui.window().scale_factor()));
+                        transfer.set_pointer_x(position.x);
+                        transfer.set_pointer_y(position.y);
+                        mouse_move = Some(slint::LogicalPosition::new(position.x, position.y));
+                    }
+                }
+                WindowEvent::CursorLeft { .. } => mouse_move = None,
+                WindowEvent::MouseInput {
+                    state,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let transfer = ui.global::<ConversationTransfer>();
+                    if *state == ElementState::Released
+                        && transfer.get_pointer_pressed()
+                        && let Some(position) = mouse_move
+                    {
+                        // Winit may coalesce a quick drag to one move. Slint needs a second
+                        // move to visit the drop area before the release is dispatched.
+                        ui.window()
+                            .dispatch_event(slint::platform::WindowEvent::PointerMoved {
+                                position,
+                            });
+                    }
+                    transfer.set_pointer_pressed(false);
+                    transfer.set_drag_title(SharedString::default());
+                    transfer.set_drag_from_project(false);
+                    mouse_move = None;
                 }
                 WindowEvent::HoveredFile(_) => ui.set_file_hovered(true),
                 WindowEvent::HoveredFileCancelled => ui.set_file_hovered(false),
@@ -435,14 +526,13 @@ fn local_codex(ui: &MainWindow, platform: Arc<dyn Platform>, login: bool) {
 
 impl Session {
     fn render(&self, ui: &MainWindow) {
-        render(ui, &self.state, &self.project, &self.conversation);
-        let index = self.dot_project.as_ref().and_then(|id| {
-            self.state
-                .projects
-                .iter()
-                .position(|project| &project.id == id)
-        });
-        ui.set_dot_project_choice(combo_index(index));
+        render(
+            ui,
+            &self.state,
+            &self.project,
+            &self.conversation,
+            self.local_client.as_deref(),
+        );
         self.replies.render(ui);
     }
 
@@ -508,7 +598,9 @@ impl Session {
             self.preview_version = self.preview_version.wrapping_add(1);
             let command = gallery.request(ui, self.state.supports("attachment_preview"));
             ui.set_preview_open(true);
-            self.dispatch(ui, command, Flight::Preview(self.preview_version));
+            if let Some(command) = command {
+                self.dispatch(ui, command, Flight::Preview(self.preview_version));
+            }
         }
     }
 
@@ -582,53 +674,73 @@ impl Session {
             Action::CodexLogin | Action::CodexStatus | Action::CloudCodexOpen => return,
             Action::Connect => {
                 let url = ui.get_center_url().trim().to_owned();
-                let token = ui.get_center_token().trim().to_owned();
-                let command = if token.is_empty() {
-                    Command::Restore { url: Some(url) }
-                } else {
-                    Command::Connect(Settings { url, token })
+                let credential = ui.get_center_token();
+                let credential = credential.trim();
+                let command = match connection_code(credential) {
+                    Some(Ok(settings)) => Command::Connect(settings),
+                    Some(Err(error)) => {
+                        notice(ui, &error.message, true);
+                        return;
+                    }
+                    None if credential.is_empty() => Command::Restore { url: Some(url) },
+                    None => Command::Connect(Settings {
+                        url,
+                        token: credential.to_owned(),
+                    }),
                 };
                 self.dispatch(ui, command, Flight::Connect);
                 return;
             }
             Action::SignOut => Command::SignOut(self.last_url.clone()),
             Action::Refresh => Command::Refresh(None, None),
-            Action::OpenDot => {
-                let Some(dot) = &self.state.dot else { return };
-                let conversation = dot.conversation.clone();
-                if !self.project.is_empty() {
-                    self.dot_project = Some(self.project.clone());
-                } else if self.dot_project.is_none() && self.state.projects.len() == 1 {
-                    self.dot_project = Some(self.state.projects[0].id.clone());
+            Action::RenameDevice => {
+                let name = ui.get_item_name();
+                let name = name.trim();
+                if name.is_empty()
+                    || name.chars().count() > 48
+                    || name.chars().any(char::is_control)
+                {
+                    notice(ui, "设备名称需为 1 到 48 个字符。", true);
+                    return;
                 }
-                ui.set_settings_open(false);
-                ui.set_history_archived(false);
-                self.open_chat(ui, Some(String::new()), &conversation);
-                self.next_poll = Instant::now();
+                Command::RenameDevice {
+                    client: arg == 1,
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                }
+            }
+            Action::OpenAssistant => {
+                self.open_assistant(ui);
                 return;
             }
-            Action::ChooseDotProject => {
-                self.dot_project =
-                    selected(&self.state.projects, arg - 1).map(|project| project.id.clone());
-                ui.set_dot_project_choice(arg);
-                self.pending_submission = None;
+            Action::OpenAssistantUpdate => {
+                self.open_assistant_update(ui);
+                return;
+            }
+            Action::SetFollowup => Command::SetFollowup {
+                conversation: id.to_owned(),
+                paused: arg != 0,
+            },
+            Action::EnableAssistantNotifications => {
+                self.platform.enable_assistant_notifications();
                 return;
             }
             Action::SelectProject => {
-                self.open_chat(ui, Some(id.to_owned()), "");
+                self.open_project(ui, id);
                 return;
             }
             Action::NewChat => {
+                if !id.is_empty() && !self.state.projects.iter().any(|project| project.id == id) {
+                    return;
+                }
                 ui.set_history_archived(false);
-                let project = if arg == 1 {
-                    self.project.clone()
-                } else {
-                    String::new()
-                };
-                self.open_chat(ui, Some(project), "");
+                self.open_chat(ui, Some(id.to_owned()), "");
                 return;
             }
             Action::SelectChat => {
+                if let Some(archived) = self.state.conversation_archived(id) {
+                    ui.set_history_archived(archived);
+                }
                 self.open_chat(ui, None, id);
                 return;
             }
@@ -649,17 +761,62 @@ impl Session {
                 }
                 return;
             }
-            Action::ChooseRequestModel => {
-                let options = self.request_models(ui);
-                let Some((provider, model)) = selected(&options, arg) else {
+            Action::ChooseRequestProvider => {
+                let provider = composer_provider(arg);
+                if arg != 0 && !self.provider_ready(provider) {
                     return;
-                };
-                let index = PROVIDERS.iter().position(|value| value == provider);
-                ui.set_provider_choice(combo_index(index));
-                ui.set_override_model(model.as_str().into());
+                }
+                let target = self.target_id(ui).map(str::to_owned);
+                ui.set_provider_choice(arg);
+                ui.set_override_model("".into());
+                ui.set_request_effort("".into());
                 ui.set_codex_session("".into());
                 self.pending_submission = None;
-                self.update_dispatch_options(ui, None);
+                self.update_dispatch_options(ui, target.as_deref());
+                self.request_model_catalogs = true;
+                self.load_model_catalog(ui, false);
+                return;
+            }
+            Action::ChooseRequestModel => {
+                let Some(index) = PROVIDERS.iter().position(|provider| provider.id == id) else {
+                    return;
+                };
+                if !self.provider_ready(id) {
+                    return;
+                }
+                let prior = composer_provider(ui.get_provider_choice());
+                let current = ui.get_override_model();
+                let options =
+                    self.request_models(id, if prior == id { current.as_str() } else { "" });
+                let Some(model) = selected(&options, arg) else {
+                    return;
+                };
+                let target = self.target_id(ui).map(str::to_owned);
+                if id != prior {
+                    ui.set_codex_session("".into());
+                }
+                ui.set_provider_choice(index as i32 + 1);
+                ui.set_override_model(model.as_str().into());
+                ui.set_request_effort("".into());
+                self.pending_submission = None;
+                self.update_dispatch_options(ui, target.as_deref());
+                return;
+            }
+            Action::ChooseRequestEffort => {
+                let effort = match arg {
+                    0 => "",
+                    1 => "auto",
+                    _ => {
+                        let (provider, model) = self.request_connection(ui);
+                        let Some(value) = selected(self.efforts(provider, &model), arg - 2) else {
+                            return;
+                        };
+                        value.as_str()
+                    }
+                };
+                ui.set_request_effort(effort.into());
+                self.pending_submission = None;
+                self.render_request_models(ui);
                 return;
             }
             Action::LoadRequestModels => {
@@ -753,7 +910,7 @@ impl Session {
                 granted: arg == 1,
             },
             Action::PreviewMedia => {
-                if let Some(gallery) = Gallery::open(ui, id) {
+                if let Some(gallery) = Gallery::open(ui, id, arg) {
                     self.gallery = Some(gallery);
                     self.request_preview(ui);
                 }
@@ -793,7 +950,10 @@ impl Session {
                     if !(1..=i32::from(job.pages.unwrap_or(0))).contains(&arg) {
                         return;
                     }
-                    (format!("page-{arg:04}.png"), format!("{stem}-{arg:04}.png"))
+                    (
+                        format!("page-{arg:04}.png"),
+                        page_name(job.filename.as_deref(), arg),
+                    )
                 };
                 Command::Download {
                     path: vec!["api".into(), "artifacts".into(), job.id.clone(), source],
@@ -817,6 +977,9 @@ impl Session {
             }
             Action::SaveModels => {
                 let provider = setting_provider(ui.get_default_provider());
+                if !ui.get_model_can_save() {
+                    return;
+                }
                 let model = selected_model(ui, provider).trim().to_owned();
                 if (model.is_empty() && provider != "codex") || model.chars().count() > 120 {
                     notice(ui, "请选择模型或填写 120 个字符以内的模型 ID。", true);
@@ -824,7 +987,15 @@ impl Session {
                 }
                 Command::SaveModels {
                     provider,
+                    default: if arg == 1 || self.state.default.is_empty() {
+                        provider.to_owned()
+                    } else {
+                        self.state.default.clone()
+                    },
                     model,
+                    effort: ui
+                        .get_default_effort_edited()
+                        .then(|| ui.get_default_effort().to_string()),
                     legacy: (!self.state.supports("model_catalog"))
                         .then(|| self.state.models.clone()),
                 }
@@ -832,7 +1003,13 @@ impl Session {
             Action::ChooseDefaultProvider => {
                 ui.set_default_provider(arg);
                 ui.set_model_key("".into());
+                ui.set_model_base_url("".into());
+                let provider = setting_provider(arg);
+                if compatible(provider) {
+                    set_selected_model(ui, provider, self.state.models.get(provider));
+                }
                 ui.set_custom_model(false);
+                ui.set_default_effort_edited(false);
                 self.next_cloud_poll = Instant::now();
                 self.render_connection(ui);
                 self.load_model_catalog(ui, false);
@@ -843,9 +1020,26 @@ impl Session {
                 let choices = self.setting_models(provider);
                 let model = selected(&choices, arg);
                 ui.set_custom_model(model.is_none());
+                ui.set_default_effort_edited(false);
                 if let Some(model) = model {
                     set_selected_model(ui, provider, model);
                 }
+                self.render_connection(ui);
+                return;
+            }
+            Action::ChooseDefaultEffort => {
+                let provider = setting_provider(ui.get_default_provider());
+                let model = selected_model(ui, provider);
+                let effort = if arg == 0 {
+                    ""
+                } else {
+                    let Some(value) = selected(self.efforts(provider, &model), arg - 1) else {
+                        return;
+                    };
+                    value.as_str()
+                };
+                ui.set_default_effort(effort.into());
+                ui.set_default_effort_edited(true);
                 self.render_connection(ui);
                 return;
             }
@@ -942,17 +1136,57 @@ impl Session {
                 };
                 command
             }
-            Action::OpenMaterialReference | Action::OpenOutput => {
+            Action::SaveReplyMaterial
+            | Action::SaveAttachmentMaterial
+            | Action::SavePagesMaterial
+            | Action::SaveOutputMaterial => {
+                let Some(job) = self.state.jobs.iter().find(|job| job.id == id) else {
+                    return;
+                };
+                if self.project.is_empty()
+                    || self.state.conversation_project(&job.conversation)
+                        != Some(self.project.as_str())
+                    || !self.state.supports("chat_material_saves")
+                {
+                    return;
+                }
+                let part = match action {
+                    Action::SaveReplyMaterial => "reply",
+                    Action::SaveAttachmentMaterial => "attachment",
+                    Action::SavePagesMaterial => "pages",
+                    _ => {
+                        let Some(output) = selected(&job.outputs, arg) else {
+                            return;
+                        };
+                        &output.id
+                    }
+                };
+                Command::SaveChatMaterial {
+                    project: self.project.clone(),
+                    job: job.id.clone(),
+                    part: part.to_owned(),
+                }
+            }
+            Action::OpenOutput => {
+                if let Some((file, path)) = self.output_version(id, arg) {
+                    self.gallery = Some(Gallery::output(id, arg, &file.name, path));
+                    self.request_preview(ui);
+                }
+                return;
+            }
+            Action::DownloadOutput => {
+                let Some((file, path)) = self.output_version(id, arg) else {
+                    return;
+                };
+                Command::Download {
+                    path,
+                    name: file.name.clone(),
+                }
+            }
+            Action::OpenMaterialReference => {
                 if let Some(job) = self.state.jobs.iter().find(|job| job.id == id)
                     && let Some(project) = job.project.as_ref().or(job.dot_project.as_ref())
-                    && let Some(source) = selected(
-                        if action == Action::OpenOutput {
-                            &job.outputs
-                        } else {
-                            &job.sources
-                        },
-                        arg,
-                    )
+                    && let Some(source) = selected(&job.sources, arg)
                 {
                     let (project, material, sha, revision) = (
                         project.clone(),
@@ -1010,9 +1244,10 @@ impl Session {
                 };
                 command
             }
-            Action::RetryJob => Command::RetryJob {
+            Action::RetryJob | Action::RetryElsewhere => Command::RetryJob {
                 previous: id.to_owned(),
                 id: Uuid::new_v4().to_string(),
+                elsewhere: action == Action::RetryElsewhere,
             },
             Action::OpenJob => {
                 self.open_job(ui, id);
@@ -1068,12 +1303,6 @@ impl Session {
                 }
             }
             Action::AssignConversation => {
-                if arg == 2 && self.state.conversation_project(id).is_some() {
-                    self.open_chat(ui, None, id);
-                    ui.set_assign_choice(0);
-                    ui.set_pane(Pane::Assign);
-                    return;
-                }
                 if self.conversation.is_empty() {
                     return;
                 }
@@ -1091,6 +1320,28 @@ impl Session {
                 Command::AssignConversation {
                     id: self.conversation.clone(),
                     project,
+                }
+            }
+            Action::MoveChatToProject | Action::MoveChatToIndependent => {
+                let Some(current) = self.state.conversation_project(id) else {
+                    return;
+                };
+                let project = if action == Action::MoveChatToProject {
+                    let Some(target) = selected(&self.state.projects, arg) else {
+                        return;
+                    };
+                    Some(target.id.as_str())
+                } else if self.state.supports("conversation_move") {
+                    None
+                } else {
+                    return;
+                };
+                if project.unwrap_or_default() == current || !self.can_assign(id, current) {
+                    return;
+                }
+                Command::AssignConversation {
+                    id: id.to_owned(),
+                    project: project.map(str::to_owned),
                 }
             }
             Action::BeginResearch => {
@@ -1164,16 +1415,13 @@ impl Session {
     fn submission(&mut self, ui: &MainWindow) -> Option<Submission> {
         let attachment = ui.get_attachment();
         let attachment = nonempty(attachment.as_str());
-        let prompt = ui.get_draft().trim().to_owned();
-        let prompt = if prompt.is_empty() {
-            attachment
-                .as_ref()
-                .map_or(prompt, |name| format!("请概括附件「{name}」的主要内容。"))
-        } else {
-            prompt
-        };
-        if prompt.is_empty() || prompt.chars().count() > 12_000 {
+        let prompt = ui.get_draft().to_string();
+        if (prompt.trim().is_empty() && attachment.is_none()) || prompt.chars().count() > 12_000 {
             notice(ui, "问题需包含 1 到 12000 个字符。", true);
+            return None;
+        }
+        if prompt.trim().is_empty() && !self.state.supports("file_messages") {
+            notice(ui, "升级中枢后可以只发送附件。", true);
             return None;
         }
         let target = self.target_id(ui).unwrap_or("auto").to_owned();
@@ -1204,17 +1452,11 @@ impl Session {
         let draft = Draft {
             prompt,
             project: nonempty(&self.project),
-            dot_project: self
-                .state
-                .dot
-                .as_ref()
-                .filter(|dot| dot.conversation == self.conversation)
-                .and_then(|_| self.dot_project.clone())
-                .filter(|id| self.state.projects.iter().any(|project| &project.id == id)),
             conversation: nonempty(&self.conversation),
             target,
             provider: provider.to_owned(),
             model,
+            effort: ui.get_request_effort().to_string(),
             attachment,
             manage_files: ui.get_manage_files() && ui.get_allow_manage(),
             codex_session,
@@ -1286,7 +1528,14 @@ impl Session {
         action: Action,
     ) -> Option<ModelConnectionChange> {
         let provider = setting_provider(ui.get_default_provider());
-        let current = self.state.connections.as_ref()?.get(provider)?;
+        let current = self
+            .state
+            .connections
+            .as_ref()
+            .and_then(|items| items.get(provider));
+        if current.is_none() && !(compatible(provider) && self.state.supports(COMPATIBLE_API)) {
+            return None;
+        }
         match action {
             Action::SaveModelKey => {
                 let key = Zeroizing::new(ui.get_model_key().trim().to_owned());
@@ -1298,9 +1547,19 @@ impl Session {
                     notice(ui, "请输入完整的 API 密钥，密钥中不能有空格或换行。", true);
                     return None;
                 }
-                Some(ModelConnectionChange::Save(key))
+                let base_url = (provider == "custom")
+                    .then(|| nonempty(ui.get_model_base_url().trim()))
+                    .flatten();
+                if provider == "custom"
+                    && base_url.is_none()
+                    && current.is_none_or(|connection| connection.base_url.is_none())
+                {
+                    notice(ui, "请填写兼容接口的 API 基础地址。", true);
+                    return None;
+                }
+                Some(ModelConnectionChange::Save { key, base_url })
             }
-            Action::ClearModelKey if current.configured => {
+            Action::ClearModelKey if current.is_some_and(|connection| connection.configured) => {
                 ui.set_name_dialog(NameDialog::Closed);
                 Some(ModelConnectionChange::Clear)
             }
@@ -1341,89 +1600,194 @@ impl Session {
         model_name(provider, id)
     }
 
-    fn request_models(&self, ui: &MainWindow) -> Vec<(&'static str, String)> {
-        let mut choices = vec![("", String::new())];
-        for provider in PROVIDERS {
-            if provider != "codex" || self.state.has_codex() {
-                choices.extend(
-                    self.provider_models(provider)
-                        .into_iter()
-                        .map(|id| (provider, id)),
-                );
+    fn provider_ready(&self, provider: &str) -> bool {
+        self.state
+            .devices
+            .iter()
+            .any(|device| device.online && device.supports(provider))
+            && self
+                .model_catalogs
+                .get(provider)
+                .and_then(Option::as_ref)
+                .is_none_or(|catalog| catalog.source != "rejected")
+    }
+
+    fn request_models(&self, provider: &str, current: &str) -> Vec<String> {
+        let mut choices = Vec::new();
+        if !provider.is_empty() {
+            let saved = self.state.models.get(provider);
+            if !saved.is_empty() || provider == "codex" {
+                choices.push(String::new());
             }
-        }
-        let current = composer_provider(ui.get_provider_choice());
-        let model = ui.get_override_model();
-        if !current.is_empty()
-            && !choices
-                .iter()
-                .any(|(provider, id)| *provider == current && id == model.as_str())
-        {
-            choices.push((current, model.as_str().to_owned()));
+            choices.extend(
+                self.provider_models(provider)
+                    .into_iter()
+                    .filter(|id| !id.is_empty() && id != saved),
+            );
+            if !current.is_empty() && current != saved && !choices.iter().any(|id| id == current) {
+                choices.push(current.to_owned());
+            }
         }
         choices
     }
 
-    fn render_request_models(&self, ui: &MainWindow) {
-        let choices = self.request_models(ui);
-        let provider = composer_provider(ui.get_provider_choice());
-        let override_model = ui.get_override_model();
-        let selected = choices
-            .iter()
-            .position(|(value, model)| *value == provider && model == override_model.as_str());
-        let default_model = self.state.models.get(&self.state.default);
-        ui.set_request_model_labels(rows(
-            choices
-                .into_iter()
-                .map(|(provider, id)| {
-                    if provider.is_empty() && default_model.is_empty() {
-                        "使用默认模型".into()
-                    } else if provider.is_empty() {
-                        format!(
-                            "默认 · {}",
-                            self.model_label(&self.state.default, default_model)
-                        )
-                        .into()
-                    } else {
-                        let name = provider_name(provider);
-                        let model = if id.is_empty() {
-                            "跟随 Codex 默认"
-                        } else {
-                            self.model_label(provider, &id)
-                        };
-                        format!("{name} · {model}").into()
-                    }
-                })
-                .collect(),
-        ));
-        ui.set_request_model_choice(selected.unwrap_or(0) as i32);
-        let connection = if provider.is_empty() {
+    fn request_connection(&self, ui: &MainWindow) -> (&str, SharedString) {
+        let chosen = composer_provider(ui.get_provider_choice());
+        let provider = if chosen.is_empty() {
             self.state.default.as_str()
         } else {
-            provider
+            chosen
         };
-        let needs_key = self
-            .state
-            .connections
-            .as_ref()
-            .and_then(|connections| connections.get(connection))
-            .is_some_and(|model| !model.configured)
-            && !self
-                .state
-                .devices
-                .iter()
-                .any(|device| device.supports(connection));
-        let status = if matches!(self.active, Some(Flight::ModelCatalog(_))) {
-            "正在更新可选模型…".into()
-        } else if needs_key {
-            format!(
-                "请在模型连接中保存 {} 的 API 密钥。",
-                provider_name(connection)
-            )
+        let model = ui.get_override_model();
+        let model = if model.is_empty() {
+            self.state.models.get(provider).into()
         } else {
-            String::new()
+            model
+        };
+        (provider, model)
+    }
+
+    fn efforts(&self, provider: &str, model: &str) -> &[String] {
+        if !self.state.supports("model_effort") {
+            return &[];
+        }
+        if provider == "codex" {
+            self.cloud_codex
+                .models
+                .iter()
+                .find(|entry| entry.id == model || (model.is_empty() && entry.default))
+                .map_or(&[], |entry| entry.efforts.as_slice())
+        } else {
+            self.model_catalogs
+                .get(provider)
+                .and_then(Option::as_ref)
+                .and_then(|catalog| catalog.efforts.get(model))
+                .map_or(&[], Vec::as_slice)
+        }
+    }
+
+    fn effort_status(&self, provider: &str) -> &'static str {
+        if !self.state.supports("model_effort") {
+            "升级中枢后可调整思考强度"
+        } else if provider == "codex" && self.cloud_codex.models.is_empty() {
+            "云端 ChatGPT 登录后可读取可选档位"
+        } else if !matches!(provider, "" | "codex") {
+            match self.model_catalogs.get(provider) {
+                Some(Some(_)) => "由所选模型决定",
+                _ if matches!(self.active, Some(Flight::ModelCatalog(active)) if active == provider) => {
+                    "正在读取可选档位…"
+                }
+                _ => "暂未读取到可选档位",
+            }
+        } else {
+            "由所选模型决定"
+        }
+    }
+
+    fn render_request_models(&self, ui: &MainWindow) {
+        let chosen = composer_provider(ui.get_provider_choice());
+        let override_model = ui.get_override_model();
+        let (connection, model) = self.request_connection(ui);
+        let model_label = if model.is_empty() {
+            "默认模型"
+        } else {
+            self.model_label(connection, &model)
+        };
+        let usable =
+            self.provider_ready(connection) && (!model.is_empty() || connection == "codex");
+        ui.set_request_default_available(
+            self.provider_ready(&self.state.default)
+                && (!self.state.models.get(&self.state.default).is_empty()
+                    || self.state.default == "codex"),
+        );
+        ui.set_request_default_model(if usable {
+            format!("{} · {model_label}", provider_name(connection)).into()
+        } else {
+            "选择可用模型".into()
+        });
+        let groups: Vec<_> = PROVIDERS
+            .iter()
+            .map(|entry| entry.id)
+            .filter(|provider| self.provider_ready(provider))
+            .filter_map(|provider| {
+                let active = chosen == provider;
+                let current = if active { override_model.as_str() } else { "" };
+                let choices = self.request_models(provider, current);
+                if choices.is_empty() {
+                    return None;
+                }
+                let saved = self.state.models.get(provider);
+                let default = if saved.is_empty() {
+                    "默认模型"
+                } else {
+                    self.model_label(provider, saved)
+                };
+                Some(ModelGroup {
+                    id: provider.into(),
+                    label: provider_name(provider).into(),
+                    active,
+                    selected: if active {
+                        choices.iter().position(|id| id == current).unwrap_or(0) as i32
+                    } else {
+                        -1
+                    },
+                    models: rows(
+                        choices
+                            .iter()
+                            .map(|id| {
+                                if id.is_empty() && !saved.is_empty() {
+                                    format!("{default}（默认）").into()
+                                } else if id.is_empty() {
+                                    default.into()
+                                } else {
+                                    self.model_label(provider, id).into()
+                                }
+                            })
+                            .collect(),
+                    ),
+                })
+            })
+            .collect();
+        let efforts = self.efforts(connection, &model);
+        ui.set_request_effort_status(self.effort_status(connection).into());
+        let stored = self
+            .state
+            .model_efforts
+            .get(connection)
+            .filter(|saved| efforts.contains(saved));
+        let current = ui.get_request_effort();
+        let first = stored.map_or_else(
+            || "跟随设置".to_owned(),
+            |value| format!("跟随设置 · {}", effort_name(value)),
+        );
+        ui.set_request_effort_labels(if efforts.is_empty() && stored.is_none() {
+            rows(Vec::new())
+        } else {
+            rows(
+                std::iter::once(first.into())
+                    .chain(["模型默认".into()])
+                    .chain(efforts.iter().map(|value| effort_name(value).into()))
+                    .collect(),
+            )
+        });
+        ui.set_request_effort_choice(match current.as_str() {
+            "auto" => 1,
+            value => efforts
+                .iter()
+                .position(|effort| effort == value)
+                .map_or(0, |index| 2 + index as i32),
+        });
+        let status = if matches!(self.active, Some(Flight::ModelCatalog(_))) {
+            "正在更新可选模型…"
+        } else if groups.is_empty() {
+            "请在「设置 → 模型连接」接入服务并选择模型。"
+        } else if !usable {
+            "请选择一个可用模型。"
+        } else {
+            ""
         };
         ui.set_request_model_status(status.into());
+        ui.set_request_model_groups(rows(groups));
     }
 
     fn setting_models(&self, provider: &str) -> Vec<String> {
@@ -1436,9 +1800,39 @@ impl Session {
 
     fn render_connection(&self, ui: &MainWindow) {
         let provider = setting_provider(ui.get_default_provider());
+        ui.set_model_is_default(provider == self.state.default);
         render_model_connection(ui, &self.state, provider);
         let ids = self.setting_models(provider);
         let value = selected_model(ui, provider);
+        let efforts = self.efforts(provider, &value);
+        ui.set_default_effort_status(self.effort_status(provider).into());
+        let saved = self
+            .state
+            .model_efforts
+            .get(provider)
+            .map_or("", String::as_str);
+        let current = ui.get_default_effort();
+        let effort = if ui.get_default_effort_edited() {
+            current.as_str()
+        } else {
+            saved
+        };
+        let selected_effort = efforts.iter().position(|level| level == effort);
+        ui.set_default_effort(if selected_effort.is_some() {
+            effort.into()
+        } else {
+            "".into()
+        });
+        ui.set_default_effort_choice(combo_index(selected_effort));
+        ui.set_default_effort_labels(if efforts.is_empty() {
+            rows(Vec::new())
+        } else {
+            rows(
+                std::iter::once("模型默认".into())
+                    .chain(efforts.iter().map(|value| effort_name(value).into()))
+                    .collect(),
+            )
+        });
         let choice = ids.iter().position(|id| id == value.as_str());
         let custom = ui.get_custom_model() || choice.is_none();
         ui.set_default_model_labels(rows(
@@ -1471,7 +1865,12 @@ impl Session {
                 Some(Some(catalog)) => match catalog.source.as_str() {
                     "provider" => "",
                     "official" => "保存密钥后可读取服务商的模型列表。",
+                    "fallback" if compatible(provider) => {
+                        "服务商暂未返回模型列表，可手动填写模型 ID。"
+                    }
                     "fallback" => "暂时无法读取服务商列表，已显示官方文档中的模型。",
+                    "unconfigured" => "保存 API 密钥后可读取可选模型。",
+                    "rejected" => "服务商拒绝了 API 密钥。请核对权限并更新密钥。",
                     _ => "",
                 },
                 Some(None)
@@ -1550,6 +1949,15 @@ impl Session {
             return;
         }
         let in_settings = ui.get_settings_open() && ui.get_settings_tab() == SettingsTab::Models;
+        let choosing_codex = self.request_model_catalogs
+            && !ui.get_settings_open()
+            && self.state.supports("cloud_codex")
+            && self.cloud_codex.models.is_empty();
+        if choosing_codex && self.can_poll(ui) && Instant::now() >= self.next_cloud_poll {
+            self.next_cloud_poll = Instant::now() + Duration::from_secs(6);
+            self.dispatch(ui, Command::ReadCloudCodex, Flight::CloudCodex);
+            return;
+        }
         if self.cloud_codex_visible(ui) {
             if retry {
                 self.next_cloud_poll = Instant::now();
@@ -1568,11 +1976,15 @@ impl Session {
             settings_provider
                 .filter(|provider| !self.model_catalogs.contains_key(provider))
                 .or_else(|| {
-                    PROVIDERS.into_iter().find(|provider| {
-                        self.request_model_catalogs
-                            && *provider != "codex"
-                            && !self.model_catalogs.contains_key(provider)
-                    })
+                    PROVIDERS
+                        .iter()
+                        .map(|definition| definition.id)
+                        .find(|provider| {
+                            self.request_model_catalogs
+                                && *provider != "codex"
+                                && self.provider_ready(provider)
+                                && !self.model_catalogs.contains_key(provider)
+                        })
                 })
         };
         let Some(provider) = provider else { return };
@@ -1601,6 +2013,24 @@ impl Session {
             ],
             name: file.name.clone(),
         })
+    }
+
+    fn output_version(&self, job_id: &str, index: i32) -> Option<(&Source, Vec<String>)> {
+        let job = self.state.jobs.iter().find(|job| job.id == job_id)?;
+        let file = selected(&job.outputs, index)?;
+        let project = job.project.as_ref().or(job.dot_project.as_ref())?;
+        Some((
+            file,
+            vec![
+                "api".into(),
+                "projects".into(),
+                project.clone(),
+                "materials".into(),
+                file.id.clone(),
+                "versions".into(),
+                file.revision.unwrap_or(1).to_string(),
+            ],
+        ))
     }
 
     fn reference_download(&self, job_id: &str, index: i32) -> Option<Command> {
@@ -1747,11 +2177,11 @@ impl Session {
         Some(self.pending(Draft {
             prompt,
             project: nonempty(&self.project),
-            dot_project: None,
             conversation: nonempty(&self.conversation),
             target,
             provider: String::new(),
             model: String::new(),
+            effort: String::new(),
             attachment: None,
             manage_files: false,
             codex_session: None,
@@ -1761,6 +2191,81 @@ impl Session {
             }),
             references: Vec::new(),
         }))
+    }
+
+    fn can_assign(&self, id: &str, project: &str) -> bool {
+        !id.is_empty()
+            && !self
+                .state
+                .dot
+                .as_ref()
+                .is_some_and(|dot| dot.conversation == id)
+            && (self.state.supports("conversation_move")
+                || (project.is_empty() && self.state.supports("conversation_project")))
+    }
+
+    fn open_project(&mut self, ui: &MainWindow, project: &str) {
+        let archived = ui.get_history_archived();
+        let current = self.project == project
+            && self.state.conversation_archived(&self.conversation) == Some(archived);
+        let conversation = if current {
+            self.conversation.clone()
+        } else {
+            let draft = self
+                .draft_scope
+                .as_deref()
+                .filter(|_| !archived)
+                .and_then(|scope| {
+                    self.drafts.most_recent(scope, |location| {
+                        location.project == project
+                            && (location.conversation.is_empty()
+                                || (self.state.conversation_project(&location.conversation)
+                                    == Some(project)
+                                    && self.state.conversation_archived(&location.conversation)
+                                        == Some(false)))
+                    })
+                });
+            draft.map_or_else(
+                || {
+                    self.state
+                        .recent_conversation(project, archived)
+                        .unwrap_or_default()
+                        .to_owned()
+                },
+                |location| location.conversation,
+            )
+        };
+        self.open_chat(ui, Some(project.to_owned()), &conversation);
+    }
+
+    fn open_assistant(&mut self, ui: &MainWindow) {
+        let Some(conversation) = self.state.dot.as_ref().map(|dot| dot.conversation.clone()) else {
+            return;
+        };
+        ui.set_settings_open(false);
+        ui.set_history_archived(false);
+        self.open_chat(ui, Some(String::new()), &conversation);
+        self.next_poll = Instant::now();
+    }
+
+    fn open_assistant_update(&mut self, ui: &MainWindow) -> bool {
+        let Some((_, conversation)) = self.state.dot.as_ref().and_then(|dot| dot.unread_update())
+        else {
+            return false;
+        };
+        let conversation = conversation.to_owned();
+        let Some(project) = self
+            .state
+            .conversation_project(&conversation)
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        ui.set_settings_open(false);
+        ui.set_history_archived(false);
+        self.open_chat(ui, Some(project), &conversation);
+        self.next_poll = Instant::now();
+        true
     }
 
     fn open_chat(&mut self, ui: &MainWindow, project: Option<String>, conversation: &str) {
@@ -2026,6 +2531,7 @@ impl Session {
         ui.set_draft("".into());
         ui.set_attachment("".into());
         ui.set_override_model("".into());
+        ui.set_request_effort("".into());
         ui.set_codex_session("".into());
         ui.set_target_choice(0);
         ui.set_provider_choice(0);
@@ -2059,6 +2565,7 @@ impl Session {
                 Command::Refresh(..) => "正在同步…",
                 Command::Submit(_) => "正在提交任务…",
                 Command::Upload { .. } => "请选择要上传的资料。",
+                Command::SaveChatMaterial { .. } => "正在加入资料…",
                 Command::Attach(AttachmentInput::Picker) => "请选择要添加的附件。",
                 Command::Attach(_) => "正在读取拖入的附件…",
                 Command::Download { .. } | Command::DownloadReference { .. } => "正在准备文件…",
@@ -2076,19 +2583,7 @@ impl Session {
         }
         if let Command::Refresh(cursor, read_dot) = &mut command {
             *cursor = self.cursor.clone();
-            *read_dot = self
-                .state
-                .dot
-                .as_ref()
-                .filter(|dot| {
-                    dot.conversation == self.conversation
-                        && !ui.get_settings_open()
-                        && !ui.get_nav_open()
-                        && ui.get_pane() == Pane::Conversation
-                        && ui.get_follow_latest()
-                        && ui.get_focused_job().is_empty()
-                })
-                .and_then(|dot| dot.unread.clone());
+            *read_dot = self.visible_assistant_update(ui).map(str::to_owned);
         }
         if self.send.try_send(command).is_ok() {
             self.active = Some(flight);
@@ -2113,10 +2608,12 @@ impl Session {
             Ok(Event::Link {
                 url,
                 saved,
+                local_client,
                 snapshot,
                 replies,
                 notice: warning,
             }) => {
+                self.local_client = local_client;
                 ui.set_saved_login(saved);
                 ui.set_center_url(url.as_str().into());
                 ui.set_center_token("".into());
@@ -2127,7 +2624,6 @@ impl Session {
                         .acknowledge(&scope, |id| state.jobs.iter().any(|job| job.id == id));
                     if self.draft_scope.as_deref() != Some(scope.as_str()) || !ui.get_connected() {
                         self.model_catalogs.clear();
-                        self.dot_project = None;
                         self.cloud_codex = CloudCodex::default();
                         self.next_cloud_poll = Instant::now();
                         self.request_model_catalogs = false;
@@ -2171,7 +2667,7 @@ impl Session {
                     ui.set_connected(true);
                     ui.set_reconnecting(false);
                     ui.set_settings_open(false);
-                    ui.set_connection_label("中心已连接".into());
+                    ui.set_connection_label("中枢已连接".into());
                     self.set_models(ui, &state.default, &state.models, true);
                     self.cursor = state
                         .cursor
@@ -2202,7 +2698,7 @@ impl Session {
             }
             Ok(Event::Snapshot(update)) => {
                 ui.set_reconnecting(false);
-                ui.set_connection_label("中心已连接".into());
+                ui.set_connection_label("中枢已连接".into());
                 if self.apply_state(ui, update) {
                     self.replies.prune(&self.state);
                     self.follow_moved_conversation(ui);
@@ -2337,6 +2833,12 @@ impl Session {
                     gallery.received(ui, image, pages);
                 }
             }
+            Ok(Event::AttachmentText(text)) => {
+                if flight == Flight::Preview(self.preview_version) && ui.get_preview_open() {
+                    ui.set_preview_text(text.into());
+                    ui.set_preview_loading(false);
+                }
+            }
             Ok(Event::Retried(id)) => {
                 ui.set_focused_job("".into());
                 self.submitted_job = Some(id);
@@ -2344,6 +2846,22 @@ impl Session {
                 self.next_poll = Instant::now();
             }
             Ok(Event::AssignedConversation { id, project }) => {
+                if let Some(scope) = &self.draft_scope
+                    && let Some(previous) = self.state.conversation_project(&id)
+                    && previous != project
+                {
+                    let from = Location {
+                        scope: scope.clone(),
+                        project: previous.to_owned(),
+                        conversation: id.clone(),
+                    };
+                    let to = Location {
+                        scope: scope.clone(),
+                        project: project.clone(),
+                        conversation: id.clone(),
+                    };
+                    self.drafts.move_to(from, to);
+                }
                 if let Some(thread) = self
                     .state
                     .conversations
@@ -2351,10 +2869,17 @@ impl Session {
                     .and_then(|threads| threads.iter_mut().find(|thread| thread.id == id))
                 {
                     thread.project = nonempty(&project);
+                } else {
+                    for job in self
+                        .state
+                        .jobs
+                        .iter_mut()
+                        .filter(|job| job.conversation == id)
+                    {
+                        job.project = nonempty(&project);
+                    }
                 }
-                self.follow_moved_conversation(ui);
-                ui.set_pane(Pane::Conversation);
-                self.render(ui);
+                self.open_chat(ui, Some(project.clone()), &id);
                 notice(
                     ui,
                     if project.is_empty() {
@@ -2417,12 +2942,23 @@ impl Session {
             }
             Ok(Event::ModelConnectionChanged { provider, message }) => {
                 self.model_catalogs.remove(provider);
+                ui.set_model_base_url("".into());
                 self.render_connection(ui);
                 self.render_request_models(ui);
                 notice(ui, message, false);
                 self.next_poll = Instant::now();
             }
             Ok(Event::Downloaded) => notice(ui, "文件已保存。", false),
+            Ok(Event::ModelsSaved) => {
+                ui.set_default_effort_edited(false);
+                notice(ui, "模型设置已保存。", false);
+                self.next_poll = Instant::now();
+            }
+            Ok(Event::DeviceRenamed) => {
+                ui.set_name_dialog(NameDialog::Closed);
+                notice(ui, "设备名称已保存。", false);
+                self.next_poll = Instant::now();
+            }
             Ok(Event::Cancelled) => notice(ui, "", false),
             Err(error) => {
                 if error.unauthorized() && flight != Flight::Connect {
@@ -2449,10 +2985,46 @@ impl Session {
                 }
             }
         }
+        self.update_assistant_alert(ui);
         if let Some((command, flight)) = self.deferred.take() {
             self.dispatch(ui, command, flight);
         } else if !self.replies_refresh && Instant::now() < self.next_poll {
             self.load_model_catalog(ui, false);
+        }
+    }
+
+    fn visible_assistant_update(&self, ui: &MainWindow) -> Option<&str> {
+        let (update, conversation) = self.state.dot.as_ref()?.unread_update()?;
+        let focused = ui.get_focused_job();
+        (conversation == self.conversation
+            && !ui.get_settings_open()
+            && !ui.get_nav_open()
+            && ui.get_pane() == Pane::Conversation
+            && (focused.is_empty() && ui.get_follow_latest() || focused.as_str() == update))
+            .then_some(update)
+    }
+
+    fn update_assistant_alert(&mut self, ui: &MainWindow) {
+        if !ui.get_connected() {
+            return;
+        }
+        if !ui.get_busy()
+            && self.platform.take_assistant_notification_open()
+            && !self.open_assistant_update(ui)
+        {
+            self.open_assistant(ui);
+        }
+        if let Some(update) = self
+            .state
+            .dot
+            .as_ref()
+            .and_then(|dot| dot.unread.as_deref())
+            && self.last_assistant_alert.as_deref() != Some(update)
+        {
+            if self.visible_assistant_update(ui).is_none() {
+                self.platform.notify_assistant(update);
+            }
+            self.last_assistant_alert = Some(update.to_owned());
         }
     }
 
@@ -2500,7 +3072,7 @@ impl Session {
             return;
         };
         let (message, alert) = match job.status.as_str() {
-            "done" => ("任务已完成。", false),
+            "done" => ("", false),
             "error" => ("执行失败。可以在原对话查看原因。", true),
             "uncertain" => ("执行端失联，结果待确认。", true),
             _ => return,
@@ -2520,14 +3092,17 @@ impl Session {
         let provider_index = |provider: &str| {
             PROVIDERS
                 .iter()
-                .position(|value| *value == provider)
+                .position(|definition| definition.id == provider)
                 .unwrap_or(0) as i32
         };
+        let active_before = setting_provider(ui.get_default_provider());
         if !preserve_edits || ui.get_default_provider() == provider_index(&self.state.default) {
             let index = provider_index(provider);
             if ui.get_default_provider() != index || force {
                 ui.set_model_key("".into());
+                ui.set_model_base_url("".into());
                 ui.set_custom_model(false);
+                ui.set_default_effort_edited(false);
             }
             ui.set_default_provider(index);
         }
@@ -2539,6 +3114,14 @@ impl Session {
         }
         if !preserve_edits || ui.get_default_codex() == self.state.models.codex.as_str() {
             ui.set_default_codex(models.codex.as_str().into());
+        }
+        let active = setting_provider(ui.get_default_provider());
+        if compatible(active)
+            && (!preserve_edits
+                || active != active_before
+                || ui.get_default_compatible_model() == self.state.models.get(active))
+        {
+            ui.set_default_compatible_model(models.get(active).into());
         }
     }
 
@@ -2560,7 +3143,6 @@ impl Session {
         self.material_history = None;
         self.project_events.clear();
         self.pending_timeline = None;
-        self.dot_project = None;
         self.draft_scope = None;
         self.submit_after_draft = None;
         ui.set_busy(false);
@@ -2577,7 +3159,7 @@ impl Session {
         ui.set_focused_notice("".into());
         ui.set_focused_job("".into());
         ui.set_preview_open(false);
-        ui.set_connection_label("未连接中心".into());
+        ui.set_connection_label("未连接中枢".into());
         self.render(ui);
     }
 
@@ -2607,24 +3189,20 @@ fn combo_index(index: Option<usize>) -> i32 {
 }
 
 fn setting_provider(index: i32) -> &'static str {
-    selected(&PROVIDERS, index).copied().unwrap_or("deepseek")
+    selected(PROVIDERS, index).map_or("deepseek", |definition| definition.id)
 }
 
-fn model_name<'a>(provider: &str, id: &'a str) -> &'a str {
-    match (provider, id) {
-        ("deepseek", "deepseek-flash") => "V4.1 Flash",
-        ("deepseek", "deepseek-v4-pro") => "V4 Pro",
-        ("deepseek", "deepseek-v4-flash") => "V4 Flash（旧别名）",
-        ("deepseek", "deepseek-v4-flash-vision-exp") => "V4 Flash Vision（旧别名）",
-        _ => id,
-    }
+fn compatible(provider: &str) -> bool {
+    model_providers::get(provider)
+        .is_some_and(|definition| matches!(definition.route, Route::Compatible(_)))
 }
 
 fn selected_model(ui: &MainWindow, provider: &str) -> slint::SharedString {
     match provider {
         "minimax" => ui.get_default_minimax(),
         "codex" => ui.get_default_codex(),
-        _ => ui.get_default_deepseek(),
+        "deepseek" => ui.get_default_deepseek(),
+        _ => ui.get_default_compatible_model(),
     }
 }
 
@@ -2632,16 +3210,16 @@ fn set_selected_model(ui: &MainWindow, provider: &str, model: &str) {
     match provider {
         "minimax" => ui.set_default_minimax(model.into()),
         "codex" => ui.set_default_codex(model.into()),
-        _ => ui.set_default_deepseek(model.into()),
+        "deepseek" => ui.set_default_deepseek(model.into()),
+        _ => ui.set_default_compatible_model(model.into()),
     }
 }
 
 fn composer_provider(index: i32) -> &'static str {
     index
         .checked_sub(1)
-        .and_then(|index| selected(&PROVIDERS, index))
-        .copied()
-        .unwrap_or("")
+        .and_then(|index| selected(PROVIDERS, index))
+        .map_or("", |definition| definition.id)
 }
 
 fn notice(ui: &MainWindow, label: &str, alert: bool) {

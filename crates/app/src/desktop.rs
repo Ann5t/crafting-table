@@ -29,6 +29,10 @@ mod windows {
     use zeroize::Zeroize;
 
     impl Platform for DesktopPlatform {
+        fn notify_assistant(&self, update: &str) {
+            crate::notifications::show(update);
+        }
+
         fn supports_local_codex(&self) -> bool {
             true
         }

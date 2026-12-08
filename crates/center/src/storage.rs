@@ -65,6 +65,14 @@ impl Store {
         ensure_column(&tx, "jobs", "input_sha", "TEXT")?;
         ensure_column(&tx, "jobs", "input_text", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&tx, "jobs", "dot_project", "TEXT")?;
+        ensure_column(&tx, "jobs", "followup_from", "TEXT")?;
+        ensure_column(&tx, "jobs", "not_before", "REAL NOT NULL DEFAULT 0")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS assistant_queue ON jobs(target,not_before,created)
+                WHERE kind='followup' AND status='queued';
+             CREATE INDEX IF NOT EXISTS assistant_usage ON jobs(touched) WHERE followup_from IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS assistant_origin ON jobs(followup_from) WHERE followup_from IS NOT NULL;",
+        )?;
         if !has_column(&tx, "jobs", "lease_device")? {
             tx.execute_batch(
                 "ALTER TABLE jobs ADD COLUMN lease_device TEXT;
@@ -77,6 +85,9 @@ impl Store {
         ensure_column(&tx, "jobs", "credential_source", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&tx, "jobs", "model_requested", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "jobs", "failure_code", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&tx, "jobs", "effort", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&tx, "jobs", "actual_effort", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&tx, "jobs", "attachment_context", "TEXT")?;
         ensure_column(
             &tx,
             "devices",
@@ -88,6 +99,14 @@ impl Store {
         if !has_column(&tx, "material_versions", "extracted")? {
             tx.execute_batch(include_str!("material_version_text.sql"))?;
         }
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS version_on_chat_output_insert AFTER INSERT ON materials
+             WHEN NEW.status='pending'
+             BEGIN
+                 INSERT INTO material_versions(material,revision,project,name,sha,bytes,actor,created,legacy,extracted)
+                 VALUES(NEW.id,NEW.revision,NEW.project,NEW.name,NEW.sha,NEW.bytes,NEW.actor,NEW.created,NEW.body,NEW.extracted);
+             END;",
+        )?;
         if !has_column(&tx, "material_reads", "revision")? {
             tx.execute_batch(include_str!("material_read_versions.sql"))?;
         }

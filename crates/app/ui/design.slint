@@ -3,10 +3,11 @@ import { ScrollView } from "std-widgets.slint";
 export global Theme {
     out property <string> app-name: "工作台";
     out property <string> english-name: "Crafting Table";
+    out property <string> assistant-name: "助手";
     out property <color> ink: #232a24;
     out property <color> muted: #61685e;
     out property <color> line: #e1e1d8;
-    out property <color> control-line: #c4c9bd;
+    out property <color> control-line: #cdd1c7;
     out property <color> canvas: #f8f7f3;
     out property <color> rail: #f0efe9;
     out property <color> surface: #fffefa;
@@ -32,11 +33,20 @@ export global Theme {
     out property <length> dialog-radius: 16px;
     out property <length> control-height: 38px;
     out property <length> touch-height: 48px;
+    out property <length> icon-size: 20px;
+    out property <float> control-height-scale: 2.1;
+    out property <float> body-text-scale: 15 / 14;
+    out property <float> touch-text-scale: 17 / 14;
+    out property <length> tight-gap: 4px;
     out property <length> gap: 8px;
+    out property <length> popup-inset: 6px;
     out property <length> inset: 12px;
+    out property <length> dialog-inset: 16px;
     out property <length> page-inset: 24px;
     out property <length> page-width: 720px;
-    out property <length> sidebar-width: 204px;
+    out property <length> divider-width: 1px;
+    out property <length> sidebar-width: 288px;
+    out property <length> sidebar-rail-width: 60px;
 }
 
 export global Icons {
@@ -48,6 +58,8 @@ export global Icons {
     out property <string> archive: "M 3 5 H 21 V 9 H 3 Z M 5 9 V 20 H 19 V 9 M 10 13 H 14";
     out property <string> settings: "M 10 3 H 14 L 15 6 L 17 7 L 20 6.4 L 22 9.7 L 19.8 12 L 22 14.3 L 20 17.6 L 17 17 L 15 18 L 14 21 H 10 L 9 18 L 7 17 L 4 17.6 L 2 14.3 L 4.2 12 L 2 9.7 L 4 6.4 L 7 7 L 9 6 Z M 12 9 A 3 3 0 1 0 12 15 A 3 3 0 1 0 12 9 Z";
     out property <string> workspace: "M 3 5 H 21 V 19 H 3 Z M 9 5 V 19 M 12.5 9 H 17.5 M 12.5 13 H 17.5";
+    out property <string> sidebar-collapse: "M 3 5 H 21 V 19 H 3 Z M 9 5 V 19 M 16 9 L 13 12 L 16 15";
+    out property <string> sidebar-expand: "M 3 5 H 21 V 19 H 3 Z M 9 5 V 19 M 13 9 L 16 12 L 13 15";
     out property <string> back: "M 20 12 H 4 M 10 6 L 4 12 L 10 18";
     out property <string> file: "M 5 3 H 14 L 19 8 V 21 H 5 Z M 14 3 V 8 H 19 M 8 12 H 16 M 8 16 H 16";
     out property <string> list: "M 8 6 H 20 M 8 12 H 20 M 8 18 H 20 M 4 6 H 4.5 M 4 12 H 4.5 M 4 18 H 4.5";
@@ -88,25 +100,29 @@ export component Label inherits Text {
     vertical-stretch: 0;
 }
 
+export component FieldLabel inherits Label {
+    font-weight: 500;
+}
+
 export component Detail inherits Label {
     color: Theme.muted;
-    font-size: max(13px, 0.93rem);
+    font-size: max(12px, 0.9rem);
 }
 
 export component Title inherits Label {
-    font-size: 1.48rem;
+    font-size: 1.43rem;
     font-weight: 650;
 }
 
 export component SectionTitle inherits Label {
-    font-size: 1.12rem;
-    font-weight: 650;
+    font-size: 1.14rem;
+    font-weight: 600;
 }
 
 export component Body inherits Label {
     in property <bool> compact;
     // Android supplies the current system font scale through the 14px rem baseline.
-    font-size: 1rem * (root.compact ? 17 / 14 : 15 / 14);
+    font-size: 1rem * (root.compact ? Theme.touch-text-scale : Theme.body-text-scale);
     wrap: word-wrap;
 }
 
@@ -122,7 +138,7 @@ export component Surface inherits Rectangle {
     border-color: Theme.line;
 }
 
-component PopupSurface inherits Surface {
+export component PopupSurface inherits Surface {
     border-color: Theme.control-line;
     drop-shadow-color: Theme.shadow;
     drop-shadow-blur: 12px;
@@ -133,6 +149,7 @@ export component ActionButton inherits Rectangle {
     in property <string> label;
     in property <string> icon-path;
     in property <string> leading-icon;
+    in property <string> trailing-icon;
     in property <bool> list-row;
     in property <bool> selected;
     in property <bool> primary;
@@ -144,7 +161,11 @@ export component ActionButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <length> button-height: Theme.control-height;
     in property <length> side-padding: Theme.inset;
+    in property <length> label-size: max(14px, 1rem);
+    in property <bool> context-menu-enabled;
     callback pressed;
+    callback pointer-pressed;
+    callback context-requested(length, length);
 
     border-radius: Theme.control-radius;
     border-width: focus.has-focus || root.framed ? 1px : 0px;
@@ -155,18 +176,21 @@ export component ActionButton inherits Rectangle {
             : (touch.pressed ? Theme.brand-pressed : touch.has-hover ? Theme.brand-hover : Theme.brand))
         : touch.pressed ? Theme.pressed : root.selected ? Theme.selected : touch.has-hover ? Theme.hover
         : root.tonal ? Theme.rail : root.framed ? Theme.surface : transparent;
-    property <length> effective-height: max(max(root.button-height, 1.85rem), root.touch-target ? Theme.touch-height : 0px);
-    in property <length> icon-size: root.icon-path != "" ? 21px : 18px;
-    property <length> icon-space: root.leading-icon != "" ? root.icon-size + 7px : 0px;
+    property <length> effective-height: max(root.button-height,
+        root.touch-target ? Theme.touch-height : 0px, 1rem * Theme.control-height-scale);
+    in property <length> icon-size: Theme.icon-size;
+    property <length> icon-space: root.leading-icon != "" ? root.icon-size + Theme.gap : 0px;
+    property <length> trailing-space: root.trailing-icon != "" ? root.icon-size + Theme.gap : 0px;
     property <length> label-start: root.align-left || root.icon-space == 0px ? root.side-padding :
-        max(root.side-padding, (root.width - caption.preferred-width - root.icon-space) / 2);
+        max(root.side-padding, (root.width - caption.preferred-width - root.icon-space - root.trailing-space) / 2);
     property <color> control-ink: !root.enabled ? Theme.disabled-ink :
         root.primary ? Theme.on-brand : root.selected ? Theme.brand : Theme.ink;
     preferred-height: root.effective-height;
     min-height: root.effective-height;
     max-height: root.effective-height;
     preferred-width: root.icon-path == "" ?
-        max(root.min-width, caption.preferred-width + root.icon-space + root.side-padding * 2) : root.effective-height;
+        max(root.min-width, caption.preferred-width + root.icon-space + root.trailing-space + root.side-padding * 2) :
+        root.effective-height;
     min-width: root.icon-path != "" ? root.effective-height : root.touch-target ? Theme.touch-height : 32px;
     horizontal-stretch: root.align-left ? 1 : 0;
     vertical-stretch: 0;
@@ -179,6 +203,11 @@ export component ActionButton inherits Rectangle {
     focus := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
+            if root.context-menu-enabled && (event.text == Key.Menu ||
+                (event.text == Key.F10 && event.modifiers.shift)) {
+                if !event.repeat { root.context-requested(root.side-padding, root.height); }
+                return accept;
+            }
             if event.text == Key.Return || event.text == " " {
                 if !event.repeat { root.pressed(); }
                 return accept;
@@ -196,15 +225,15 @@ export component ActionButton inherits Rectangle {
     }
     caption := Label {
         x: root.label-start + root.icon-space;
-        width: max(0px, root.width - self.x - root.side-padding);
+        width: max(0px, root.width - self.x - root.side-padding - root.trailing-space);
         height: root.height;
         text: root.label;
+        font-size: root.label-size;
         visible: root.icon-path == "";
         horizontal-alignment: root.align-left || root.icon-space > 0px ?
             TextHorizontalAlignment.left : TextHorizontalAlignment.center;
         color: root.control-ink;
-        font-size: max(14px, 1rem);
-        font-weight: root.primary || root.selected ? 600 : 400;
+        font-weight: root.selected ? 600 : 500;
         overflow: elide;
     }
     if root.icon-path != "" || root.leading-icon != "" : Icon {
@@ -215,9 +244,26 @@ export component ActionButton inherits Rectangle {
         shape: root.icon-path != "" ? root.icon-path : root.leading-icon;
         ink: root.control-ink;
     }
+    if root.icon-path == "" && root.trailing-icon != "" : Icon {
+        width: root.icon-size;
+        height: root.icon-size;
+        x: root.width - root.side-padding - self.width;
+        y: (root.height - self.height) / 2;
+        shape: root.trailing-icon;
+        ink: root.enabled ? Theme.muted : Theme.disabled-ink;
+    }
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.pointer-pressed();
+            } else if root.context-menu-enabled && event.button == PointerEventButton.right &&
+                event.kind == PointerEventKind.up && touch.mouse-x >= 0px && touch.mouse-x < touch.width &&
+                touch.mouse-y >= 0px && touch.mouse-y < touch.height {
+                root.context-requested(touch.mouse-x, touch.mouse-y);
+            }
+        }
         clicked => { focus.focus(); root.pressed(); }
     }
 }
@@ -253,7 +299,7 @@ export component MenuButton inherits ActionButton {
         PopupSurface {
             nav := FocusScope {
                 rows := VerticalLayout {
-                    padding: 6px;
+                    padding: Theme.popup-inset;
                     spacing: 2px;
                     @children
                 }
@@ -264,11 +310,12 @@ export component MenuButton inherits ActionButton {
 
 export component ChoiceStrip inherits Surface {
     background: Theme.rail;
-    border-radius: Theme.control-radius + 4px;
+    border-radius: Theme.control-radius + Theme.tight-gap;
+    border-width: 0px;
     horizontal-stretch: 0;
     HorizontalLayout {
-        padding: 4px;
-        spacing: 3px;
+        padding: Theme.tight-gap;
+        spacing: Theme.tight-gap;
         @children
     }
 }
@@ -289,7 +336,8 @@ export component ChoiceGrid inherits Rectangle {
     property <int> visible-count: min(root.choices.length, root.limit);
     property <length> cell-width: min(root.cell-maximum,
         (root.width - Theme.gap * (root.columns - 1)) / root.columns);
-    property <length> cell-height: max(root.touch-target ? Theme.touch-height : 34px, 1.85rem);
+    property <length> cell-height: max(root.touch-target ? Theme.touch-height : Theme.control-height,
+        1rem * Theme.control-height-scale);
     min-width: 0px;
     horizontal-stretch: 1;
     height: max(0px, ceil(root.visible-count / root.columns) * (root.cell-height + Theme.gap) - Theme.gap);
@@ -319,6 +367,7 @@ export component Modal inherits Rectangle {
     in property <length> panel-width;
     in property <length> panel-height;
     in property <bool> dismiss-on-backdrop: true;
+    in property <bool> focus-container: true;
     callback dismiss;
     callback key-pressed(KeyEvent) -> EventResult;
     background: Theme.scrim;
@@ -333,12 +382,13 @@ export component Modal inherits Rectangle {
             width: min(root.panel-width, max(0px, root.width - 2 * Theme.inset));
             height: min(root.panel-height, max(0px, root.height - 2 * Theme.inset));
             border-radius: Theme.dialog-radius;
+            border-width: 0px;
             drop-shadow-color: Theme.shadow;
-            drop-shadow-blur: 18px;
-            drop-shadow-offset-y: 6px;
+            drop-shadow-blur: 16px;
+            drop-shadow-offset-y: Theme.tight-gap;
             TouchArea {}
             FocusScope {
-                init => { self.focus(); }
+                init => { if root.focus-container { self.focus(); } }
                 key-pressed(event) => {
                     if event.text == Key.Escape {
                         root.dismiss();
@@ -352,6 +402,23 @@ export component Modal inherits Rectangle {
     }
 }
 
+export component DialogBody inherits ScrollView {
+    in property <length> row-gap: Theme.inset;
+    preferred-height: form.preferred-height;
+    content-width: self.visible-width;
+    content-height: form.preferred-height;
+    horizontal-scrollbar-policy: always-off;
+
+    form := VerticalLayout {
+        width: root.visible-width;
+        height: self.preferred-height;
+        alignment: start;
+        padding: Theme.dialog-inset;
+        spacing: root.row-gap;
+        @children
+    }
+}
+
 component InputField inherits Rectangle {
     in-out property <string> text <=> edit.text;
     in property <string> placeholder-text;
@@ -362,7 +429,7 @@ component InputField inherits Rectangle {
     in property <bool> secret;
     in property <bool> borderless;
     in property <TextWrap> wrap: word-wrap;
-    in property <length> font-size: 1rem;
+    in property <length> font-size: 1rem * Theme.body-text-scale;
     out property <bool> has-focus: edit.has-focus;
     callback accepted(string);
     callback edited(string);
@@ -375,7 +442,8 @@ component InputField inherits Rectangle {
         }
     }
 
-    min-height: max(root.touch-target ? Theme.touch-height : Theme.control-height, 1.9rem);
+    min-height: max(root.touch-target ? Theme.touch-height : Theme.control-height,
+        1rem * Theme.control-height-scale);
     preferred-height: root.multiline ? 84px : root.min-height;
     horizontal-stretch: 1;
     vertical-stretch: root.multiline ? 1 : 0;
@@ -397,7 +465,7 @@ component InputField inherits Rectangle {
     forward-focus: edit;
     property <length> clear-space: !root.multiline && !root.secret && !root.read-only && root.enabled && root.has-focus && root.text != "" ?
         min(root.height, Theme.touch-height) : 0px;
-    property <length> inset: root.borderless ? 4px : Theme.inset;
+    in property <length> inset: root.borderless ? Theme.tight-gap : Theme.inset;
     property <length> top-inset: root.multiline ? root.inset : 0px;
 
     ContextMenuArea {
@@ -509,8 +577,9 @@ export component ComboBox inherits Rectangle {
     callback selected(string);
     property <bool> expanded: list.is-open;
     property <int> highlight;
-    property <length> row-height: max(root.touch-target ? Theme.touch-height : Theme.control-height, 1.85rem);
-    property <length> popup-height: min(5, root.model.length) * root.row-height + 12px;
+    property <length> row-height: max(root.touch-target ? Theme.touch-height : Theme.control-height,
+        1rem * Theme.control-height-scale);
+    property <length> popup-height: min(5, root.model.length) * root.row-height + 2 * Theme.popup-inset;
     min-width: 0px;
     min-height: root.row-height;
     preferred-height: root.row-height;
@@ -552,14 +621,15 @@ export component ComboBox inherits Rectangle {
         cross-axis-alignment: center;
         Label {
             text: root.model[root.current-index];
+            font-size: 1rem * Theme.body-text-scale;
             color: root.enabled ? Theme.ink : Theme.disabled-ink;
             overflow: elide;
             horizontal-stretch: 1;
             accessible-role: none;
         }
         Icon {
-            width: 18px;
-            height: 18px;
+            width: Theme.icon-size;
+            height: Theme.icon-size;
             shape: Icons.chevron-down;
             ink: root.enabled ? Theme.muted : Theme.disabled-ink;
         }
@@ -610,10 +680,10 @@ export component ComboBox inherits Rectangle {
                     return reject;
                 }
                 choices := ScrollView {
-                    x: 6px;
-                    y: 6px;
-                    width: parent.width - 12px;
-                    height: parent.height - 12px;
+                    x: Theme.popup-inset;
+                    y: Theme.popup-inset;
+                    width: parent.width - 2 * Theme.popup-inset;
+                    height: parent.height - 2 * Theme.popup-inset;
                     horizontal-scrollbar-policy: always-off;
                     content-height: root.model.length * root.row-height;
                     content-width: self.visible-width;
@@ -648,7 +718,8 @@ export component CheckBox inherits Rectangle {
     in property <bool> touch-target;
     in-out property <bool> checked;
     callback toggled;
-    min-height: root.touch-target ? Theme.touch-height : Theme.control-height;
+    min-height: max(root.touch-target ? Theme.touch-height : Theme.control-height,
+        1rem * Theme.control-height-scale);
     border-radius: Theme.control-radius;
     border-width: focus.has-focus ? 1px : 0px;
     border-color: Theme.focus;

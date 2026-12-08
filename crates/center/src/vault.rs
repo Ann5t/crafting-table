@@ -9,15 +9,16 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
+use url::{Host, Url};
 use zeroize::Zeroizing;
 
 use crate::{
     auth,
     error::{Problem, Result},
+    model_providers::{self, PROVIDERS, Provider, Route},
     storage::{Store, select, write_transaction},
 };
 
-pub(crate) const PROVIDERS: [&str; 2] = ["deepseek", "minimax"];
 const SEALED: &str = "connections.sealed";
 const MASTER: &str = "master.key";
 const VERSION: u8 = 1;
@@ -35,6 +36,8 @@ pub(crate) struct Vault {
 struct Entry {
     key: Zeroizing<String>,
     devices: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -42,18 +45,25 @@ struct Entry {
 pub(crate) struct Edit {
     key: Option<Zeroizing<String>>,
     devices: Option<Vec<String>>,
+    base_url: Option<String>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Status {
     configured: bool,
     devices: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_url: Option<String>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Dispatch {
     provider: String,
     key: Zeroizing<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
 }
 
 impl Vault {
@@ -95,6 +105,9 @@ impl Vault {
         let mut nonce = [0; NONCE];
         getrandom::fill(&mut nonce).map_err(Problem::internal)?;
         let mut data = Zeroizing::new(serde_json::to_vec(self).map_err(|_| invalid_vault())?);
+        if (data.len() + 1 + NONCE + AES_256_GCM.tag_len()) as u64 > MAX_FILE {
+            return Err(Problem::bad("保存的模型连接过大。"));
+        }
         cipher
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),
@@ -123,34 +136,79 @@ impl Vault {
         self.entries.remove(provider).map(|entry| entry.key)
     }
 
+    pub(crate) fn base_url(&self, provider: &Provider) -> Option<&str> {
+        match provider.route {
+            Route::Compatible(Some(base)) => Some(base),
+            Route::Compatible(None) => self.entries.get(provider.id)?.base_url.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn available_on(&self, provider: &Provider, device: &str) -> bool {
+        if !self.configured(provider.id) {
+            return false;
+        }
+        if provider.route == Route::Compatible(None) {
+            return self
+                .base_url(provider)
+                .is_some_and(|base| device == "center" || !loopback(base));
+        }
+        true
+    }
+
     pub(crate) fn dispatch(self, provider: String) -> Option<Dispatch> {
+        let definition = model_providers::get(&provider)?;
+        let endpoint = self
+            .base_url(definition)
+            .map(|base| format!("{base}/chat/completions"));
         let key = self.key(&provider)?;
-        Some(Dispatch { provider, key })
+        Some(Dispatch {
+            provider,
+            key,
+            endpoint,
+        })
     }
 
     pub(crate) fn status(&self, db: &Connection) -> Result<BTreeMap<&'static str, Status>> {
-        let paired = select(db, "SELECT id FROM devices ORDER BY id", &[], |row| {
-            row.get::<_, String>(0)
-        })?;
+        let paired = registered_devices(db)?;
         Ok(PROVIDERS
-            .into_iter()
-            .map(|provider| {
-                let configured = self.configured(provider);
-                let devices = if configured {
-                    paired.clone()
-                } else {
-                    vec!["center".into()]
-                };
-                (
-                    provider,
-                    Status {
-                        configured,
-                        devices,
-                    },
-                )
+            .iter()
+            .filter(|provider| {
+                provider.route == Route::NativeKey
+                    || matches!(provider.route, Route::Compatible(_))
+                        && self.configured(provider.id)
             })
+            .map(|provider| (provider.id, self.status_for(provider, &paired)))
             .collect())
     }
+
+    fn status_for(&self, provider: &Provider, paired: &[String]) -> Status {
+        let configured = self.configured(provider.id);
+        let devices = if configured {
+            paired
+                .iter()
+                .filter(|device| self.available_on(provider, device))
+                .cloned()
+                .collect()
+        } else {
+            vec!["center".into()]
+        };
+        Status {
+            configured,
+            devices,
+            name: matches!(provider.route, Route::Compatible(_)).then_some(provider.name),
+            base_url: self
+                .entries
+                .get(provider.id)
+                .and_then(|entry| entry.base_url.clone()),
+        }
+    }
+}
+
+fn registered_devices(db: &Connection) -> Result<Vec<String>> {
+    select(db, "SELECT id FROM devices ORDER BY id", &[], |row| {
+        row.get(0)
+    })
 }
 
 pub(crate) fn edit(
@@ -159,13 +217,18 @@ pub(crate) fn edit(
     provider: &str,
     patch: Option<Edit>,
 ) -> Result<Status> {
-    if !PROVIDERS.contains(&provider) {
-        return Err(Problem::missing("未找到此模型连接。"));
-    }
+    let definition = model_providers::get(provider)
+        .filter(|definition| definition.route != Route::Subscription)
+        .ok_or_else(|| Problem::missing("未找到此模型连接。"))?;
     let tx = write_transaction(db)?;
     let path = store.provider_vault();
     let mut vault = Vault::read(path)?;
-    if let Some(Edit { key, devices }) = patch {
+    if let Some(Edit {
+        key,
+        devices,
+        base_url,
+    }) = patch
+    {
         let key = key.ok_or_else(|| {
             if devices.is_some() {
                 Problem::conflict("已配对设备可按任务共用此连接，请更新客户端。")
@@ -176,6 +239,26 @@ pub(crate) fn edit(
         if key.is_empty() || key.len() > 4096 || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
             return Err(Problem::bad("模型凭据格式无效。"));
         }
+        let base_url = match (definition.route, base_url) {
+            (Route::Compatible(None), Some(base)) if base.len() <= 512 => {
+                let base = auth::checked_url(base.trim(), false).map_err(|_| {
+                    Problem::bad("请输入 HTTPS API 基础地址。本机回环地址可以使用 HTTP。")
+                })?;
+                Some(
+                    base.strip_suffix("/chat/completions")
+                        .unwrap_or(&base)
+                        .to_owned(),
+                )
+            }
+            (Route::Compatible(None), None) => vault
+                .entries
+                .get(provider)
+                .and_then(|entry| entry.base_url.clone())
+                .ok_or_else(|| Problem::bad("请填写 API 基础地址。"))
+                .map(Some)?,
+            (_, None) => None,
+            _ => return Err(Problem::bad("此连接的 API 地址无效或不可编辑。")),
+        };
         // Keep the prior format for data written by older centers.
         let devices = devices
             .map(|list| grants(&tx, list))
@@ -187,19 +270,30 @@ pub(crate) fn edit(
                     .map(|entry| entry.devices)
                     .unwrap_or_else(|| BTreeMap::from([("center".into(), None)]))
             });
-        vault
-            .entries
-            .insert(provider.to_owned(), Entry { key, devices });
+        vault.entries.insert(
+            provider.to_owned(),
+            Entry {
+                key,
+                devices,
+                base_url,
+            },
+        );
         vault.write(path)?;
     } else if vault.entries.remove(provider).is_some() {
         vault.write(path)?;
     }
-    let result = vault
-        .status(&tx)?
-        .remove(provider)
-        .ok_or_else(invalid_vault)?;
+    let result = vault.status_for(definition, &registered_devices(&tx)?);
     tx.commit()?;
     Ok(result)
+}
+
+pub(crate) fn loopback(base: &str) -> bool {
+    Url::parse(base).is_ok_and(|address| match address.host() {
+        Some(Host::Domain("localhost")) => true,
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    })
 }
 
 fn grants(db: &Connection, devices: Vec<String>) -> Result<BTreeMap<String, Option<String>>> {

@@ -116,6 +116,44 @@ impl AndroidPlatform {
 }
 
 impl Platform for AndroidPlatform {
+    fn notify_assistant(&self, update: &str) {
+        let _ = self.call("无法显示助手通知。", |env| {
+            let update = JString::from_str(env, update)?;
+            env.call_method(
+                &self.activity,
+                jni_str!("notifyAssistant"),
+                jni_sig!((java.lang.String) -> void),
+                &[JValue::Object(&update)],
+            )?
+            .v()
+        });
+    }
+
+    fn enable_assistant_notifications(&self) {
+        let _ = self.call("无法打开系统通知设置。", |env| {
+            env.call_method(
+                &self.activity,
+                jni_str!("enableAssistantNotifications"),
+                jni_sig!(() -> void),
+                &[],
+            )?
+            .v()
+        });
+    }
+
+    fn take_assistant_notification_open(&self) -> bool {
+        self.call("无法读取系统通知。", |env| {
+            env.call_method(
+                &self.activity,
+                jni_str!("takeAssistantNotificationOpen"),
+                jni_sig!(() -> boolean),
+                &[],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+    }
+
     fn open_browser(&self, url: &str) -> Result<(), String> {
         let opened = self.call("无法打开系统浏览器。", |env| {
             let url = JString::from_str(env, url)?;
@@ -130,7 +168,7 @@ impl Platform for AndroidPlatform {
         if opened {
             Ok(())
         } else {
-            Err("无法打开系统浏览器，请在浏览器访问 auth.openai.com/codex/device。".into())
+            Err("无法打开系统浏览器。".into())
         }
     }
 

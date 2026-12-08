@@ -87,8 +87,18 @@ try {
     }
     if (-not $ready) { throw '等待本机中心就绪超时。' }
     $agent = Start-Process -FilePath $binWorker -ArgumentList ('"{0}"' -f $pairFile) -WindowStyle Hidden -PassThru
-    Write-Host "在工作台应用里连接 $endpoint"
-    Write-Host ("本人登录凭据保存在 " + (Join-Path $dataDir 'owner.key'))
+    $ownerKeyPath = Join-Path $dataDir 'owner.key'
+    Write-Host "本机中心已就绪 $endpoint"
+    if (-not [Console]::IsOutputRedirected -and -not [Console]::IsInputRedirected) {
+        $ownerToken = (Get-Content -LiteralPath $ownerKeyPath -Raw).Trim()
+        if ($ownerToken -notmatch '\A[!-~]{1,256}\z') { throw '本机管理凭据无效。' }
+        $connectionJson = ConvertTo-Json -InputObject @{url = $endpoint; token = $ownerToken} -Compress
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($connectionJson))
+        $code = 'ct-connect-v1:' + $encoded.TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        Write-Host '把下面一整行粘贴到新版工作台的「管理凭据或连接码」，再点「连接中心」。'
+        Write-Host $code
+    }
+    Write-Host "已有版本可手动填本机地址，管理凭据保存在 $ownerKeyPath"
     Write-Host '保持这个窗口运行。按 Enter 停止本次启动的中心和执行端。'
     [void](Read-Host)
 } finally {

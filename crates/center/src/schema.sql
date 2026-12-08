@@ -1,5 +1,9 @@
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, hash TEXT NOT NULL, seen REAL DEFAULT 0, caps TEXT DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS executor_names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS client_devices (
+    id TEXT PRIMARY KEY, platform TEXT NOT NULL, seen REAL NOT NULL, name TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, conversation TEXT NOT NULL, created REAL NOT NULL,
     prompt TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
@@ -13,6 +17,7 @@ CREATE INDEX IF NOT EXISTS history ON jobs(conversation,created);
 CREATE INDEX IF NOT EXISTS project_history_lookup ON jobs(project,created DESC,id DESC) WHERE status='done';
 CREATE TABLE IF NOT EXISTS conversation_archives (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS conversation_projects (id TEXT PRIMARY KEY, project TEXT);
+CREATE TABLE IF NOT EXISTS assistant_pauses (conversation TEXT PRIMARY KEY, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS retired_codex_sessions (session TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, ai_write INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS materials (
@@ -21,6 +26,11 @@ CREATE TABLE IF NOT EXISTS materials (
     actor TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', created REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS material_project ON materials(project,status,created);
+CREATE TABLE IF NOT EXISTS chat_material_saves (
+    job TEXT NOT NULL, part TEXT NOT NULL, project TEXT NOT NULL, material TEXT NOT NULL,
+    PRIMARY KEY(job,part,project)
+);
+CREATE INDEX IF NOT EXISTS chat_material_origin ON chat_material_saves(material);
 CREATE TABLE IF NOT EXISTS material_reads(job TEXT,material TEXT,name TEXT,sha TEXT,PRIMARY KEY(job,material,sha));
 CREATE TABLE IF NOT EXISTS material_writes(job TEXT,call_id TEXT,signature TEXT,receipt TEXT,PRIMARY KEY(job,call_id));
 CREATE TABLE IF NOT EXISTS project_watches (
@@ -48,3 +58,4 @@ CREATE TABLE IF NOT EXISTS dot_updates (
 );
 INSERT OR IGNORE INTO settings VALUES ('models','{"deepseek":"deepseek-flash","minimax":"MiniMax-M4","codex":""}');
 INSERT OR IGNORE INTO settings VALUES ('default','minimax');
+INSERT OR IGNORE INTO settings VALUES ('model_efforts','{}');

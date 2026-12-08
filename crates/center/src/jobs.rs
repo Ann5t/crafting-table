@@ -14,15 +14,16 @@ use crate::{
     auth::{self, Device},
     dispatch, dot,
     error::{Problem, Result},
-    library, references, search,
+    library, model_catalog,
+    model_providers::{self, COMPATIBLE_API, PROVIDERS, Route},
+    references, search,
     storage::{Blob, StagedBlob, Store, now, select, write_transaction},
     synchronization::{Sections, section},
-    validate::{MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
+    validate::{MAX_INPUT, MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
     vault::{self, Vault},
 };
 
 const ONLINE_FOR: f64 = 35.0;
-const PROVIDERS: [&str; 3] = ["deepseek", "minimax", "codex"];
 const FAILURE_CODES: [&str; 8] = [
     "authentication",
     "authorization",
@@ -35,11 +36,13 @@ const FAILURE_CODES: [&str; 8] = [
 ];
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const ATTACHMENT_TEXT_LIMIT: usize = 12_000;
+const MODEL_EFFORT: &str = "model_effort";
 
 #[derive(Serialize)]
 struct Settings {
     models: BTreeMap<String, String>,
     default: String,
+    model_efforts: BTreeMap<String, String>,
 }
 
 fn settings(db: &Connection) -> Result<Settings> {
@@ -54,28 +57,59 @@ fn settings(db: &Connection) -> Result<Settings> {
     )?;
     let mut models: BTreeMap<String, String> = serde_json::from_str(&models)?;
     models.entry("codex".into()).or_default();
-    Ok(Settings { models, default })
+    let efforts: String = db.query_row(
+        "SELECT value FROM settings WHERE key='model_efforts'",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(Settings {
+        models,
+        default,
+        model_efforts: serde_json::from_str(&efforts)?,
+    })
 }
 
 pub(crate) fn configure(db: &mut Connection, body: &Value) -> Result<Value> {
     let invalid = || Problem::bad("未知的 AI 连接。");
     let default = body["default"]
         .as_str()
-        .filter(|provider| PROVIDERS.contains(provider))
+        .filter(|provider| model_providers::get(provider).is_some())
         .ok_or_else(invalid)?;
     let models = body["models"].as_object().ok_or_else(invalid)?;
     if models.is_empty()
         || models
             .keys()
-            .any(|name| !PROVIDERS.contains(&name.as_str()))
+            .any(|name| model_providers::get(name).is_none())
     {
         return Err(invalid());
     }
     let tx = write_transaction(db)?;
-    let mut values = settings(&tx)?.models;
+    let Settings {
+        models: mut values,
+        mut model_efforts,
+        ..
+    } = settings(&tx)?;
     for (provider, model) in models {
         values.insert(provider.to_owned(), bounded(model, 120, true)?.to_owned());
     }
+    if let Some(efforts) = body.get("model_efforts") {
+        for (provider, effort) in efforts.as_object().ok_or_else(invalid)? {
+            let model = values.get(provider).ok_or_else(invalid)?;
+            let effort = bounded(effort, 12, true)?;
+            if effort.is_empty() {
+                model_efforts.remove(provider);
+            } else if model_catalog::efforts(provider, model).contains(&effort) {
+                model_efforts.insert(provider.to_owned(), effort.to_owned());
+            } else {
+                return Err(Problem::bad("所选模型不支持这个思考强度。"));
+            }
+        }
+    }
+    model_efforts.retain(|provider, effort| {
+        values
+            .get(provider)
+            .is_some_and(|model| model_catalog::efforts(provider, model).contains(&effort.as_str()))
+    });
     tx.execute(
         "UPDATE settings SET value=?1 WHERE key='models'",
         [serde_json::to_string(&values)?],
@@ -83,6 +117,10 @@ pub(crate) fn configure(db: &mut Connection, body: &Value) -> Result<Value> {
     tx.execute(
         "UPDATE settings SET value=?1 WHERE key='default'",
         [default],
+    )?;
+    tx.execute(
+        "UPDATE settings SET value=?1 WHERE key='model_efforts'",
+        [serde_json::to_string(&model_efforts)?],
     )?;
     tx.commit()?;
     Ok(json!({"ok": true}))
@@ -117,8 +155,12 @@ struct Job {
     filename: Option<String>,
     attachment_sha256: Option<String>,
     attachment_text_length: u32,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    attachment_excerpt: String,
     message: String,
     actual_model: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    actual_effort: String,
     provider_request: String,
     pages: u32,
     result_sha256: String,
@@ -127,10 +169,16 @@ struct Job {
     billing_source: &'static str,
     request_node: String,
     failure_code: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    recovery_hint: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    can_retry_elsewhere: bool,
     retry_of: Option<String>,
     retried_as: Option<String>,
     sources: Vec<Source>,
     outputs: Vec<Source>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    saved_parts: Vec<library::chat_materials::SavedPart>,
     references: Vec<references::Reference>,
 }
 
@@ -139,6 +187,46 @@ struct DeviceRow {
     seen: f64,
     caps: String,
     managed: bool,
+}
+
+#[derive(Serialize)]
+struct DeviceStatus {
+    id: String,
+    name: String,
+    online: bool,
+    registered: bool,
+    started: bool,
+    caps: Vec<String>,
+}
+
+fn portable_capability<'a>(kind: &str, provider: &'a str, manages_files: bool) -> Option<&'a str> {
+    match kind {
+        "pdf" => Some("pdf"),
+        "chat"
+            if !manages_files
+                && model_providers::get(provider)
+                    .is_some_and(|definition| definition.route != Route::Subscription) =>
+        {
+            Some(provider)
+        }
+        _ => None,
+    }
+}
+
+fn recovery_hint(status: &str, kind: &str, code: &str, online: bool) -> &'static str {
+    match status {
+        "queued" if !online => "原执行端离线。它重新连上中心后会继续处理。",
+        "uncertain" => "原执行端没有回应。先检查它是否仍在运行，再决定要不要重跑。",
+        "error" => match code {
+            "authentication" | "authorization" | "credential" => "在模型连接里检查授权后重跑。",
+            "billing" | "rate_limit" => "等待额度或频率限制恢复，再重跑这条请求。",
+            "network" => "检查执行端的网络或代理，连接恢复后再重跑。",
+            _ if kind == "research" => "在原执行设备检查所需工具和原件，然后重跑。",
+            _ if kind == "pdf" => "确认执行端能运行 PDF 工具，再重跑。",
+            _ => "根据上面的错误核对原设置后重跑。",
+        },
+        _ => "",
+    }
 }
 
 impl DeviceRow {
@@ -153,16 +241,21 @@ impl DeviceRow {
 
     fn capabilities(&self, vault: &Vault) -> Result<Vec<String>> {
         let mut caps = serde_json::from_str(&self.caps)?;
-        add_managed(&mut caps, self.managed, vault);
+        add_managed(&mut caps, self.managed, vault, &self.id);
         Ok(caps)
     }
 }
 
-fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault) {
+fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault, device: &str) {
     if managed {
-        for provider in vault::PROVIDERS {
-            if vault.configured(provider) && !caps.iter().any(|cap| cap == provider) {
-                caps.push(provider.to_owned());
+        let compatible = caps.iter().any(|cap| cap == COMPATIBLE_API);
+        for provider in PROVIDERS {
+            if provider.route != Route::Subscription
+                && (!matches!(provider.route, Route::Compatible(_)) || compatible)
+                && vault.available_on(provider, device)
+                && !caps.iter().any(|cap| cap == provider.id)
+            {
+                caps.push(provider.id.to_owned());
             }
         }
     }
@@ -186,9 +279,14 @@ fn provenance(db: &Connection, query: &str) -> Result<HashMap<String, Vec<Source
 pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
     let clock = now();
     let tx = db.transaction()?;
-    let Settings { models, default } = settings(&tx)?;
+    let Settings {
+        models,
+        default,
+        model_efforts,
+    } = settings(&tx)?;
     let projects = library::projects(&tx)?;
     let materials = library::inventory(&tx)?;
+    let mut saved_parts = library::chat_materials::by_job(&tx)?;
     let watches = dot::watches(&tx)?;
     let notices = dot::notices(&tx)?;
     let conversations = search::conversations(&tx)?;
@@ -211,22 +309,43 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         &[],
         DeviceRow::read,
     )?;
+    let names = select(&tx, "SELECT id,name FROM executor_names", &[], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut names: std::collections::HashMap<_, _> = names.into_iter().collect();
     let mut device_state = if devices.first().is_some_and(|device| device.id == "center") {
         Vec::with_capacity(devices.len())
     } else {
-        vec![json!({"id":"center","online":false,"caps":[]})]
+        vec![DeviceStatus {
+            id: "center".into(),
+            name: names.remove("center").unwrap_or_default(),
+            online: false,
+            registered: false,
+            started: false,
+            caps: Vec::new(),
+        }]
     };
     for device in devices {
-        device_state.push(json!({"id":device.id,"online":clock - device.seen < ONLINE_FOR,"caps":device.capabilities(&vault)?}));
+        let caps = device.capabilities(&vault)?;
+        device_state.push(DeviceStatus {
+            name: names.remove(&device.id).unwrap_or_default(),
+            id: device.id,
+            online: device.seen > clock - ONLINE_FOR,
+            registered: true,
+            started: device.seen > 0.0,
+            caps,
+        });
     }
     let jobs = select(&tx, "SELECT j.id,j.conversation,j.created,j.prompt,j.kind,j.target,j.provider,j.model,j.status,j.touched,
             j.project,j.filename,j.message,j.actual_model,j.provider_request,j.pages,j.result_sha256,a.id IS NOT NULL,
             j.credential_source,j.model_requested,j.failure_code,s.session,s.workspace,s.workspace_revision,
-            prior.original,next.retry,j.input_sha,length(j.input_text),j.dot_project
+            prior.original,next.retry,j.input_sha,length(j.input_text),j.dot_project,j.manage_files,
+            substr(j.input_text,1,240),j.actual_effort,j.effort<>''
             FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
             LEFT JOIN session_receipts s ON s.job=j.id
             LEFT JOIN job_retries prior ON prior.retry=j.id
-            LEFT JOIN job_retries next ON next.original=j.id ORDER BY j.created DESC,j.id", &[], |row| {
+            LEFT JOIN job_retries next ON next.original=j.id
+            WHERE j.kind<>'followup' ORDER BY j.created DESC,j.id", &[], |row| {
         let id = row.get(0)?;
         let touched: Option<f64> = row.get(9)?;
         let mut status: String = row.get(8)?;
@@ -235,11 +354,28 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         }
         let sources = sources.remove(&id).unwrap_or_default();
         let outputs = outputs.remove(&id).unwrap_or_default();
+        let saved_parts = saved_parts.remove(&id).unwrap_or_default();
         let references = references.remove(&id).unwrap_or_default();
         let kind: String = row.get(4)?;
         let provider: String = row.get(6)?;
         let target: String = row.get(5)?;
         let provider_request: String = row.get(14)?;
+        let failure_code: String = row.get(20)?;
+        let device_online = device_state.iter().any(|node| node.id == target && node.online);
+        let retried_as: Option<String> = row.get(25)?;
+        let needs_effort: bool = row.get(32)?;
+        let can_retry_elsewhere = retried_as.is_none()
+            && matches!(status.as_str(), "error" | "uncertain")
+            && portable_capability(&kind, &provider, row.get(29)?).is_some_and(|capability|
+                device_state.iter().any(|node| node.online && node.id != target
+                    && (!needs_effort || node.caps.iter().any(|cap| cap==MODEL_EFFORT))
+                    && node.caps.iter().any(|cap| cap==capability))
+            );
+        let recovery_hint = if retried_as.is_none() {
+            recovery_hint(&status,&kind,&failure_code,device_online)
+        } else {
+            ""
+        };
         let mut credential_source: String = row.get(18)?;
         let attempted = kind == "chat" && (row.get::<_, bool>(19)? || !provider_request.is_empty());
         if attempted && credential_source.is_empty() {
@@ -247,7 +383,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         }
         let billing_source = match (attempted, provider.as_str()) {
             (true, "codex") => "chatgpt_subscription",
-            (true, "deepseek" | "minimax") => "provider_api",
+            (true, id) if model_providers::get(id).is_some() => "provider_api",
             _ => "",
         };
         let request_node = if attempted { target.clone() } else { String::new() };
@@ -257,21 +393,28 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
             target, provider, model: row.get(7)?, status, touched,
             project: row.get(10)?, dot_project:row.get(28)?, filename: row.get(11)?, message: row.get(12)?, actual_model: row.get(13)?,
             attachment_sha256:row.get(26)?, attachment_text_length:row.get(27)?,
+            attachment_excerpt:row.get(30)?, actual_effort:row.get(31)?,
             provider_request, pages: row.get(15)?, result_sha256: row.get(16)?, archived: row.get(17)?,
-            credential_source, billing_source, request_node, failure_code: row.get(20)?,
-            retry_of:row.get(24)?,retried_as:row.get(25)?, sources,outputs,references,
+            credential_source, billing_source, request_node, failure_code, recovery_hint, can_retry_elsewhere,
+            retry_of:row.get(24)?,retried_as,sources,outputs,saved_parts,references,
         })
     })?;
     Ok(Sections::from([
         section("models", &models)?,
         section("default", &default)?,
+        section("model_efforts", &model_efforts)?,
         section("projects", &projects)?,
         section("materials", &materials)?,
         section("devices", &device_state)?,
+        section("clients", &crate::devices::clients(&tx, clock)?)?,
         section("jobs", &jobs)?,
         section("watches", &watches)?,
         section("notices", &notices)?,
         section("dot", &dot::assistant::status(&tx)?)?,
+        section(
+            "assistant_followups",
+            &dot::followup::checks(&tx, clock, ONLINE_FOR)?,
+        )?,
         section("conversations", &conversations)?,
         section("connections", &connections)?,
         section(
@@ -280,17 +423,25 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "job_retry",
                 "streamed_materials",
                 "material_history",
+                "chat_material_saves",
                 "project_timeline",
                 "dot_sources",
+                "conversation_followup",
+                "device_recovery",
+                "device_names",
                 "research",
                 "conversation_project",
                 "conversation_move",
                 "model_connections",
                 "model_catalog",
+                COMPATIBLE_API,
                 "codex",
                 "cloud_codex",
                 "chat_attachments",
                 "attachment_preview",
+                "attachment_text_preview",
+                "file_messages",
+                MODEL_EFFORT,
                 "live_replies",
                 "structured_references",
                 "state_cursor",
@@ -308,11 +459,16 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     if previously_submitted(db, &id, &fingerprint)? {
         return Ok(json!({"id":id}));
     }
-    let prompt = bounded(&body["prompt"], 12_000, false)?;
     let kind = body["kind"]
         .as_str()
         .filter(|kind| matches!(*kind, "chat" | "pdf" | "research"))
         .ok_or_else(|| Problem::bad("不支持的任务类型。"))?;
+    bounded(
+        &body["prompt"],
+        12_000,
+        kind == "chat" && !body["attachment"].is_null(),
+    )?;
+    let prompt = body["prompt"].as_str().unwrap_or_default();
     if kind != "chat" && (!body["references"].is_null() || !body["attachment"].is_null()) {
         return Err(Problem::bad("附加资料和历史引用可以随聊天消息发送。"));
     }
@@ -320,7 +476,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     let mut project = optional_id(&body["project"])?;
     let is_dot = conversation == dot::assistant::CONVERSATION;
     if is_dot && (project.is_some() || kind != "chat") {
-        return Err(Problem::bad("Dot 的对话独立于项目。"));
+        return Err(Problem::bad("助手对话独立于项目。"));
     }
     let dot_project = if is_dot {
         optional_id(&body["dot_project"])?
@@ -334,16 +490,13 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     };
     let tool_prompt = addressed.as_ref().map_or(prompt, |address| address.command);
     let mut kind = kind;
-    let (filename, input, input_text) =
+    let (filename, input, extracted) =
         if let Some(file) = attachments::read(&body, kind, tool_prompt)? {
             if file.convert_pages {
                 kind = "pdf";
             }
-            let text: String = if kind == "chat" {
+            let text = if kind == "chat" || project.is_some() {
                 library::extract_text(file.name, &file.bytes)
-                    .chars()
-                    .take(ATTACHMENT_TEXT_LIMIT)
-                    .collect()
             } else {
                 String::new()
             };
@@ -372,14 +525,14 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         .as_deref()
         .map(|project| library::project_info(&tx, project))
         .transpose()?;
-    let manage = allowed.is_some_and(|p| p.ai_write != 0)
-        && body.get("manage_files").is_none_or(|value| value == true);
-    let (provider, model, history) = if kind == "chat" {
+    let manage = allowed.is_some_and(|p| p.ai_write != 0) && body["manage_files"] == true;
+    let file_only = kind == "chat" && prompt.trim().is_empty() && filename.is_some();
+    let (provider, model, effort, history) = if kind == "chat" && !file_only {
         let configuration = settings(&tx)?;
         let provider = match &body["provider"] {
             Value::Null => configuration.default.as_str(),
             Value::String(name) if name.is_empty() => configuration.default.as_str(),
-            Value::String(name) if PROVIDERS.contains(&name.as_str()) => name,
+            Value::String(name) if model_providers::get(name).is_some() => name,
             _ => return Err(Problem::bad("未知的 AI 连接。")),
         };
         let preference = optional_text(&body, "model", 120)?;
@@ -394,13 +547,29 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         if model.is_empty() && provider != "codex" {
             return Err(Problem::bad("请先设置此连接的模型名称。"));
         }
+        let options = model_catalog::efforts(provider, model);
+        let effort = match optional_text(&body, "effort", 12)? {
+            "" => configuration
+                .model_efforts
+                .get(provider)
+                .map_or("", String::as_str),
+            "auto" => "",
+            value if options.contains(&value) => value,
+            _ => return Err(Problem::bad("所选模型不支持这个思考强度。")),
+        };
+        let effort = if options.contains(&effort) {
+            effort
+        } else {
+            ""
+        };
         (
             provider.to_owned(),
             model.to_owned(),
+            effort.to_owned(),
             history(&tx, &conversation, project.as_deref())?,
         )
     } else {
-        (String::new(), String::new(), Vec::new())
+        (String::new(), String::new(), String::new(), Vec::new())
     };
     let capability = match kind {
         "pdf" => "pdf",
@@ -412,34 +581,71 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     } else {
         None
     };
-    let target = target(
-        store,
-        &tx,
-        body.get("target"),
-        addressed.as_ref(),
-        previous.as_deref(),
-        capability,
-    )?;
+    let target = if file_only {
+        String::new()
+    } else {
+        target(
+            store,
+            &tx,
+            body.get("target"),
+            addressed.as_ref(),
+            previous.as_deref(),
+            capability,
+            !effort.is_empty(),
+        )?
+    };
+    let attachment_context: Option<String> =
+        if kind == "chat" && filename.is_none() {
+            tx.query_row(
+            "SELECT CASE WHEN provider='' AND status='done' AND filename IS NOT NULL THEN id END
+             FROM jobs WHERE conversation=?1 AND project IS ?2 AND kind='chat'
+             ORDER BY created DESC,id DESC LIMIT 1",
+            params![conversation, project],
+            |row| row.get(0),
+        ).optional()?.flatten()
+        } else {
+            None
+        };
     let input_sha = input.as_ref().map(|input| &input.sha);
-    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text,dot_project)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text,dot_project])?;
-    crate::research::attach(&tx, &id, project.as_deref(), &body, kind, &provider)?;
+    let input_text = extracted
+        .chars()
+        .take(ATTACHMENT_TEXT_LIMIT)
+        .collect::<String>();
+    let status = if file_only { "done" } else { "queued" };
+    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text,dot_project,status,effort,attachment_context)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text,dot_project,status,effort,attachment_context])?;
+    if kind == "chat" {
+        dot::followup::cancel(&tx, &conversation)?;
+    }
+    if !file_only {
+        crate::research::attach(&tx, &id, project.as_deref(), &body, kind, &provider)?;
+    }
     references::capture(&tx, &id, &body["references"])?;
     if kind == "chat"
+        && !file_only
         && let Some(project) = &project
     {
         let explicit = body["references"].as_array().map_or(0, Vec::len);
         references::capture_project_archive(&tx, &id, project, &conversation, prompt, explicit)?;
     }
     if let Some(input) = input {
-        store.publish(input)?;
+        let bytes = i64::try_from(input.length).map_err(Problem::internal)?;
+        let sha = store.publish(input)?;
+        if let (Some(project), Some(name)) = (&project, filename) {
+            library::chat_materials::uploaded(&tx, project, &id, (name, &sha, bytes), &extracted)?;
+        }
     }
     tx.commit()?;
     Ok(json!({"id":id}))
 }
 
-pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result<Value> {
+pub(crate) fn retry(
+    store: &Store,
+    db: &mut Connection,
+    previous: &str,
+    body: &Value,
+) -> Result<Value> {
     if body["confirmed"] != true {
         return Err(Problem::bad("请确认重跑原任务。"));
     }
@@ -460,11 +666,15 @@ pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result
     {
         return Ok(json!({"id":existing}));
     }
-    let can_retry = tx.query_row(
-        "SELECT status='error' OR (status='running' AND coalesce(touched,0)<=?2) FROM jobs WHERE id=?1",
-        params![previous, now() - ONLINE_FOR],
-        |row| row.get::<_, bool>(0),
-    ).optional()?.ok_or_else(|| Problem::missing("未找到要重跑的任务。"))?;
+    let can_retry = tx
+        .query_row(
+            "SELECT status='error' OR (status='running' AND coalesce(touched,0)<=?2)
+         FROM jobs WHERE id=?1 AND kind<>'followup'",
+            params![previous, now() - ONLINE_FOR],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .ok_or_else(|| Problem::missing("未找到要重跑的任务。"))?;
     if !can_retry {
         return Err(Problem::conflict("任务已有结果、还在排队或仍在运行。"));
     }
@@ -479,12 +689,19 @@ pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result
             "这段对话已移动。请在当前对话中提交新的 Codex 任务。",
         ));
     }
+    let override_target = if let Some(target) = body.get("target").filter(|value| !value.is_null())
+    {
+        let choice = bounded(target, 80, false)?;
+        Some(retry_target(store, &tx, &previous, choice)?)
+    } else {
+        None
+    };
     let inserted = tx.execute(
         "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,
-                         context,filename,input,input_sha,project,manage_files,input_text,dot_project)
-         SELECT ?1,?2,conversation,?3,prompt,kind,target,provider,model,context,filename,input,input_sha,project,manage_files,input_text,dot_project
+                         context,filename,input,input_sha,project,manage_files,input_text,dot_project,effort,attachment_context)
+         SELECT ?1,?2,conversation,?3,prompt,kind,coalesce(?5,target),provider,model,context,filename,input,input_sha,project,manage_files,input_text,dot_project,effort,attachment_context
          FROM jobs WHERE id=?4 ON CONFLICT(id) DO NOTHING",
-        params![id,format!("retry:{previous}"),now(),previous],
+        params![id,format!("retry:{previous}"),now(),previous,override_target],
     )?;
     if inserted == 0 {
         return Err(Problem::conflict("重跑编号已被其他任务使用。"));
@@ -505,6 +722,43 @@ pub(crate) fn retry(db: &mut Connection, previous: &str, body: &Value) -> Result
     tx.execute("DELETE FROM staged_job_outputs WHERE job=?1", [&previous])?;
     tx.commit()?;
     Ok(json!({"id":id}))
+}
+
+fn retry_target(store: &Store, db: &Connection, previous: &str, choice: &str) -> Result<String> {
+    let (origin, kind, provider, manages_files, effort): (String, String, String, bool, bool) = db
+        .query_row(
+            "SELECT target,kind,provider,manage_files,effort<>'' FROM jobs WHERE id=?1",
+            [previous],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+    let capability = portable_capability(&kind, &provider, manages_files).ok_or_else(|| {
+        Problem::conflict("这条任务依赖原设备上的会话、资料权限或工具。请在原设备恢复后重跑。")
+    })?;
+    let devices = select(
+        db,
+        "SELECT id,seen,caps,managed_connections FROM devices
+         WHERE id<>?1 AND seen>?2 AND (?3='auto' OR id=?3) ORDER BY id='center' DESC,seen DESC,id",
+        &[&origin, &(now() - ONLINE_FOR), &choice],
+        DeviceRow::read,
+    )?;
+    let vault = Vault::read(store.provider_vault())?;
+    for device in devices {
+        let caps = device.capabilities(&vault)?;
+        if caps.iter().any(|cap| cap == capability)
+            && (!effort || caps.iter().any(|cap| cap == MODEL_EFFORT))
+        {
+            return Ok(device.id);
+        }
+    }
+    Err(Problem::conflict("当前没有另一台在线设备能执行这条任务。"))
 }
 
 fn previously_submitted(db: &Connection, id: &str, fingerprint: &str) -> Result<bool> {
@@ -533,7 +787,7 @@ fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result
         db,
         "SELECT id,prompt,substr(message,1,12000),filename,input_sha,input_text,kind
          FROM jobs WHERE conversation=?1 AND project IS ?2 AND status='done'
-         AND (kind<>'dot' OR prompt<>'')
+         AND (kind<>'dot' OR prompt<>'' OR followup_from IS NOT NULL)
          ORDER BY created DESC,id DESC LIMIT 24",
         &[&conversation, &project],
         |row| {
@@ -550,20 +804,34 @@ fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result
     )?;
     let mut remaining = 64_000usize;
     let mut context = Vec::new();
-    for (id, prompt, message, name, sha, text, kind) in turns {
-        let mut prompt = model_prompt(prompt, name.as_deref(), sha.as_deref(), &text, &kind);
-        references::append_prompt(&mut prompt, &references::for_job(db, &id)?);
-        let size = prompt.chars().count() + message.chars().count();
+    for (id, prompt, mut message, name, sha, text, kind) in turns {
+        let assistant_update = kind == "dot" && prompt.is_empty();
+        let mut notes = model_prompt(String::new(), name.as_deref(), sha.as_deref(), &text, &kind);
+        references::append_prompt(
+            if assistant_update {
+                &mut message
+            } else {
+                &mut notes
+            },
+            &references::for_job(db, &id)?,
+        );
+        let size = prompt.chars().count() + message.chars().count() + notes.chars().count();
         let Some(budget) = remaining.checked_sub(size) else {
             break;
         };
         remaining = budget;
-        context.push([
-            json!({"role":"user","content":prompt}),
-            json!({"role":"assistant","content":message}),
-        ]);
+        if !message.is_empty() {
+            context.push(json!({"role":"assistant","content":message}));
+        }
+        if !notes.is_empty() {
+            context.push(json!({"role":"reference","content":notes}));
+        }
+        if !assistant_update && !prompt.trim().is_empty() {
+            context.push(json!({"role":"user","content":prompt}));
+        }
     }
-    Ok(context.into_iter().rev().flatten().collect())
+    context.reverse();
+    Ok(context)
 }
 
 fn target(
@@ -573,6 +841,7 @@ fn target(
     addressed: Option<&dispatch::Addressed<'_>>,
     pinned: Option<&str>,
     capability: &str,
+    effort: bool,
 ) -> Result<String> {
     let unavailable = || Problem::conflict("当前没有支持此工具或模型连接的可用执行端。");
     let choice = match choice {
@@ -600,14 +869,18 @@ fn target(
     }
     let vault = Vault::read(store.provider_vault())?;
     for device in devices {
-        if (request != "auto" && !directed_model && device.seen == 0.0)
-            || device
-                .capabilities(&vault)?
-                .iter()
-                .any(|item| item == capability)
+        let caps = device.capabilities(&vault)?;
+        if (!effort || caps.iter().any(|item| item == MODEL_EFFORT))
+            && ((request != "auto" && !directed_model && device.seen == 0.0)
+                || caps.iter().any(|item| item == capability))
         {
             return Ok(device.id);
         }
+    }
+    if effort {
+        return Err(Problem::conflict(
+            "没有支持该模型及思考强度设置的执行端。请更新执行端，或在选项中改用模型默认。",
+        ));
     }
     if directed_model {
         return Err(Problem::conflict(
@@ -631,6 +904,8 @@ struct Claim {
     input_sha: Option<String>,
     input: Option<Vec<u8>>,
     input_text: String,
+    effort: String,
+    attachment_context: Option<String>,
 }
 
 pub(crate) fn claim(
@@ -649,12 +924,19 @@ pub(crate) fn claim(
         let capability = capability
             .as_str()
             .filter(|value| {
-                *value == "pdf" || PROVIDERS.contains(value) || crate::research::OPS.contains(value)
+                matches!(*value, "pdf" | COMPATIBLE_API)
+                    || model_providers::get(value)
+                        .is_some_and(|provider| !matches!(provider.route, Route::Compatible(_)))
+                    || crate::research::OPS.contains(value)
             })
             .ok_or_else(invalid_caps)?;
         if !capabilities.iter().any(|value| value == capability) {
             capabilities.push(capability.to_owned());
         }
+    }
+    let supports_effort = body[MODEL_EFFORT] == true;
+    if supports_effort {
+        capabilities.push(MODEL_EFFORT.to_owned());
     }
     let tx = write_transaction(db)?;
     device.authenticate(&tx)?;
@@ -679,32 +961,89 @@ pub(crate) fn claim(
     } else {
         Vault::default()
     };
-    add_managed(&mut capabilities, managed, &vault);
+    add_managed(&mut capabilities, managed, &vault, &device.id);
     if capabilities.is_empty() {
         tx.commit()?;
         return Ok(Value::Null);
     }
     let caps = serde_json::to_string(&capabilities)?;
-    let result = tx.query_row("SELECT id,kind,prompt,provider,model,context,coalesce(project,dot_project),manage_files,filename,input_sha,input,input_text,conversation
-        FROM jobs WHERE target=?1 AND status='queued' AND (CASE WHEN kind='pdf' THEN 'pdf'
+    let foreground = tx.query_row("SELECT id FROM jobs WHERE target=?1 AND status='queued'
+        AND (effort='' OR ?3)
+        AND kind<>'followup' AND (CASE WHEN kind='pdf' THEN 'pdf'
         WHEN kind='research' THEN (SELECT operation FROM research_jobs r WHERE r.job=jobs.id) ELSE provider END)
-        IN (SELECT value FROM json_each(?2)) ORDER BY created,id LIMIT 1", params![device.id,caps], |row| {
-        Ok(Claim { id: row.get(0)?, kind: row.get(1)?, prompt: row.get(2)?, provider: row.get(3)?, model: row.get(4)?,
-            context: row.get(5)?, project: row.get(6)?, manage_files: row.get(7)?, filename: row.get(8)?, input_sha: row.get(9)?, input: row.get(10)?, input_text:row.get(11)?,
-            conversation: row.get(12)? })
-    }).optional()?;
-    let Some(job) = result else {
+        IN (SELECT value FROM json_each(?2)) ORDER BY created,id LIMIT 1",
+        params![device.id,caps,supports_effort], |row| row.get::<_, String>(0)).optional()?;
+    let candidate =
+        if foreground.is_none() && device.id == "center" && body["conversation_followup"] == true {
+            dot::followup::next_due(&tx, &caps, clock, clock - ONLINE_FOR)?
+        } else {
+            foreground
+        };
+    let Some(candidate) = candidate else {
         tx.commit()?;
         return Ok(Value::Null);
     };
-    let pdf = if job.kind == "pdf" {
-        store
-            .blob(job.input_sha.as_deref(), job.input)?
-            .map(Blob::encode)
-            .transpose()?
+    let job = tx.query_row(
+        "SELECT id,kind,prompt,provider,model,context,coalesce(project,dot_project),manage_files,
+         filename,input_sha,input,input_text,conversation,effort,attachment_context FROM jobs WHERE id=?1",
+        [candidate],
+        |row| {
+            Ok(Claim {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                prompt: row.get(2)?,
+                provider: row.get(3)?,
+                model: row.get(4)?,
+                context: row.get(5)?,
+                project: row.get(6)?,
+                manage_files: row.get(7)?,
+                filename: row.get(8)?,
+                input_sha: row.get(9)?,
+                input: row.get(10)?,
+                input_text: row.get(11)?,
+                conversation: row.get(12)?,
+                effort: row.get(13)?,
+                attachment_context: row.get(14)?,
+            })
+        },
+    )?;
+    let blob = if job.kind == "pdf"
+        || (job.kind == "chat" && job.filename.is_some() && job.input_text.is_empty())
+    {
+        store.blob(job.input_sha.as_deref(), job.input)?
     } else {
         None
     };
+    let (pdf, mut image) = match (job.kind.as_str(), blob) {
+        ("pdf", Some(blob)) => (Some(blob.encode()?), None),
+        ("chat", Some(blob)) => (
+            None,
+            attachments::image_metadata(blob, job.input_sha.as_deref())?,
+        ),
+        _ => (None, None),
+    };
+    if let Some(source) = job.attachment_context.as_deref() {
+        let (sha, legacy): (Option<String>, Option<Vec<u8>>) = tx.query_row(
+            "SELECT input_sha,input FROM jobs WHERE id=?1",
+            [source],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if let Some(blob) = store.blob(sha.as_deref(), legacy)? {
+            image = attachments::image_metadata(blob, sha.as_deref())?;
+        }
+    }
+    if image.is_some() && body["chat_images"] != true {
+        tx.execute(
+            "UPDATE jobs SET status='error',message=?1,touched=?2 WHERE id=?3",
+            params![
+                "这个执行端需要更新后才能把图片交给模型。原图已保存在对话里。",
+                clock,
+                job.id
+            ],
+        )?;
+        tx.commit()?;
+        return Ok(Value::Null);
+    }
     let detail = if job.kind == "research" {
         match crate::research::input(
             store,
@@ -726,22 +1065,55 @@ pub(crate) fn claim(
     } else {
         Value::Null
     };
-    let context: Value = serde_json::from_str(&job.context)?;
+    let mut context: Vec<Value> = serde_json::from_str(&job.context)?;
     let lease = auth::token::<24>()?;
     let source = match (job.kind.as_str(), job.provider.as_str()) {
-        ("chat", "codex") => "local_codex",
-        ("chat", provider) if managed && vault.configured(provider) => "managed",
-        ("chat", _) => "environment",
+        ("chat" | "followup", "codex") => "local_codex",
+        ("chat" | "followup", provider) if managed && vault.configured(provider) => "managed",
+        ("chat" | "followup", _) => "environment",
         _ => "",
     };
-    let session = if job.provider == "codex" {
+    let session = if job.kind == "chat" && job.provider == "codex" {
         crate::research::session_for_job(&tx, &job.id)?
     } else {
         Value::Null
     };
     let references = references::for_job(&tx, &job.id)?;
-    let prompt = if job.kind == "chat" && job.conversation == dot::assistant::CONVERSATION {
-        dot::assistant::chat_prompt(&tx, &job.prompt, job.project.as_deref())?
+    let separated = job.kind == "chat" && body["literal_chat"] == true;
+    let mut notes = if job.kind == "chat" && job.conversation == dot::assistant::CONVERSATION {
+        dot::assistant::chat_notes(&tx, job.project.as_deref())?
+    } else if job.kind == "chat"
+        && job.provider == "codex"
+        && let Some(update) = dot::followup::context_for_codex(&tx, &job.conversation)?
+    {
+        format!("同一对话中助手刚发布了这条进展，仅供回答参考。\n{update}")
+    } else {
+        String::new()
+    };
+    if separated {
+        use std::fmt::Write as _;
+        context.retain(|entry| {
+            if entry["role"] != "reference" {
+                return true;
+            }
+            if let Some(text) = entry["content"].as_str() {
+                let _ = writeln!(notes, "\n历史附件或引用：{}", text.trim());
+            }
+            false
+        });
+    } else {
+        for entry in &mut context {
+            if entry["role"] == "reference" {
+                entry["role"] = json!("user");
+            }
+        }
+    }
+    let prompt = if job.kind == "followup" {
+        let checked_at: String =
+            tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ','now')", [], |row| {
+                row.get(0)
+            })?;
+        format!("复查时间（UTC）：{checked_at}\n{}", job.prompt)
     } else {
         job.prompt
     };
@@ -750,20 +1122,58 @@ pub(crate) fn claim(
         params![clock, lease, source, device.hash, job.project, job.id],
     )?;
     tx.commit()?;
-    let mut prompt = model_prompt(
-        prompt,
-        job.filename.as_deref(),
-        job.input_sha.as_deref(),
-        &job.input_text,
-        &job.kind,
-    );
-    references::append_prompt(&mut prompt, &references);
+    let prompt = if separated {
+        if image.is_none() {
+            notes = model_prompt(
+                notes,
+                job.filename.as_deref(),
+                job.input_sha.as_deref(),
+                &job.input_text,
+                &job.kind,
+            );
+        }
+        references::append_prompt(&mut notes, &references);
+        prompt
+    } else {
+        let mut legacy_prompt = if notes.is_empty() {
+            prompt
+        } else {
+            format!("{notes}\n\n用户本次消息：\n{prompt}")
+        };
+        if image.is_none() {
+            legacy_prompt = model_prompt(
+                legacy_prompt,
+                job.filename.as_deref(),
+                job.input_sha.as_deref(),
+                &job.input_text,
+                &job.kind,
+            );
+        }
+        references::append_prompt(&mut legacy_prompt, &references);
+        legacy_prompt
+    };
     let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":prompt,"provider":job.provider,
         "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
         "credential_source":source});
+    if job.kind == "chat"
+        && job.project.is_some()
+        && job.conversation != dot::assistant::CONVERSATION
+    {
+        response["draft_outputs"] = json!(true);
+    }
+    if !job.effort.is_empty() {
+        response["effort"] = json!(job.effort);
+    }
+    if separated && !notes.trim().is_empty() {
+        response["notes"] = json!(notes.trim());
+    }
     response["pdf"] = pdf.map_or(Value::Null, Value::String);
+    if let Some(image) = image {
+        response["image"] = image;
+    }
     if job.kind == "chat" && body["live_replies"] == true {
         response["live_replies"] = Value::Bool(true);
+        response["live_reasoning"] = Value::Bool(true);
     }
     if !detail.is_null() {
         response["research"] = detail;
@@ -804,7 +1214,7 @@ pub(crate) fn connection(
     let tx = write_transaction(db)?;
     device.authenticate(&tx)?;
     let job = live_job(&tx, device, body)?;
-    if job.kind != "chat"
+    if !matches!(job.kind.as_str(), "chat" | "followup")
         || job.credential_source != "managed"
         || body
             .get("provider")
@@ -812,9 +1222,12 @@ pub(crate) fn connection(
     {
         return Err(forbidden());
     }
-    let grant = Vault::read(store.provider_vault())?
-        .dispatch(job.provider)
-        .ok_or_else(forbidden)?;
+    let vault = Vault::read(store.provider_vault())?;
+    let definition = model_providers::get(&job.provider).ok_or_else(forbidden)?;
+    if !vault.available_on(definition, &device.id) {
+        return Err(forbidden());
+    }
+    let grant = vault.dispatch(job.provider).ok_or_else(forbidden)?;
     tx.commit()?;
     Ok(grant)
 }
@@ -981,6 +1394,15 @@ pub(crate) fn finish(
     if job.terminal {
         return Ok(json!({"ok":true}));
     }
+    if job.kind == "followup" {
+        let tx = write_transaction(db)?;
+        device.authenticate(&tx)?;
+        if !outcome_job(&tx, device, &id, lease)?.terminal {
+            dot::followup::finish(&tx, &id, body, now())?;
+        }
+        tx.commit()?;
+        return Ok(json!({"ok":true}));
+    }
     let error = if body["error"].is_null() {
         ""
     } else {
@@ -993,6 +1415,7 @@ pub(crate) fn finish(
     };
     let model = optional_text(body, "actual_model", 180)?;
     let request = optional_text(body, "provider_request", 256)?;
+    let effort = optional_text(body, "actual_effort", 12)?;
     let requested = job.kind == "chat"
         && body["request_attempted"]
             .as_bool()
@@ -1020,11 +1443,15 @@ pub(crate) fn finish(
         let clock = now();
         tx.execute(
             "UPDATE jobs SET status=?1,touched=?2,message=?3,actual_model=?4,provider_request=?5,
-            pages=?6,result_sha256=?7,model_requested=?8,failure_code=?9 WHERE id=?10",
+            pages=?6,result_sha256=?7,model_requested=?8,failure_code=?9,
+            actual_effort=CASE WHEN effort=?11 AND ?1='done' THEN ?11 ELSE '' END WHERE id=?10",
             params![
-                status, clock, message, model, request, pages, sha, requested, failure, id
+                status, clock, message, model, request, pages, sha, requested, failure, id, effort
             ],
         )?;
+        if error.is_empty() && job.kind == "chat" {
+            dot::followup::schedule(&tx, &id, clock)?;
+        }
         if error.is_empty()
             && job.kind == "chat"
             && let Some(project) = &job.project
@@ -1095,6 +1522,48 @@ impl Artifact {
             start: 0,
         })
     }
+}
+
+pub(crate) fn leased_input(
+    store: &Store,
+    db: &mut Connection,
+    device: &Device,
+    body: &Value,
+) -> Result<Artifact> {
+    let tx = write_transaction(db)?;
+    device.authenticate(&tx)?;
+    let job = live_job(&tx, device, body)?;
+    let artifact = match job.kind.as_str() {
+        "research" => crate::research::leased_input(store, &tx, &job)?,
+        "chat" => {
+            let source: String = tx.query_row(
+                "SELECT coalesce(attachment_context,id) FROM jobs WHERE id=?1",
+                [&job.id],
+                |row| row.get(0),
+            )?;
+            let mut file = attachment(store, &tx, &source)?;
+            if file.length > MAX_INPUT as u64 {
+                return Err(Problem::bad("图片原件超出大小限制。"));
+            }
+            file.mime = attachments::image_mime(&mut file.blob)?
+                .ok_or_else(|| Problem::forbidden("当前附件不支持作为图片发送。"))?;
+            file
+        }
+        _ => return Err(Problem::forbidden("当前任务无权读取模型或科研输入。")),
+    };
+    tx.commit()?;
+    Ok(artifact)
+}
+
+pub(crate) fn attachment_text(db: &Connection, id: &str) -> Result<String> {
+    let id = identifier(id)?;
+    db.query_row(
+        "SELECT input_text FROM jobs WHERE id=?1 AND filename IS NOT NULL",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Problem::missing("未找到该对话附件。"))
 }
 
 pub(crate) fn attachment(store: &Store, db: &Connection, id: &str) -> Result<Artifact> {

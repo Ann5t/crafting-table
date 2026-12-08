@@ -1,11 +1,14 @@
-WITH candidates AS (
+WITH terms AS MATERIALIZED (
+    SELECT value AS term FROM json_each(?5)
+), candidates AS (
     SELECT 'chat' AS kind,j.id,CASE WHEN p.id IS NULL THEN j.project ELSE p.project END AS project,
-           j.conversation,CASE WHEN j.kind='dot' AND j.prompt='' THEN 'Dot · ' || substr(j.message,1,100) ELSE j.prompt END AS title,
+           j.conversation,CASE WHEN j.kind='dot' AND j.prompt='' THEN '助手 · ' || substr(j.message,1,100)
+               ELSE coalesce(nullif(trim(j.prompt),''),j.filename,'对话') END AS title,
            CASE WHEN j.filename IS NULL THEN j.message ELSE j.message || char(10) || j.filename || char(10) || j.input_text END AS contents,
            NULL AS material,j.input_sha AS sha,(a.id IS NOT NULL) AS archived,j.created,NULL AS revision
     FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
     LEFT JOIN conversation_projects p ON p.id=j.conversation
-    WHERE (?2 IS NULL OR CASE WHEN p.id IS NULL THEN j.project ELSE p.project END=?2)
+    WHERE j.kind<>'followup' AND (?2 IS NULL OR CASE WHEN p.id IS NULL THEN j.project ELSE p.project END=?2)
     UNION ALL
     SELECT 'material',m.id,m.project,NULL,m.name,m.extracted,m.id,m.sha,0,m.created,m.revision
     FROM materials m WHERE m.status='active' AND (?2 IS NULL OR m.project=?2)
@@ -27,12 +30,24 @@ WITH candidates AS (
 ), positioned AS (
     SELECT *,instr(lower(title),lower(?1)) AS title_hit,instr(lower(contents),lower(?1)) AS content_hit
     FROM candidates
+), matched AS (
+    SELECT *,CASE WHEN title_hit>0 OR content_hit>0 THEN 1 ELSE 0 END AS exact
+    FROM positioned p
+    WHERE title_hit>0 OR content_hit>0
+       OR ((SELECT count(*) FROM terms)>0 AND NOT EXISTS (
+           SELECT 1 FROM terms WHERE instr(lower(coalesce(p.title,'')),term)=0
+                       AND instr(lower(coalesce(p.contents,'')),term)=0))
 )
 SELECT kind,id,project,conversation,substr(title,1,200),
-       CASE WHEN title_hit>0 THEN substr(title,max(1,title_hit-80),length(?1)+160)
-            ELSE substr(contents,max(1,content_hit-80),length(?1)+160) END,
+       CASE
+           WHEN title_hit>0 THEN substr(title,max(1,title_hit-80),length(?1)+160)
+           WHEN content_hit>0 THEN substr(contents,max(1,content_hit-80),length(?1)+160)
+           ELSE coalesce(
+               (SELECT substr(contents,max(1,min(nullif(instr(lower(contents),term),0))-80),240) FROM terms),
+               (SELECT substr(title,max(1,min(nullif(instr(lower(title),term),0))-80),240) FROM terms)
+           )
+       END,
        material,sha,archived,revision
-FROM positioned
-WHERE title_hit>0 OR content_hit>0
-ORDER BY created DESC,kind,id
+FROM matched
+ORDER BY exact DESC,created DESC,kind,id
 LIMIT ?3 OFFSET ?4;

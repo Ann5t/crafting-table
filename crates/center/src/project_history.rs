@@ -36,9 +36,13 @@ pub(crate) fn history(db: &Connection, project: &str, material: &str) -> Result<
     )?;
     let produced = select(
         db,
-        "SELECT j.id,j.conversation,j.prompt,v.revision,v.sha FROM job_outputs o JOIN jobs j ON j.id=o.job
+        "SELECT j.id,j.conversation,j.prompt,v.revision,v.sha,j.created FROM job_outputs o JOIN jobs j ON j.id=o.job
          LEFT JOIN material_versions v ON v.material=o.material AND v.revision=1
-         WHERE o.material=?1 AND j.project=?2 ORDER BY j.created",
+         WHERE o.material=?1 AND v.project=?2
+         UNION SELECT j.id,j.conversation,j.prompt,v.revision,v.sha,j.created
+         FROM chat_material_saves s JOIN jobs j ON j.id=s.job
+         JOIN material_versions v ON v.material=s.material AND v.revision=1
+         WHERE s.material=?1 AND s.project=?2 ORDER BY 6",
         &[&id, &project],
         |r| {
             Ok(json!({
@@ -74,7 +78,9 @@ pub(crate) fn timeline(db: &Connection, project: &str, before: f64, offset: u32)
     let mut events=select(db,"SELECT kind,id,conversation,title,detail,created FROM (
         SELECT 'question' kind,id,conversation,prompt title,target detail,created FROM jobs WHERE project=?1
         UNION ALL SELECT 'result',id,conversation,prompt,message,coalesce(touched,created) FROM jobs WHERE project=?1 AND status IN ('done','error')
-        UNION ALL SELECT 'material',material,NULL,name,actor || ' · v' || revision,created FROM material_versions WHERE project=?1
+        UNION ALL SELECT 'material',v.material,NULL,v.name,v.actor || ' · v' || v.revision,v.created
+          FROM material_versions v JOIN materials m ON m.id=v.material
+          WHERE v.project=?1 AND m.status<>'pending'
         UNION ALL SELECT 'notice',n.id,NULL,n.name,n.excerpt,n.created FROM dot_notices n JOIN project_watches w ON w.id=n.watch WHERE w.project=?1
         UNION ALL SELECT 'decision',id,NULL,title,detail,created FROM project_notes WHERE project=?1)
         WHERE created<=?2 ORDER BY created DESC,kind,id LIMIT 101 OFFSET ?3",
@@ -102,7 +108,7 @@ pub(crate) fn decision(db: &Connection, project: &str, note: &str) -> Result<Val
 pub(crate) fn associate(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {
     let id = identifier(conversation)?;
     if id == crate::dot::assistant::CONVERSATION {
-        return Err(Problem::bad("Dot 是工作台固定对话。"));
+        return Err(Problem::bad("助手对话是工作台的固定入口。"));
     }
     let project = match body.get("project") {
         Some(Value::Null) => None,

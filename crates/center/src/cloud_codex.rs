@@ -27,6 +27,10 @@ enum Worker {
 struct Model {
     id: String,
     name: String,
+    #[serde(default)]
+    efforts: Vec<String>,
+    #[serde(default)]
+    default: bool,
 }
 
 #[derive(Deserialize)]
@@ -177,6 +181,13 @@ impl CloudCodex {
                     && !model.name.trim().is_empty()
                     && model.name.len() <= 160
                     && !model.name.chars().any(char::is_control)
+            })
+            .map(|mut model| {
+                model.efforts.retain(|effort| {
+                    crate::model_catalog::efforts("codex", &model.id).contains(&effort.as_str())
+                });
+                model.efforts.truncate(8);
+                model
             })
             .take(64)
             .collect();

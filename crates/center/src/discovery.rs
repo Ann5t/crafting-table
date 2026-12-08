@@ -16,7 +16,7 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
-fn feed_url(raw: &str) -> Result<Url> {
+pub(crate) fn public_https_url(raw: &str) -> Result<Url> {
     let rejected = || Problem::bad("请输入无凭据的公网 HTTPS 订阅地址。");
     let url = Url::parse(raw).map_err(|_| rejected())?;
     let domain = url
@@ -92,7 +92,7 @@ pub(crate) fn edit_source(db: &mut Connection, project: &str, body: &Value) -> R
         tx.commit()?;
         return Ok(json!({"id":id}));
     }
-    let url = feed_url(bounded(&body["url"], 2048, false)?)?;
+    let url = public_https_url(bounded(&body["url"], 2048, false)?)?;
     let candidate = Uuid::new_v4().to_string();
     tx.execute(
         "INSERT OR IGNORE INTO project_sources(id,project,url) VALUES(?1,?2,?3)",
@@ -119,7 +119,7 @@ fn resolve_public(host: &str) -> io::Result<Vec<SocketAddr>> {
 }
 
 fn fetch(url: &str) -> std::result::Result<String, &'static str> {
-    let url = feed_url(url).map_err(|_| "来源地址不符合要求。")?;
+    let url = public_https_url(url).map_err(|_| "来源地址不符合要求。")?;
     let host = url.domain().ok_or("来源缺少域名。")?;
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
@@ -180,7 +180,7 @@ fn plain(text: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 pub(crate) fn index_feed(db: &Connection, project: &str, source: &str, xml: &str) -> Result<()> {
-    let source = feed_url(source)?;
+    let source = public_https_url(source)?;
     let doc = roxmltree::Document::parse(xml)
         .map_err(|_| Problem::bad("此来源未返回有效 RSS 或 Atom。"))?;
     if !matches!(doc.root_element().tag_name().name(), "rss" | "feed" | "RDF") {
@@ -213,7 +213,7 @@ pub(crate) fn index_feed(db: &Connection, project: &str, source: &str, xml: &str
         let href = link
             .and_then(|n| n.attribute("href").or(n.text()))
             .and_then(|href| source.join(href.trim()).ok())
-            .and_then(|link| feed_url(link.as_str()).ok());
+            .and_then(|link| public_https_url(link.as_str()).ok());
         let link = href.as_ref().unwrap_or(&source);
         let evidence = format!("{title} {summary}");
         dot::evidence(

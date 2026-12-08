@@ -15,6 +15,7 @@ use crate::{
 
 const MAX_ACTIVE: usize = 32;
 const MAX_TEXT: usize = 256 * 1024;
+const MAX_REASONING: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 pub(crate) struct Updates {
@@ -29,12 +30,18 @@ struct Change {
     id: String,
     offset: Option<usize>,
     text: String,
+    reasoning: Option<String>,
+}
+
+struct Progress {
+    text: String,
+    thinking: bool,
 }
 
 pub(crate) struct Replies {
     wake: Arc<dyn Fn() + Send + Sync>,
     reader: Option<(mpsc::Sender<()>, mpsc::Receiver<Updates>)>,
-    text: VecDeque<(String, String)>,
+    active: VecDeque<(String, Progress)>,
 }
 
 impl Replies {
@@ -42,13 +49,13 @@ impl Replies {
         Self {
             wake: Arc::new(wake),
             reader: None,
-            text: VecDeque::new(),
+            active: VecDeque::new(),
         }
     }
 
     pub(crate) fn connect(&mut self, connection: Option<Arc<Connection>>) {
         self.reader = None;
-        self.text.clear();
+        self.active.clear();
         let Some(connection) = connection else { return };
         let (stop, stopped) = mpsc::channel();
         let (send, receive) = mpsc::sync_channel(1);
@@ -72,26 +79,36 @@ impl Replies {
             refresh |= update.refresh;
             changed |= update.reset || !update.changes.is_empty();
             if update.reset {
-                self.text.clear();
+                self.active.clear();
             }
             for change in update.changes {
+                let thinking = change.reasoning.is_some();
+                let chunk = change.reasoning.unwrap_or(change.text);
+                let limit = if thinking { MAX_REASONING } else { MAX_TEXT };
                 match change.offset {
                     Some(offset) => {
-                        if let Some((_, text)) =
-                            self.text.iter_mut().find(|(id, _)| id == &change.id)
-                            && text.len() == offset
-                            && change.text.len() <= MAX_TEXT - text.len()
+                        if let Some((_, progress)) =
+                            self.active.iter_mut().find(|(id, _)| id == &change.id)
+                            && progress.thinking == thinking
+                            && progress.text.len() == offset
+                            && chunk.len() <= limit - offset
                         {
-                            text.push_str(&change.text);
+                            progress.text.push_str(&chunk);
                         }
                     }
                     None => {
-                        self.text.retain(|(id, _)| id != &change.id);
-                        if !change.text.is_empty() && change.text.len() <= MAX_TEXT {
-                            if self.text.len() == MAX_ACTIVE {
-                                self.text.pop_front();
+                        self.active.retain(|(id, _)| id != &change.id);
+                        if chunk.len() <= limit && (thinking || !chunk.is_empty()) {
+                            if self.active.len() == MAX_ACTIVE {
+                                self.active.pop_front();
                             }
-                            self.text.push_back((change.id, change.text));
+                            self.active.push_back((
+                                change.id,
+                                Progress {
+                                    text: chunk,
+                                    thinking,
+                                },
+                            ));
                         }
                     }
                 }
@@ -105,7 +122,7 @@ impl Replies {
     }
 
     pub(crate) fn prune(&mut self, state: &State) {
-        self.text.retain(|(id, _)| {
+        self.active.retain(|(id, _)| {
             !state
                 .jobs
                 .iter()
@@ -116,13 +133,32 @@ impl Replies {
     pub(crate) fn render(&self, ui: &MainWindow) {
         let turns = ui.get_turns();
         for (index, mut turn) in turns.iter().enumerate() {
-            let live = self
-                .text
+            let progress = self
+                .active
                 .iter()
                 .find(|(id, _)| id == turn.id.as_str())
-                .map_or("", |(_, text)| text.as_str());
-            if turn.live_reply.as_str() != live {
+                .map(|(_, progress)| progress);
+            let thinking = progress.is_some_and(|progress| progress.thinking);
+            let text = progress.map_or("", |progress| progress.text.as_str());
+            let live = if thinking { "" } else { text };
+            let preview = if thinking {
+                let text = text.trim();
+                let start = text
+                    .char_indices()
+                    .rev()
+                    .nth(119)
+                    .map_or(0, |(index, _)| index);
+                &text[start..]
+            } else {
+                ""
+            };
+            if turn.live_reply.as_str() != live
+                || turn.thinking != thinking
+                || turn.reasoning_preview.as_str() != preview
+            {
                 turn.live_reply = SharedString::from(live);
+                turn.thinking = thinking;
+                turn.reasoning_preview = SharedString::from(preview);
                 turns.set_row_data(index, turn);
             }
         }
@@ -183,7 +219,7 @@ mod tests {
     }
 
     #[test]
-    fn live_text_updates_the_same_visible_message() {
+    fn thinking_and_live_text_update_the_same_visible_message() {
         slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
         let ui = MainWindow::new().unwrap();
         let turns = rows(vec![TimelineItem {
@@ -196,8 +232,12 @@ mod tests {
         let (send, receive) = mpsc::channel();
         replies.reader = Some((stop, receive));
         let state = State::default();
-        for (offset, text, expected) in [(None, "一段", "一段"), (Some(6), "和二段", "一段和二段")]
-        {
+        for (offset, text, reasoning, preview, expected) in [
+            (None, "", Some("先想"), "先想", ""),
+            (Some(6), "", Some("第二步"), "先想第二步", ""),
+            (None, "一段", None, "", "一段"),
+            (Some(6), "和二段", None, "", "一段和二段"),
+        ] {
             send.send(Updates {
                 cursor: String::new(),
                 reset: false,
@@ -206,11 +246,15 @@ mod tests {
                     id: "job".into(),
                     offset,
                     text: text.into(),
+                    reasoning: reasoning.map(str::to_owned),
                 }],
             })
             .unwrap();
             assert!(!replies.receive(&state, &ui));
-            assert_eq!(turns.row_data(0).unwrap().live_reply, expected);
+            let turn = turns.row_data(0).unwrap();
+            assert_eq!(turn.thinking, reasoning.is_some());
+            assert_eq!(turn.reasoning_preview, preview);
+            assert_eq!(turn.live_reply, expected);
         }
         send.send(Updates {
             cursor: String::new(),

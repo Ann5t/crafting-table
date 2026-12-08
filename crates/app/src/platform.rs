@@ -45,6 +45,8 @@ pub enum LocalRecord {
     Connection,
     /// Unsent text written on this device.
     Drafts,
+    /// Stable identifier for this installation in the center's device list.
+    ClientIdentity,
 }
 
 impl LocalRecord {
@@ -53,6 +55,7 @@ impl LocalRecord {
         match self {
             Self::Connection => "connection",
             Self::Drafts => "drafts",
+            Self::ClientIdentity => "client-identity",
         }
     }
 }
@@ -93,6 +96,17 @@ pub trait Platform: Send + Sync + 'static {
     /// Open a browser from platforms whose UI backend lacks a URL launcher.
     fn open_browser(&self, _url: &str) -> Result<(), String> {
         Err("无法打开系统浏览器。".into())
+    }
+
+    /// Present a new assistant update using the host's notification surface.
+    fn notify_assistant(&self, _update: &str) {}
+
+    /// Request permission or show the operating system's notification settings.
+    fn enable_assistant_notifications(&self) {}
+
+    /// Consume a request to open the assistant after tapping a system notification.
+    fn take_assistant_notification_open(&self) -> bool {
+        false
     }
 
     /// Prompt for an original document, returning `None` if the user cancels.

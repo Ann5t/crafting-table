@@ -195,7 +195,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
     let job = remote.post("claim", &claim_input)?;
     assert_eq!(job["credential_source"], "managed");
     assert!(!job.to_string().contains(SIMULATED_KEY));
-    let key = managed_key(&job, &remote, "deepseek")?;
+    let key = managed_connection(&job, &remote, "deepseek")?.key;
     let (address, finish) = fixture_model(
         200,
         json!({"id":"fixture-fallback-id","model":"fixture-model",
@@ -207,7 +207,15 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
         secret: &key,
     };
     let mut receipt = Receipt::default();
-    let message = conversation(&job, &remote, &api, &mut receipt, &Reply::default()).unwrap();
+    let message = conversation(
+        &job,
+        &remote,
+        &api,
+        &mut receipt,
+        &Reply::default(),
+        job["prompt"].clone(),
+    )
+    .unwrap();
     finish.join().unwrap();
     let mut result = receipt.success(&message);
     result["id"] = job["id"].clone();

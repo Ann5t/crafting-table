@@ -6,32 +6,34 @@
 
 ## 首次部署
 
-用有公网地址、可通过 SSH 登录的 Linux 云服务器。Ubuntu 或 Debian 可按下例操作。在安全组和系统防火墙放行公网 TCP 443。使用域名自动签证书时还需按下文配置 DNS 与 TCP 80。中心自己的 8765 端口供本机使用。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
+在云安全组和系统防火墙放行公网 TCP 443。选择域名时，把 DNS 指向这台云机。也可以直接用自己的固定公网 IPv4 或 IPv6。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
 
-在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.4)
+在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.2.5)
 
 ```sh
-scp ./crafting-table-0.2.4-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+scp ./crafting-table-版本-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
 ssh ubuntu@203.0.113.10
 ```
 
-在服务器上解压并安装中心和执行端。安装器会为同一台云机登记 `center` 设备，并启用两项服务。
+在云机上解压后运行安装器。把示例包名换成下载的包名。
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl python3
-tar -xzf ~/crafting-table-0.2.4-x86_64-unknown-linux-gnu.tar.gz
-cd ~/crafting-table-0.2.4-x86_64-unknown-linux-gnu
-sudo ./install-server.sh --with-worker
-systemctl is-active crafting-table-center crafting-table-worker
-curl -fsS http://127.0.0.1:8765/api/health
+sudo apt-get install -y ca-certificates python3
+tar -xzf ~/crafting-table-版本-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-版本-x86_64-unknown-linux-gnu
+sudo ./install-server.sh --guided
 ```
 
-两项服务应显示 `active`，健康接口应返回 `"ok":true`。按[公网 HTTPS 入口](#公网-https-入口)接好域名或公网 IP。然后取出管理凭据，将它和公网 HTTPS 地址填入客户端。
+输入自己的公网域名或 IP。安装器会登记同机执行端、启动中心与 HTTPS 服务，在证书和健康接口通过检查后给出一行连接码。打开新版工作台，把这行粘贴到「管理凭据或连接码」，点「连接中心」。连接码包含管理凭据，请私下保管。
+
+如果证书还在签发，确认 DNS 和 TCP 443 后，从解压目录用下面的命令再查看。Linux 云机上的操作可用 `--public-address 你的域名或公网IP` 代替交互输入。只在服务器本机试用时，可以在引导中留下空白。
 
 ```sh
-sudo cat /var/lib/crafting-table/owner.key
+sudo ./install-server.sh --connection-code
 ```
+
+公网引导安装使用独立的 `crafting-table-https` 服务，按需下载并校验 Caddy。云机无法下载时，可在电脑下载该架构的官方 `.tar.gz` 包并上传，安装时加上 `--caddy-archive 文件路径`。已有反向代理或使用 0.2.4 时，沿用下文的[公网 HTTPS 入口](#公网-https-入口)。[Caddy v2.11.9 发行包](https://github.com/caddyserver/caddy/releases/tag/v2.11.9) · [Let's Encrypt TCP 443 证书验证](https://letsencrypt.org/docs/challenge-types/#tls-alpn-01)
 
 ## 升级中心
 
@@ -49,7 +51,7 @@ sudo ./install-server.sh
 
 ## 公网 HTTPS 入口
 
-在同一台服务器上用 HTTPS 反向代理接收远程访问，并将请求转发到 `127.0.0.1:8765`。服务器安全组和防火墙对外放行 HTTPS 端口，中心的 8765 端口只供本机使用。
+已有反代或使用 0.2.4 时，可运行 `sudo ./install-server.sh --with-worker`，再让自己的 HTTPS 站点转发到 `127.0.0.1:8765`。服务器安全组和防火墙对外放行 HTTPS 端口，中心的 8765 端口只供本机使用。当前引导安装需要使用空闲的 TCP 443，已占用时可继续使用这套自配入口。
 
 反向代理向中心设置 `X-Forwarded-For`，以便中心识别转发请求。同机执行端的 `center` 身份只通过直接回环连接使用。Caddy 默认设置此头部。[Caddy 转发头部](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#defaults)
 
@@ -99,7 +101,7 @@ sudo systemctl reload caddy
 curl -fsS https://worktable.example.com/api/health
 ```
 
-Windows 和 Android 客户端首次打开时填入完整 HTTPS 地址，再用服务器 `/var/lib/crafting-table/owner.key` 中的管理凭据登录。切换现有入口时，先确认公网地址能登录，再从客户端设置更新中心地址。远程执行端按下文迁移。
+已有 HTTPS 入口可运行 `sudo ./install-server.sh --connection-code https://你的域名` 生成连接码。旧版客户端可填入完整 HTTPS 地址和 `/var/lib/crafting-table/owner.key` 中的管理凭据。切换现有入口时，先确认公网地址能登录，再从客户端设置更新中心地址。远程执行端按下文迁移。
 
 ## 转图和备份
 

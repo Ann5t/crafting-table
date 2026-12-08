@@ -17,8 +17,9 @@ def package(target, machine, version, target_dir, output):
     binaries = [target_dir / target / "release" / binary
                 for binary in ("crafting-table-center", "crafting-table-worker")]
     executables = [*binaries, HERE / "install-server.sh"]
-    files = [*executables, HERE / "install_server.py", HERE / "INSTALL.md",
+    files = [*executables, HERE / "install_server.py", HERE / "public_https.py", HERE / "INSTALL.md",
              HERE / "crafting-table-center.service", HERE / "crafting-table-worker.service",
+             HERE / "crafting-table-https.service",
              HERE.parent / "backup_center.py"]
     for binary in binaries:
         with binary.open("rb") as stream:
