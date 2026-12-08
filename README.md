@@ -6,17 +6,17 @@
 
 | 平台 | 安装包 |
 |---|---|
-| Windows | [0.3.1 x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.1/Crafting-Table-Setup-0.3.1-windows-x64.exe) |
-| Android 10 及以上 | [0.3.1 ARM64 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.1/Crafting-Table-0.3.1-android-arm64.apk) |
+| Windows | [0.3.2 x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.2/Crafting-Table-Setup-0.3.2-windows-x64.exe) |
+| Android 10 及以上 | [0.3.2 ARM64 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.2/Crafting-Table-0.3.2-android-arm64.apk) |
 | Linux 云服务器 | [0.3.0 x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-x86_64-unknown-linux-gnu.tar.gz) · [0.3.0 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) |
 | 树莓派（64 位系统） | [0.3.0 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) · [接入为独立执行端](packaging/linux/INSTALL.md#独立执行端) |
 
-[0.3.1 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.1) · [客户端 SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.1/SHA256SUMS.txt) · [服务包 SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/SHA256SUMS.txt)
+[0.3.2 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.2) · [客户端 SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.2/SHA256SUMS.txt) · [服务包 SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/SHA256SUMS.txt)
 
 ## 从零部署
 
 1. **部署中枢。** 在云服务器上解压与机器架构匹配的服务包，运行 `sudo ./install-server.sh --guided`，输入自己的公网域名或 IP。安装器会启动服务、配置 HTTPS 并给出连接码。[部署步骤](packaging/linux/INSTALL.md#首次部署)
-2. **安装客户端并连接。** 在「管理凭据或连接码」粘贴整行连接码，再点击「连接中枢」。其他设备使用同一个连接码即可同步。
+2. **安装客户端并连接。** 复制整行连接码，在工作台点「粘贴」，再点「连接中枢」。其他设备使用同一个连接码即可同步。手上只有中枢地址和管理凭据时，点「手动填写」。
 3. **在软件里选模型。** 打开「设置 → 模型连接」，选择服务商并保存 API 密钥，或登录 Codex 订阅。可读取模型列表，也可手填模型 ID。聊天选项显示已接入且可执行的连接。
 
 [Windows 本机试用](docs/network-setup.md#windows-本机试用) · [云端 Codex 授权](docs/network-setup.md#云端-codex-授权)

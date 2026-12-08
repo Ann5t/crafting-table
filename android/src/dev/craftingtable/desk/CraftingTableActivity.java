@@ -1,6 +1,7 @@
 package dev.craftingtable.desk;
 
 import android.Manifest;
+import android.annotation.TargetApi;
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -16,6 +17,8 @@ import android.util.Log;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
 import android.webkit.MimeTypeMap;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.IOException;
 import java.security.GeneralSecurityException;
@@ -40,11 +43,14 @@ public final class CraftingTableActivity extends NativeActivity {
     private long pickerTicket;
     private long nextDropTicket = 1;
     private boolean openingDrop;
+    private boolean previewHandlesBack;
+    private Runnable unregisterPreviewBack;
 
     private static native void documentResult(long ticket, int fd, String name, String error);
     private static native void documentDragChanged(boolean active);
     private static native void documentDropStarted(long ticket);
     private static native void documentDropResult(long ticket, int fd, String name, String error);
+    private static native void dismissPreviewFromBack();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -73,6 +79,41 @@ public final class CraftingTableActivity extends NativeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         handleAssistantIntent(intent);
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if (previewHandlesBack) {
+            dismissPreviewFromBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    public void setPreviewBackEnabled(boolean enabled) {
+        runOnUiThread(() -> {
+            if (previewHandlesBack == enabled) {
+                return;
+            }
+            previewHandlesBack = enabled;
+            if (Build.VERSION.SDK_INT >= 33) {
+                if (enabled) {
+                    unregisterPreviewBack = registerPreviewBack();
+                } else if (unregisterPreviewBack != null) {
+                    unregisterPreviewBack.run();
+                    unregisterPreviewBack = null;
+                }
+            }
+        });
+    }
+
+    @TargetApi(33)
+    private Runnable registerPreviewBack() {
+        OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
+        OnBackInvokedCallback callback = CraftingTableActivity::dismissPreviewFromBack;
+        dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+        return () -> dispatcher.unregisterOnBackInvokedCallback(callback);
     }
 
     @Override

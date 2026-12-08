@@ -210,6 +210,7 @@ pub(crate) enum Command {
     },
     AttachmentText(String),
     TextPreview(Vec<String>),
+    ImagePreview(Vec<String>),
     RetryJob {
         previous: String,
         id: String,
@@ -279,6 +280,10 @@ pub(crate) enum Event {
     AssignedConversation {
         id: String,
         project: String,
+    },
+    ConversationArchiveChanged {
+        id: String,
+        archived: bool,
     },
     ExternalSources {
         project: String,
@@ -806,6 +811,11 @@ impl<'a> Worker<'a> {
                 let path: Vec<_> = path.iter().map(String::as_str).collect();
                 Ok(Event::AttachmentText(connection.text_preview(&path)?))
             }
+            Command::ImagePreview(path) => {
+                let path: Vec<_> = path.iter().map(String::as_str).collect();
+                let image = connection.image_preview(&path)?;
+                Ok(Event::Preview { pages: None, image })
+            }
             Command::RetryJob {
                 previous,
                 id,
@@ -868,11 +878,7 @@ impl<'a> Worker<'a> {
                     &["api", "conversations", &id, "archive"],
                     &json!({"archived": archived}),
                 )?;
-                Ok(Event::Changed(if archived {
-                    "对话已归档。可在侧栏的「归档对话」里查看。"
-                } else {
-                    "对话已恢复。"
-                }))
+                Ok(Event::ConversationArchiveChanged { id, archived })
             }
             Command::Search { query, offset } => {
                 let page = connection.search(&query.text, query.project.as_deref(), offset)?;

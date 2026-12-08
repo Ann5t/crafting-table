@@ -21,7 +21,9 @@ mod worker;
 
 #[cfg(not(target_os = "android"))]
 pub use desktop::DesktopPlatform;
-pub use platform::{FileDrop, FileDropHandler, InputFile, LocalRecord, Platform, Settings};
+pub use platform::{
+    FileDrop, FileDropHandler, InputFile, LocalRecord, Platform, PreviewBackHandler, Settings,
+};
 
 slint::include_modules!();
 

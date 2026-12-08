@@ -67,6 +67,7 @@ export global Icons {
     out property <string> add: "M 12 5 V 19 M 5 12 H 19";
     out property <string> folder: "M 3 18 V 6 H 9 L 11.5 8 H 21 V 18 Q 21 20 19 20 H 5 Q 3 20 3 18 Z";
     out property <string> chat: "M 5 4 H 19 Q 21 4 21 6 V 15 Q 21 17 19 17 H 10 L 5 20 V 17 Q 3 17 3 15 V 6 Q 3 4 5 4 Z";
+    out property <string> drag-grip: "M 9.5 6 H 10.5 M 13.5 6 H 14.5 M 9.5 12 H 10.5 M 13.5 12 H 14.5 M 9.5 18 H 10.5 M 13.5 18 H 14.5";
     out property <string> archive: "M 3 5 H 21 V 9 H 3 Z M 5 9 V 20 H 19 V 9 M 10 13 H 14";
     out property <string> settings: "M 10 3 H 14 L 15 6 L 17 7 L 20 6.4 L 22 9.7 L 19.8 12 L 22 14.3 L 20 17.6 L 17 17 L 15 18 L 14 21 H 10 L 9 18 L 7 17 L 4 17.6 L 2 14.3 L 4.2 12 L 2 9.7 L 4 6.4 L 7 7 L 9 6 Z M 12 9 A 3 3 0 1 0 12 15 A 3 3 0 1 0 12 9 Z";
     out property <string> workspace: "M 3 5 H 21 V 19 H 3 Z M 9 5 V 19 M 12.5 9 H 17.5 M 12.5 13 H 17.5";
@@ -457,6 +458,7 @@ component InputField inherits Rectangle {
     in property <TextWrap> wrap: word-wrap;
     in property <length> font-size: 1rem * Theme.body-text-scale;
     out property <bool> has-focus: edit.has-focus;
+    out property <bool> has-preedit: edit.preedit-text != "";
     callback accepted(string);
     callback edited(string);
     callback key-pressed(KeyEvent) -> EventResult;
@@ -465,6 +467,13 @@ component InputField inherits Rectangle {
         if !root.secret && root.text != "" {
             edit.select-all();
             edit.copy();
+        }
+    }
+
+    public function paste-value() {
+        if root.enabled && !root.read-only {
+            edit.select-all();
+            edit.paste();
         }
     }
 

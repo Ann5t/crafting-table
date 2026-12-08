@@ -45,12 +45,7 @@ pub(crate) struct Gallery {
     items: Vec<MediaItem>,
     position: usize,
     pdf_pages: Option<u16>,
-    output: Option<Output>,
-}
-
-struct Output {
-    index: i32,
-    path: Vec<String>,
+    stored_path: Option<Vec<String>>,
 }
 
 impl Gallery {
@@ -92,26 +87,27 @@ impl Gallery {
             items,
             position,
             pdf_pages,
-            output: None,
+            stored_path: None,
         })
     }
 
-    pub(crate) fn output(job: &str, index: i32, name: &str, path: Vec<String>) -> Self {
+    pub(crate) fn stored_file(name: &str, path: Vec<String>) -> Self {
         let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
         let kind = match ext.to_ascii_lowercase().as_str() {
             "md" | "txt" | "json" | "csv" | "tsv" | "log" => MediaKind::Document,
+            "png" | "jpg" | "jpeg" | "webp" | "gif" => MediaKind::Image,
             _ => MediaKind::File,
         };
         Self {
             items: vec![MediaItem {
-                id: job.into(),
                 title: name.into(),
                 kind,
+                id: SharedString::default(),
                 page: 1,
             }],
             position: 1,
             pdf_pages: None,
-            output: Some(Output { index, path }),
+            stored_path: Some(path),
         }
     }
 
@@ -147,13 +143,17 @@ impl Gallery {
         ui.set_preview_count(self.count() as i32);
         ui.set_preview_error("".into());
         ui.set_preview_text("".into());
+        ui.set_preview_image(Image::default());
         ui.set_preview_loading(item.kind != MediaKind::File);
         match item.kind {
             MediaKind::File | MediaKind::None => None,
-            MediaKind::Document => Some(self.output.as_ref().map_or_else(
+            MediaKind::Document => Some(self.stored_path.as_ref().map_or_else(
                 || Command::AttachmentText(item.id.to_string()),
-                |output| Command::TextPreview(output.path.clone()),
+                |path| Command::TextPreview(path.clone()),
             )),
+            MediaKind::Image if let Some(path) = &self.stored_path => {
+                Some(Command::ImagePreview(path.clone()))
+            }
             _ => Some(item.preview(
                 if self.pdf_pages.is_some() {
                     self.position as u16
@@ -177,11 +177,15 @@ impl Gallery {
         ui.set_preview_image(image);
     }
 
-    pub(crate) fn download(&self) -> (Action, SharedString, i32) {
+    pub(crate) fn stored_download(&self) -> Option<Command> {
+        Some(Command::Download {
+            path: self.stored_path.clone()?,
+            name: self.current().title.to_string(),
+        })
+    }
+
+    pub(crate) fn attachment_download(&self) -> (Action, SharedString, i32) {
         let item = self.current();
-        if let Some(output) = &self.output {
-            return (Action::DownloadOutput, item.id.clone(), output.index);
-        }
         let action = if item.kind == MediaKind::Pages {
             Action::DownloadPage
         } else {

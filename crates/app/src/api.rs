@@ -4,6 +4,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     write::EncoderWriter,
 };
+use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 use reqwest::blocking::{Body, Client, RequestBuilder, Response};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderValue};
@@ -796,15 +797,38 @@ impl Connection {
             .get("x-crafting-table-pages")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok());
-        let mut bytes = Vec::new();
-        response
-            .take(MAX_PREVIEW_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "未能读取这张页图。")?;
-        if bytes.len() as u64 > MAX_PREVIEW_BYTES {
-            return Err("页图超过预览上限，可保存到设备查看。".into());
-        }
+        let bytes = read_preview_bytes(response)?;
         Ok((decode_preview(&bytes)?, pages))
+    }
+
+    pub fn image_preview(&self, path: &[&str]) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
+        let response = checked(
+            self.request("GET", path)?
+                .timeout(Duration::from_secs(20))
+                .send()?,
+        )?;
+        let bytes = read_preview_bytes(response)?;
+        let failed = "无法预览这张图片，可下载原件查看。";
+        let mut reader = ImageReader::new(io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|_| failed)?;
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(MAX_PREVIEW_PIXELS * 8);
+        reader.limits(limits);
+        let mut decoder = reader.into_decoder().map_err(|_| failed)?;
+        let (width, height) = decoder.dimensions();
+        if u64::from(width) * u64::from(height) > MAX_PREVIEW_PIXELS {
+            return Err("图片分辨率超过预览上限，可下载原件查看。".into());
+        }
+        let orientation = decoder.orientation();
+        let mut image = DynamicImage::from_decoder(decoder).map_err(|_| failed)?;
+        if let Ok(orientation) = orientation {
+            image.apply_orientation(orientation);
+        }
+        let rgba = image.into_rgba8();
+        let mut buffer = SharedPixelBuffer::new(rgba.width(), rgba.height());
+        buffer.make_mut_bytes().copy_from_slice(rgba.as_raw());
+        Ok(buffer)
     }
 
     pub fn attachment_text(&self, job: &str) -> Result<String, Error> {
@@ -1044,6 +1068,18 @@ impl Connection {
             .request(method, url)
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone()))
     }
+}
+
+fn read_preview_bytes(response: Response) -> Result<Vec<u8>, Error> {
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取图片预览。")?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        return Err("图片超过预览上限，可下载原件查看。".into());
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn decode_preview(bytes: &[u8]) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {

@@ -38,6 +38,9 @@ pub enum FileDrop {
 /// Callback safe to invoke outside the native client event loop.
 pub type FileDropHandler = std::sync::Arc<dyn Fn(FileDrop) + Send + Sync>;
 
+/// Close an in-app preview in response to the platform's Back action.
+pub type PreviewBackHandler = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// Records kept in the platform's protected local storage.
 #[derive(Clone, Copy)]
 pub enum LocalRecord {
@@ -114,6 +117,9 @@ pub trait Platform: Send + Sync + 'static {
 
     /// Connect a platform-specific file drop source to the application's event loop.
     fn set_file_drop_handler(&self, _handler: FileDropHandler) {}
+
+    /// Give the open preview priority over the system's normal Back action.
+    fn set_preview_back_handler(&self, _handler: Option<PreviewBackHandler>) {}
 
     /// Prompt for a destination, returning `None` if the user cancels.
     /// The writer is flushed once the complete download has been copied.

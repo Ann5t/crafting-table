@@ -225,14 +225,13 @@ pub(crate) fn render(
     render_notice_source(ui, state, project_id);
 }
 
-pub(crate) fn render_search(ui: &MainWindow, hits: &[SearchHit], has_more: bool) {
+pub(crate) fn render_search(ui: &MainWindow, state: &State, hits: &[SearchHit], has_more: bool) {
+    let assistant = state.dot.as_ref().map(|dot| dot.conversation.as_str());
+    let query = ui.get_search_text().trim().to_ascii_lowercase();
     ui.set_search_results(rows(
         hits.iter()
-            .map(|result| SearchItem {
-                key: format!("{}:{}", result.kind, result.id).into(),
-                title: result.title.as_str().into(),
-                excerpt: result.excerpt.as_str().into(),
-                category: match (result.kind.as_str(), result.archived) {
+            .map(|result| {
+                let category = match (result.kind.as_str(), result.archived) {
                     ("chat", true) => "已归档对话",
                     ("chat", false) => "对话",
                     ("material", _) => "资料",
@@ -242,12 +241,67 @@ pub(crate) fn render_search(ui: &MainWindow, hits: &[SearchHit], has_more: bool)
                     ("notice", true) => "已归档线索",
                     ("notice", false) => "线索",
                     _ => "记录",
+                };
+                let scope = match result.project.as_deref().filter(|id| !id.is_empty()) {
+                    Some(id) => state
+                        .projects
+                        .iter()
+                        .find(|project| project.id == id)
+                        .map(|project| project.name.as_str()),
+                    None if result.conversation.is_some()
+                        && result.conversation.as_deref() == assistant =>
+                    {
+                        Some("助手")
+                    }
+                    None if result.conversation.is_some() => Some("独立对话"),
+                    None => None,
+                };
+                let excerpt = result.excerpt.trim();
+                SearchItem {
+                    key: format!("{}:{}", result.kind, result.id).into(),
+                    title: result.title.as_str().into(),
+                    excerpt: visible_search_excerpt(&result.title, excerpt, &query).into(),
+                    category: match scope {
+                        Some("独立对话") if category == "对话" => "独立对话".into(),
+                        Some(scope) => format!("{scope} · {category}").into(),
+                        None => category.into(),
+                    },
+                    can_cite: !excerpt.is_empty(),
                 }
-                .into(),
             })
             .collect(),
     ));
     ui.set_search_has_more(has_more);
+}
+
+fn visible_search_excerpt(title: &str, excerpt: &str, query: &str) -> String {
+    const CONTEXT_CHARS: usize = 24;
+    let title_words = title.split_whitespace();
+    if title_words.clone().eq(excerpt.split_whitespace()) {
+        return String::new();
+    }
+    let excerpt = match excerpt.split_once('\n') {
+        Some((first_line, remaining)) if title_words.eq(first_line.split_whitespace()) => {
+            remaining.trim_start()
+        }
+        _ => excerpt,
+    };
+    let preview = rich_chat::preview_text(excerpt);
+    if query.is_empty() || preview.chars().nth(2 * CONTEXT_CHARS).is_none() {
+        return preview;
+    }
+    let lower = preview.to_ascii_lowercase();
+    let matched = lower
+        .find(query)
+        .or_else(|| query.split_whitespace().find_map(|term| lower.find(term)));
+    let start = matched
+        .and_then(|index| preview[..index].char_indices().nth_back(CONTEXT_CHARS - 1))
+        .map_or(0, |(index, _)| index);
+    if start == 0 {
+        preview
+    } else {
+        format!("…{}", preview[start..].trim_start())
+    }
 }
 
 pub(crate) fn render_notice_source(ui: &MainWindow, state: &State, project_id: &str) {
@@ -313,6 +367,7 @@ pub(crate) fn render_materials(ui: &MainWindow, state: &State, project_id: &str)
                 id: file.id.as_str().into(),
                 label: file.name.as_str().into(),
                 can_save: false,
+                source_index: 0,
                 detail: format!(
                     "{} · {} KB · 第 {} 版",
                     if file.text_length > 0 {
@@ -591,6 +646,7 @@ pub(crate) fn render_external_sources(ui: &MainWindow, records: ExternalSources)
                 id: source.id.into(),
                 label: source.url.into(),
                 can_save: false,
+                source_index: 0,
                 detail: if let Some(error) = source.last_error.filter(|error| !error.is_empty()) {
                     format!("检查失败 · {}", error.chars().take(180).collect::<String>())
                 } else {
@@ -853,7 +909,13 @@ fn turn(
         sources: rows(
             job.sources
                 .iter()
-                .map(|source| {
+                .enumerate()
+                .filter(|(_, source)| {
+                    !job.references
+                        .iter()
+                        .any(|citation| same_material_version(source, citation))
+                })
+                .map(|(index, source)| {
                     let same_version = available
                         .get(source.id.as_str())
                         .is_some_and(|material| material.sha == source.sha);
@@ -866,6 +928,7 @@ fn turn(
                         label: source.name.as_str().into(),
                         detail: source_detail(source).into(),
                         can_save: false,
+                        source_index: index as i32,
                     }
                 })
                 .collect(),
@@ -878,6 +941,7 @@ fn turn(
                     label: output.name.as_str().into(),
                     detail: source_detail(output).into(),
                     can_save: can_save(&output.id) && !available.contains_key(output.id.as_str()),
+                    source_index: 0,
                 })
                 .collect(),
         ),
@@ -907,6 +971,19 @@ fn source_detail(source: &Source) -> String {
     source
         .revision
         .map_or_else(|| "原件".to_owned(), |revision| format!("第 {revision} 版"))
+}
+
+fn same_material_version(source: &Source, citation: &JobReference) -> bool {
+    if citation.kind != "material"
+        || source.id != citation.id
+        || citation.project.as_deref().is_none_or(str::is_empty)
+    {
+        return false;
+    }
+    match (source.revision, citation.revision) {
+        (Some(read), Some(cited)) => read == cited,
+        _ => !source.sha.is_empty() && citation.sha.as_deref() == Some(source.sha.as_str()),
+    }
 }
 
 fn citation_detail(source: &JobReference) -> String {
@@ -952,5 +1029,36 @@ fn failure(job: &Job) -> &str {
             .filter(|message| !message.is_empty())
             .unwrap_or("执行端未回报失败原因。"),
         _ => "执行端未回报模型失败类型。请核对模型连接与设备状态。",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_search_excerpt;
+
+    #[test]
+    fn search_excerpt_skips_a_repeated_title_but_keeps_the_rest() {
+        let title = "Reading-practice.pdf";
+        assert_eq!(visible_search_excerpt(title, title, ""), "");
+        assert_eq!(
+            visible_search_excerpt(title, "Reading-practice.pdf\r\n\r\nPAGE 1\nPAGE 2", ""),
+            "PAGE 1 PAGE 2"
+        );
+        assert_eq!(
+            visible_search_excerpt(title, "Reading-practice.pdf is ready.\nPAGE 1", ""),
+            "Reading-practice.pdf is ready. PAGE 1"
+        );
+    }
+
+    #[test]
+    fn search_excerpt_compacts_markdown_and_keeps_the_match_near_the_start() {
+        let markdown = "### 附件核对\n\n# 阳台收纳试摆\n\n靠窗位置宽 **68 厘米**，三只花盆直径 **18 厘米**。先留出开窗空间，再决定是否加一个窄盆。\n\n记录编号 BALCONY-6818。";
+        let preview = visible_search_excerpt("这次试摆有多宽？", markdown, "balcony");
+        assert!(preview.starts_with('…'));
+        assert!(!preview.contains(['#', '*', '\n']));
+        assert!(preview.ends_with("记录编号 BALCONY-6818。"));
+        assert!(preview.split("BALCONY").next().unwrap().chars().count() <= 25);
+        let short = "可用宽度请照着测量时的原始位置和开窗空间来核对。记录号 BALCONY-6818。";
+        assert_eq!(visible_search_excerpt("确认数据", short, "balcony"), short);
     }
 }

@@ -1,6 +1,8 @@
 //! JNI bridge between the shared app and Android's document and credential APIs.
 
-use crafting_table_app::{FileDrop, FileDropHandler, InputFile, LocalRecord, Platform};
+use crafting_table_app::{
+    FileDrop, FileDropHandler, InputFile, LocalRecord, Platform, PreviewBackHandler,
+};
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::refs::Global;
@@ -27,6 +29,7 @@ struct PendingDocument {
 static NEXT_TICKET: AtomicI64 = AtomicI64::new(1);
 static DOCUMENT_REQUEST: Mutex<Option<PendingDocument>> = Mutex::new(None);
 static FILE_DROPS: Mutex<Option<FileDropHandler>> = Mutex::new(None);
+static PREVIEW_BACK: Mutex<Option<PreviewBackHandler>> = Mutex::new(None);
 
 struct AndroidPlatform {
     vm: JavaVM,
@@ -235,6 +238,22 @@ impl Platform for AndroidPlatform {
         }
     }
 
+    fn set_preview_back_handler(&self, handler: Option<PreviewBackHandler>) {
+        let active = handler.is_some();
+        if let Ok(mut current) = PREVIEW_BACK.lock() {
+            *current = handler;
+        }
+        let _ = self.call("无法设置预览返回操作。", |env| {
+            env.call_method(
+                &self.activity,
+                jni_str!("setPreviewBackEnabled"),
+                jni_sig!((boolean) -> void),
+                &[JValue::Bool(active)],
+            )?
+            .v()
+        });
+    }
+
     fn pick_output(&self, name: &str) -> Result<Option<Box<dyn Write + Send>>, String> {
         self.request_document(Some(name))
             .map(|picked| picked.map(|(_, file)| Box::new(file) as Box<dyn Write + Send>))
@@ -282,6 +301,17 @@ fn file_drop(event: FileDrop) {
     let handler = FILE_DROPS.lock().ok().and_then(|current| current.clone());
     if let Some(handler) = handler {
         handler(event);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_dismissPreviewFromBack(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) {
+    let handler = PREVIEW_BACK.lock().ok().and_then(|current| current.clone());
+    if let Some(handler) = handler {
+        handler();
     }
 }
 
@@ -359,6 +389,9 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     slint::android::init(app)?;
     let result = crafting_table_app::run(Arc::new(platform));
     if let Ok(mut handler) = FILE_DROPS.lock() {
+        *handler = None;
+    }
+    if let Ok(mut handler) = PREVIEW_BACK.lock() {
         *handler = None;
     }
     Ok(result?)

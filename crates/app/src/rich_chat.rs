@@ -20,6 +20,40 @@ const MAX_FORMULA_BYTES: usize = 4096;
 const MAX_NEW_FORMULAS: usize = 32;
 const MAX_FORMULA_PIXELS: f64 = 160_000.0;
 
+pub(crate) fn preview_text(source: &str) -> String {
+    let mut plain = String::with_capacity(source.len());
+    for event in Parser::new_ext(source, MARKDOWN) {
+        match event {
+            Event::Text(text)
+            | Event::Code(text)
+            | Event::InlineMath(text)
+            | Event::DisplayMath(text)
+            | Event::InlineHtml(text)
+            | Event::Html(text) => plain.push_str(&text),
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::Rule
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::CodeBlock
+                | TagEnd::TableCell,
+            ) => plain.push(' '),
+            _ => {}
+        }
+    }
+
+    let mut compact = String::with_capacity(plain.len());
+    for word in plain.split_whitespace() {
+        if !compact.is_empty() {
+            compact.push(' ');
+        }
+        compact.push_str(word);
+    }
+    compact
+}
+
 pub(crate) fn render(
     source: &str,
     previous: Option<&ModelRc<MessageBlock>>,

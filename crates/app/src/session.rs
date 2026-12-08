@@ -193,6 +193,14 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         ui.set_platform_font_family("Noto Sans CJK SC".into());
         ui.set_use_window_insets(true);
         ui.global::<crate::Theme>().set_mobile(true);
+        let preview_platform = Arc::clone(&platform);
+        let weak = ui.as_weak();
+        let dismiss: crate::PreviewBackHandler = Arc::new(move || {
+            let _ = weak.upgrade_in_event_loop(|ui| ui.set_preview_open(false));
+        });
+        ui.on_preview_visibility_changed(move |open| {
+            preview_platform.set_preview_back_handler(open.then(|| Arc::clone(&dismiss)));
+        });
     }
     let (send, commands) = mpsc::sync_channel(1);
     let (report, events) = mpsc::sync_channel(1);
@@ -882,6 +890,13 @@ impl Session {
                 previous: None,
                 streaming: self.state.supports("streamed_materials"),
             },
+            Action::OpenMaterial => {
+                if let Some((name, path)) = self.material_file(id) {
+                    self.gallery = Some(Gallery::stored_file(name, path));
+                    self.request_preview(ui);
+                }
+                return;
+            }
             Action::DownloadMaterial => {
                 let Some(command) = self.material_download(id) else {
                     return;
@@ -961,13 +976,16 @@ impl Session {
                 return;
             }
             Action::SavePreview => {
-                if ui.get_preview_open()
-                    && let Some(gallery) = &self.gallery
-                {
-                    let (action, id, page) = gallery.download();
+                let Some(gallery) = self.gallery.as_ref().filter(|_| ui.get_preview_open()) else {
+                    return;
+                };
+                if let Some(command) = gallery.stored_download() {
+                    command
+                } else {
+                    let (action, id, page) = gallery.attachment_download();
                     self.action(ui, action, id.as_str(), page);
+                    return;
                 }
-                return;
             }
             Action::DownloadZip | Action::DownloadPage => {
                 let Some(job) = self.state.jobs.iter().find(|job| job.id == id) else {
@@ -1128,7 +1146,7 @@ impl Session {
                     streaming: self.state.supports("streamed_materials"),
                 }
             }
-            Action::DownloadVersion | Action::ResearchWithVersion => {
+            Action::PreviewVersion | Action::DownloadVersion | Action::ResearchWithVersion => {
                 let Some((material, history)) = &self.material_history else {
                     return;
                 };
@@ -1151,16 +1169,22 @@ impl Session {
                     self.begin_research(ui, Some(file));
                     return;
                 }
+                let path = vec![
+                    "api".into(),
+                    "projects".into(),
+                    self.project.clone(),
+                    "materials".into(),
+                    material.clone(),
+                    "versions".into(),
+                    revision.to_string(),
+                ];
+                if action == Action::PreviewVersion {
+                    self.gallery = Some(Gallery::stored_file(&version.name, path));
+                    self.request_preview(ui);
+                    return;
+                }
                 Command::Download {
-                    path: vec![
-                        "api".into(),
-                        "projects".into(),
-                        self.project.clone(),
-                        "materials".into(),
-                        material.clone(),
-                        "versions".into(),
-                        revision.to_string(),
-                    ],
+                    path,
                     name: version.name.clone(),
                 }
             }
@@ -1203,19 +1227,10 @@ impl Session {
             }
             Action::OpenOutput => {
                 if let Some((file, path)) = self.output_version(id, arg) {
-                    self.gallery = Some(Gallery::output(id, arg, &file.name, path));
+                    self.gallery = Some(Gallery::stored_file(&file.name, path));
                     self.request_preview(ui);
                 }
                 return;
-            }
-            Action::DownloadOutput => {
-                let Some((file, path)) = self.output_version(id, arg) else {
-                    return;
-                };
-                Command::Download {
-                    path,
-                    name: file.name.clone(),
-                }
             }
             Action::OpenMaterialReference => {
                 if let Some(job) = self.state.jobs.iter().find(|job| job.id == id)
@@ -2031,20 +2046,29 @@ impl Session {
         self.render_request_models(ui);
     }
 
-    fn material_download(&self, id: &str) -> Option<Command> {
+    fn material_file(&self, id: &str) -> Option<(&str, Vec<String>)> {
         let file = self.state.materials.iter().find(|material| {
             material.id == id && material.project == self.project && material.status == "active"
         })?;
-        Some(Command::Download {
-            path: vec![
-                "api".into(),
-                "projects".into(),
-                self.project.clone(),
-                "materials".into(),
-                id.to_owned(),
-            ],
-            name: file.name.clone(),
-        })
+        let mut path = vec![
+            "api".into(),
+            "projects".into(),
+            self.project.clone(),
+            "materials".into(),
+            id.to_owned(),
+        ];
+        if self.state.supports("material_history") {
+            path.extend(["versions".into(), file.revision.to_string()]);
+        }
+        Some((&file.name, path))
+    }
+
+    fn material_download(&self, id: &str) -> Option<Command> {
+        self.material_file(id)
+            .map(|(name, path)| Command::Download {
+                path,
+                name: name.to_owned(),
+            })
     }
 
     fn output_version(&self, job_id: &str, index: i32) -> Option<(&Source, Vec<String>)> {
@@ -2924,6 +2948,48 @@ impl Session {
                 );
                 self.next_poll = Instant::now();
             }
+            Ok(Event::ConversationArchiveChanged { id, archived }) => {
+                if let Some(thread) = self
+                    .state
+                    .conversations
+                    .as_mut()
+                    .and_then(|threads| threads.iter_mut().find(|thread| thread.id == id))
+                {
+                    thread.archived = archived;
+                }
+                for job in self
+                    .state
+                    .jobs
+                    .iter_mut()
+                    .filter(|job| job.conversation == id)
+                {
+                    job.archived = archived;
+                }
+                for result in self
+                    .search_hits
+                    .iter_mut()
+                    .filter(|result| result.conversation.as_deref() == Some(id.as_str()))
+                {
+                    result.archived = archived;
+                }
+                if !self.search_hits.is_empty() {
+                    render_search(
+                        ui,
+                        &self.state,
+                        &self.search_hits,
+                        self.search_offset.is_some(),
+                    );
+                }
+                if archived {
+                    self.render(ui);
+                    notice(ui, "对话已归档。可在侧栏的「归档对话」里查看。", false);
+                } else {
+                    ui.set_history_archived(false);
+                    self.open_chat(ui, None, &id);
+                    notice(ui, "对话已恢复。", false);
+                }
+                self.next_poll = Instant::now();
+            }
             Ok(Event::ExternalSources { project, sources }) => {
                 if project == self.project {
                     render_external_sources(ui, sources);
@@ -2948,7 +3014,12 @@ impl Session {
                 self.search_offset = page.next_offset;
                 self.search_hits.extend(page.results);
                 ui.set_search_done(true);
-                render_search(ui, &self.search_hits, self.search_offset.is_some());
+                render_search(
+                    ui,
+                    &self.state,
+                    &self.search_hits,
+                    self.search_offset.is_some(),
+                );
                 notice(ui, "", false);
             }
             Ok(Event::Changed(message)) => {
@@ -3203,7 +3274,7 @@ impl Session {
         ui.set_search_text("".into());
         ui.set_search_done(false);
         ui.set_search_in_project(false);
-        render_search(ui, &[], false);
+        render_search(ui, &self.state, &[], false);
     }
 }
 

@@ -1,6 +1,8 @@
 #![cfg(not(target_os = "android"))]
 
-use crafting_table_app::{Action, ConversationTransfer, Entry, MainWindow, NameDialog};
+use crafting_table_app::{
+    Action, ConversationTransfer, Entry, MainWindow, NameDialog, Pane, SearchItem,
+};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{
@@ -27,6 +29,84 @@ impl Platform for TestPlatform {
 
 fn model(entries: Vec<Entry>) -> ModelRc<Entry> {
     Rc::new(VecModel::from(entries)).into()
+}
+
+#[test]
+fn search_results_open_from_the_main_row_and_hide_when_editing() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    window.set_size(PhysicalSize::new(1080, 690));
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_selected_project("work".into());
+    ui.set_pane(Pane::Search);
+    ui.set_search_text("迎新".into());
+    ui.set_search_results(
+        Rc::new(VecModel::from(vec![SearchItem {
+            key: "chat:welcome".into(),
+            title: "周末迎新筹备".into(),
+            excerpt: "".into(),
+            category: "团队活动筹备 · 对话".into(),
+            can_cite: true,
+        }]))
+        .into(),
+    );
+    ui.set_search_done(true);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    ui.on_action({
+        let events = events.clone();
+        move |action, id, _| {
+            if matches!(action, Action::OpenSearchResult | Action::CiteSearchResult) {
+                events.borrow_mut().push((action, id.to_string()));
+            }
+        }
+    });
+    ui.show().unwrap();
+    window.draw_if_needed(|renderer| {
+        let mut buffer = vec![slint::Rgb8Pixel::default(); 1080 * 690];
+        renderer.render(&mut buffer, 1080);
+    });
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    let row_y = (145..245)
+        .step_by(4)
+        .find(|&y| {
+            click(540., y as f32);
+            events.take() == [(Action::OpenSearchResult, "chat:welcome".into())]
+        })
+        .expect("the main search result is clickable");
+    click(850., row_y as f32);
+    assert_eq!(
+        events.take(),
+        [(Action::OpenSearchResult, "chat:welcome".into())]
+    );
+
+    assert!(
+        (row_y..row_y + 120).step_by(4).any(|y| {
+            click(372., y as f32);
+            events.take() == [(Action::CiteSearchResult, "chat:welcome".into())]
+        }),
+        "a citation stays available when the duplicate excerpt is hidden"
+    );
+
+    click(540., 91.);
+    ui.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Backspace.into(),
+    });
+    ui.window().dispatch_event(WindowEvent::KeyReleased {
+        text: Key::Backspace.into(),
+    });
+    assert_eq!(ui.get_search_text(), "迎");
+    assert!(!ui.get_search_done());
+    click(540., row_y as f32);
+    assert!(events.take().is_empty(), "the previous matches are hidden");
 }
 
 #[test]
@@ -449,7 +529,8 @@ fn dragging_changes_conversation_scope_and_context_menu_only_archives() {
     assert!(events.take().is_empty());
     for (conversation, archived, flag) in [("project-chat", false, 1), ("chat", true, 0)] {
         ui.set_history_archived(archived);
-        click(row_positions[conversation], PointerEventButton::Right);
+        let row_y = row_positions[conversation] + if archived { 22. } else { 0. };
+        click(row_y, PointerEventButton::Right);
         send(WindowEvent::KeyPressed {
             text: Key::DownArrow.into(),
         });

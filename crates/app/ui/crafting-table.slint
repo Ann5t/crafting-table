@@ -9,14 +9,14 @@ import {
 
 export enum Action {
     connect, sign-out, refresh, rename-device, select-project, new-chat, select-chat, open-assistant, open-assistant-update, submit,
-    attach, clear-attachment, download-attachment, create-project, upload, download-material, cite-material,
-    remove-draft-reference, open-citation, open-material-reference, open-lead-material, open-output, download-output,
+    attach, clear-attachment, download-attachment, create-project, upload, open-material, download-material, cite-material,
+    remove-draft-reference, open-citation, open-material-reference, open-lead-material, open-output,
     save-reply-material, save-attachment-material, save-pages-material, save-output-material,
     rename-material, trash-material, restore-material, set-access,
     download-zip, download-page, save-models,
     archive-conversation, search, search-more, open-search-result, cite-search-result,
     choose-default-provider, choose-default-model, choose-default-effort, refresh-models, save-model-key, clear-model-key,
-    material-history, replace-material, download-version, download-reference, research-with-version,
+    material-history, replace-material, preview-version, download-version, download-reference, research-with-version,
     project-timeline, more-project-timeline, record-timeline, browse-external-sources,
     add-external-source, remove-external-source, begin-research, choose-research-operation,
     submit-research, assign-conversation, move-chat-to-project, move-chat-to-independent,
@@ -50,6 +50,7 @@ export struct DocumentItem {
     label: string,
     detail: string,
     can-save: bool,
+    source-index: int,
 }
 
 export struct VersionItem {
@@ -152,6 +153,7 @@ export struct SearchItem {
     title: string,
     excerpt: string,
     category: string,
+    can-cite: bool,
 }
 
 export struct ActivityItem {
@@ -200,6 +202,7 @@ component ConversationRow inherits DragArea {
         height: parent.height;
         label: root.conversation.label;
         leading-icon: Icons.chat;
+        trailing-icon: root.allow-move ? Icons.drag-grip : "";
         list-row: true;
         enabled: !root.busy;
         side-padding: Theme.gap;
@@ -215,6 +218,7 @@ component ConversationRow inherits DragArea {
         }
         pointer-pressed => { ConversationTransfer.pointer-pressed = root.allow-move; }
         pressed => { root.action(Action.select-chat, root.conversation.id, 0); }
+        if root.allow-move : Tooltip { text: @markdown("拖动可更改对话归属"); }
     }
 
     archive-menu := PopupWindow {
@@ -421,6 +425,10 @@ component Sidebar inherits Rectangle {
                 width: sidebar-list.visible-width;
                 height: sidebar-list.content-height;
                 spacing: Theme.tight-gap;
+                if root.history-archived : SectionTitle {
+                    text: "归档对话";
+                    color: Theme.brand;
+                }
                 if root.connected : SidebarSectionHeader {
                     title: "项目";
                     add-label: "新项目";
@@ -746,9 +754,10 @@ component TurnCard inherits VerticalLayout {
         spacing: Theme.tight-gap;
         if root.turn.detail != "" : Detail {
             text: root.turn.detail;
-            overflow: elide;
+            wrap: word-wrap;
         }
         if root.turn.save-reply : SaveMaterialButton {
+            min-width: 4rem + 2 * Theme.gap;
             accessible-label: "将回复加入资料";
             enabled: !root.busy;
             pressed => { root.action(Action.save-reply-material, root.turn.id, 0); }
@@ -825,13 +834,13 @@ component TurnCard inherits VerticalLayout {
             pressed => { root.action(Action.save-output-material, root.turn.id, index); }
         }
     }
-    for source[index] in root.turn.sources : HorizontalLayout {
+    for source in root.turn.sources : HorizontalLayout {
         alignment: start;
         ActionButton {
             label: source.label;
             leading-icon: Icons.file;
             enabled: !root.busy && source.id != "";
-            pressed => { root.action(Action.open-material-reference, root.turn.id, index); }
+            pressed => { root.action(Action.open-material-reference, root.turn.id, source.source-index); }
         }
     }
     for citation[index] in root.turn.citations : VerticalLayout {
@@ -1428,7 +1437,7 @@ component Composer inherits Surface {
         if root.mobile : Rectangle {
             height: Theme.touch-height + (root.mobile-multiline ? root.draft-height : 0px);
             vertical-stretch: 0;
-            TextEdit {
+            mobile-editor := TextEdit {
                 x: root.mobile-multiline ? 0px : root.mobile-tools;
                 y: 0px;
                 width: root.mobile-multiline ? parent.width : max(1px, parent.width - self.x - Theme.touch-height);
@@ -1480,8 +1489,12 @@ component Composer inherits Surface {
                 icon-disc: 34px;
                 touch-target: true;
                 primary: true;
-                enabled: root.can-send;
-                pressed => { root.action(Action.submit, "", 0); }
+                enabled: root.can-send || (!root.busy && !root.dictating && mobile-editor.has-preedit);
+                pressed => {
+                    // Android commits composing text when the editor loses focus.
+                    self.focus();
+                    if root.can-send { root.action(Action.submit, "", 0); }
+                }
             }
         }
     }
@@ -1570,7 +1583,7 @@ export component MainWindow inherits Window {
     in property <bool> history-available;
     in property <bool> selected-thread-archived;
     in property <bool> search-has-more;
-    in property <bool> search-done;
+    in-out property <bool> search-done;
     in property <[string]> target-labels: ["自动选择"];
     in property <[ModelGroup]> request-model-groups;
     in property <bool> request-default-available;
@@ -1646,6 +1659,9 @@ export component MainWindow inherits Window {
     in property <bool> allow-manage;
     in-out property <string> center-url;
     in-out property <string> center-token;
+    property <bool> center-manual-entry;
+    property <bool> center-shows-address: root.center-manual-entry || root.connected || root.saved-login;
+    property <bool> center-can-connect: !root.busy && (root.center-token != "" || root.saved-login);
     in-out property <string> default-deepseek;
     in-out property <string> default-minimax;
     in-out property <string> default-codex;
@@ -1735,6 +1751,8 @@ export component MainWindow inherits Window {
         (root.history-available || root.can-assign-conversation);
     property <bool> phone-chat: root.use-window-insets && root.connected && !root.settings-open &&
         !root.showing-navigation && root.pane == Pane.conversation;
+    property <bool> show-model-setup: root.turns.length == 0 && !root.history-archived &&
+        root.request-model-groups.length == 0 && !root.request-default-available;
     property <bool> can-followup: root.followup-status != "" && !root.history-archived && root.focused-job == "";
     property <bool> can-jump-to-latest: !root.follow-latest && root.focused-job == "" && root.turns.length > 0;
     property <bool> chat-actions-open;
@@ -1742,6 +1760,7 @@ export component MainWindow inherits Window {
     property <bool> about-open;
     property <image> empty-preview;
     callback background-ready;
+    callback preview-visibility-changed(bool);
     callback show-web-source(string);
     callback open-message-link(string);
     show-web-source(url) => { Platform.open-url(url); }
@@ -1851,6 +1870,7 @@ export component MainWindow inherits Window {
     changed name-dialog => { if root.name-dialog != NameDialog.closed { root.close-options(); } }
     changed about-open => { if root.about-open { root.close-options(); } }
     changed preview-open => {
+        if root.use-window-insets { root.preview-visibility-changed(root.preview-open); }
         if root.preview-open {
             root.close-options();
         } else {
@@ -2020,8 +2040,8 @@ export component MainWindow inherits Window {
                         if !root.connected || root.settings-tab == SettingsTab.center : VerticalLayout {
                             alignment: start;
                             spacing: Theme.inset;
-                            Title { text: "连接" + Theme.app-name + "中枢"; wrap: word-wrap; }
-                            VerticalLayout {
+                            if !root.connected : Title { text: "连接工作台"; wrap: word-wrap; }
+                            if root.center-shows-address : VerticalLayout {
                                 spacing: Theme.tight-gap;
                                 FieldLabel { text: "中枢地址"; }
                                 LineEdit {
@@ -2033,16 +2053,29 @@ export component MainWindow inherits Window {
                             }
                             VerticalLayout {
                                 spacing: Theme.tight-gap;
-                                FieldLabel { text: "管理凭据或连接码"; }
-                                SecretField {
-                                    text <=> root.center-token;
-                                    label: "管理凭据或连接码";
-                                    placeholder: root.saved-login ? "已保存，留空可重连" : "粘贴连接码或输入管理凭据";
-                                    enabled: !root.busy;
-                                    accepted => { if !root.busy { root.action(Action.connect, "", 0); } }
+                                FieldLabel { text: root.center-shows-address ? "管理凭据" : "连接码"; }
+                                HorizontalLayout {
+                                    spacing: Theme.gap;
+                                    token-entry := SecretField {
+                                        text <=> root.center-token;
+                                        label: root.center-shows-address ? "管理凭据" : "连接码";
+                                        placeholder: root.saved-login ? "已保存，留空可重连" :
+                                            root.center-shows-address ? "从安装中枢时取得" : "粘贴中枢的连接码";
+                                        enabled: !root.busy;
+                                        accepted => { if root.center-can-connect { root.action(Action.connect, "", 0); } }
+                                    }
+                                    ActionButton {
+                                        label: "粘贴";
+                                        enabled: !root.busy;
+                                        pressed => { token-entry.paste-value(); }
+                                    }
                                 }
-                                Detail {
-                                    text: "有连接码时直接粘贴。手动连接需要地址和管理凭据，本机试用可填 http://127.0.0.1:8765。";
+                                if !root.center-shows-address : Detail {
+                                    text: "安装中枢后可获得连接码，也可以向部署者索取。";
+                                    wrap: word-wrap;
+                                }
+                                if root.center-manual-entry && !root.use-window-insets && !root.saved-login : Detail {
+                                    text: "已启动本机试用中枢时，可填 http://127.0.0.1:8765。";
                                     wrap: word-wrap;
                                 }
                             }
@@ -2052,14 +2085,23 @@ export component MainWindow inherits Window {
                                 ActionButton {
                                     label: root.busy ? "正在处理…" : "连接中枢";
                                     primary: true;
-                                    enabled: !root.busy;
+                                    enabled: root.center-can-connect;
                                     pressed => { root.action(Action.connect, "", 0); }
+                                }
+                                if !root.saved-login && !root.connected : ActionButton {
+                                    label: root.center-manual-entry ? "使用连接码" : "手动填写";
+                                    framed: false;
+                                    enabled: !root.busy;
+                                    pressed => { root.center-manual-entry = !root.center-manual-entry; }
                                 }
                                 if root.saved-login || root.connected : ActionButton {
                                     label: "退出登录";
                                     framed: false;
                                     enabled: !root.busy;
-                                    pressed => { root.action(Action.sign-out, "", 0); }
+                                    pressed => {
+                                        root.center-manual-entry = false;
+                                        root.action(Action.sign-out, "", 0);
+                                    }
                                 }
                             }
                             Rule {}
@@ -2441,9 +2483,26 @@ export component MainWindow inherits Window {
                                         width: min(root.chat-page-width, max(0px, timeline.visible-width - 2 * root.chat-inset));
                                         spacing: root.turn-gap;
                                         if root.turns.length == 0 &&
-                                            (!root.phone-chat || (root.history-archived && root.selected-thread == "")) : VerticalLayout {
+                                            (root.show-model-setup || !root.phone-chat ||
+                                                (root.history-archived && root.selected-thread == "")) : VerticalLayout {
                                             spacing: Theme.gap;
-                                            if !root.dot-open : Title {
+                                            if root.show-model-setup : VerticalLayout {
+                                                spacing: Theme.gap;
+                                                Title { text: "接入模型后就能开始聊天"; wrap: word-wrap; }
+                                                HorizontalLayout {
+                                                    alignment: start;
+                                                    ActionButton {
+                                                        label: "设置模型";
+                                                        leading-icon: Icons.settings;
+                                                        enabled: !root.busy;
+                                                        pressed => {
+                                                            root.settings-tab = SettingsTab.models;
+                                                            root.settings-open = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if !root.show-model-setup && !root.dot-open : Title {
                                                 text: root.history-archived && root.selected-thread == "" ? "暂无归档对话" :
                                                     root.conversation-name != "" ? root.conversation-name :
                                                     root.selected-project != "" ? "项目内新对话" : "新对话";
@@ -2460,24 +2519,17 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.phone-chat && root.can-jump-to-latest && parent.height >= Theme.touch-height : ActionButton {
-                                x: parent.width - self.width - root.chat-inset;
-                                y: parent.height - self.height;
-                                width: Theme.touch-height;
-                                height: Theme.touch-height;
+                            if root.can-jump-to-latest && timeline.content-y > timeline.bottom + 2px &&
+                                parent.height >= Theme.touch-height : ActionButton {
+                                x: root.phone-chat ? parent.width - self.width - root.chat-inset :
+                                    (parent.width - self.width) / 2;
+                                y: parent.height - self.height - Theme.tight-gap;
+                                width: root.phone-chat ? Theme.touch-height : self.preferred-width;
                                 label: "回到最新";
-                                icon-path: Icons.chevron-down;
-                                icon-disc: 36px;
+                                icon-path: root.phone-chat ? Icons.chevron-down : "";
+                                icon-disc: root.phone-chat ? 36px : 0px;
                                 framed: true;
-                                touch-target: true;
-                                pressed => { root.follow-latest = true; }
-                            }
-                        }
-                        if !root.phone-chat && root.can-jump-to-latest : HorizontalLayout {
-                            alignment: center;
-                            ActionButton {
-                                label: "回到最新";
-                                framed: true;
+                                touch-target: root.phone-chat;
                                 pressed => { root.follow-latest = true; }
                             }
                         }
@@ -2606,7 +2658,22 @@ export component MainWindow inherits Window {
                         spacing: 3px;
                         HorizontalLayout {
                             spacing: 5px;
-                            Label { text: document.label; font-weight: 600; wrap: word-wrap; horizontal-stretch: 1; }
+                            if root.trash-open : Label {
+                                text: document.label;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                            if !root.trash-open : ActionButton {
+                                label: document.label;
+                                accessible-label: "打开资料 " + document.label;
+                                leading-icon: Icons.file;
+                                trailing-icon: Icons.next;
+                                align-left: true;
+                                framed: true;
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.open-material, document.id, 0); }
+                            }
                             if root.version-history-available : ActionButton {
                                 label: root.compact ? "版本" : "版本与来源";
                                 accessible-label: "版本与来源";
@@ -2691,19 +2758,24 @@ export component MainWindow inherits Window {
                     compact: root.compact;
                     HorizontalLayout {
                         spacing: 6px;
-                        LineEdit {
+                        search-entry := LineEdit {
                             text <=> root.search-text;
                             placeholder-text: "多个关键词用空格隔开";
                             accessible-label: "搜索关键词";
                             enabled: !root.busy;
                             horizontal-stretch: 1;
+                            edited => { root.search-done = false; }
                             accepted => { if !root.busy { root.action(Action.search, "", 0); } }
                         }
                         ActionButton {
                             label: "查找";
                             primary: true;
-                            enabled: !root.busy && root.search-text != "";
-                            pressed => { root.action(Action.search, "", 0); }
+                            enabled: !root.busy && (root.search-text != "" ||
+                                (root.use-window-insets && search-entry.has-preedit));
+                            pressed => {
+                                if root.use-window-insets { self.focus(); }
+                                root.action(Action.search, "", 0);
+                            }
                         }
                     }
                     if root.selected-project != "" : HorizontalLayout {
@@ -2731,20 +2803,41 @@ export component MainWindow inherits Window {
                     if root.search-done && root.search-results.length == 0 : Detail {
                         text: "没有找到匹配的记录。";
                     }
-                    for item in root.search-results : VerticalLayout {
+                    for item in (root.search-done ? root.search-results : []) : VerticalLayout {
                         alignment: start;
-                        spacing: 5px;
-                        Detail { text: item.category; }
-                        Label { text: item.title; font-weight: 650; wrap: word-wrap; }
-                        if item.excerpt != "" : Body { text: item.excerpt; }
-                        HorizontalLayout {
-                            alignment: start;
+                        spacing: Theme.tight-gap;
+                        Rectangle {
+                            min-height: max(search-copy.min-height, Theme.mobile ? Theme.touch-height : Theme.control-height);
+                            preferred-height: max(search-copy.preferred-height, self.min-height);
+                            vertical-stretch: 0;
                             ActionButton {
-                                label: "打开";
+                                width: parent.width;
+                                height: parent.height;
+                                button-height: search-copy.preferred-height;
+                                accessible-label: "打开 " + item.title + "，" + item.category;
+                                trailing-icon: Icons.next;
+                                align-left: true;
                                 enabled: !root.busy;
                                 pressed => { root.action(Action.open-search-result, item.key, 0); }
                             }
-                            if item.excerpt != "" : ActionButton {
+                            search-copy := VerticalLayout {
+                                width: parent.width;
+                                height: parent.height;
+                                padding: Theme.inset;
+                                padding-right: Theme.inset + Theme.icon-size + Theme.gap;
+                                spacing: Theme.tight-gap;
+                                Detail { text: item.category; wrap: word-wrap; }
+                                Label { text: item.title; font-weight: 650; wrap: word-wrap; }
+                                if item.excerpt != "" : Body {
+                                    text: item.excerpt;
+                                    max-lines: 3;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        if item.can-cite : HorizontalLayout {
+                            alignment: start;
+                            ActionButton {
                                 label: "引用到对话";
                                 enabled: !root.busy;
                                 pressed => { root.action(Action.cite-search-result, item.key, 0); }
@@ -2752,7 +2845,7 @@ export component MainWindow inherits Window {
                         }
                         Rule {}
                     }
-                    if root.search-has-more : ActionButton {
+                    if root.search-done && root.search-has-more : ActionButton {
                         label: "更多结果";
                         framed: true;
                         enabled: !root.busy;
@@ -2788,6 +2881,12 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             alignment: start;
                             spacing: 5px;
+                            ActionButton {
+                                label: "打开该版本";
+                                leading-icon: Icons.file;
+                                enabled: !root.busy && root.material-active;
+                                pressed => { root.action(Action.preview-version, version.id, 0); }
+                            }
                             ActionButton {
                                 label: "保存该版本";
                                 enabled: !root.busy && root.material-active;
