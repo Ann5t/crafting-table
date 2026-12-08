@@ -155,6 +155,7 @@ struct Job {
     filename: Option<String>,
     attachment_sha256: Option<String>,
     attachment_text_length: u32,
+    attachment_pending: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     attachment_excerpt: String,
     message: String,
@@ -340,7 +341,8 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
             j.project,j.filename,j.message,j.actual_model,j.provider_request,j.pages,j.result_sha256,a.id IS NOT NULL,
             j.credential_source,j.model_requested,j.failure_code,s.session,s.workspace,s.workspace_revision,
             prior.original,next.retry,j.input_sha,length(j.input_text),j.dot_project,j.manage_files,
-            substr(j.input_text,1,240),j.actual_effort,j.effort<>''
+            substr(j.input_text,1,240),j.actual_effort,j.effort<>'',
+            j.input_sha IS NULL AND EXISTS(SELECT 1 FROM job_image_previews p WHERE p.job=j.id)
             FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
             LEFT JOIN session_receipts s ON s.job=j.id
             LEFT JOIN job_retries prior ON prior.retry=j.id
@@ -393,6 +395,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
             target, provider, model: row.get(7)?, status, touched,
             project: row.get(10)?, dot_project:row.get(28)?, filename: row.get(11)?, message: row.get(12)?, actual_model: row.get(13)?,
             attachment_sha256:row.get(26)?, attachment_text_length:row.get(27)?,
+            attachment_pending:row.get(33)?,
             attachment_excerpt:row.get(30)?, actual_effort:row.get(31)?,
             provider_request, pages: row.get(15)?, result_sha256: row.get(16)?, archived: row.get(17)?,
             credential_source, billing_source, request_node, failure_code, recovery_hint, can_retry_elsewhere,
@@ -438,6 +441,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "codex",
                 "cloud_codex",
                 "chat_attachments",
+                "background_image_upload",
                 "attachment_preview",
                 "attachment_text_preview",
                 "file_messages",
@@ -490,20 +494,28 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     };
     let tool_prompt = addressed.as_ref().map_or(prompt, |address| address.command);
     let mut kind = kind;
-    let (filename, input, extracted) =
-        if let Some(file) = attachments::read(&body, kind, tool_prompt)? {
-            if file.convert_pages {
-                kind = "pdf";
-            }
-            let text = if kind == "chat" || project.is_some() {
-                library::extract_text(file.name, &file.bytes)
-            } else {
-                String::new()
-            };
-            (Some(file.name), Some(store.stage(&file.bytes)?), text)
+    let (filename, input, extracted, has_image, original) = if let Some(file) =
+        attachments::read(&body, kind, tool_prompt)?
+    {
+        if file.convert_pages {
+            kind = "pdf";
+        }
+        let has_image = kind == "chat" && attachments::image_mime_from_bytes(&file.bytes).is_some();
+        let text = if !has_image && (kind == "chat" || project.is_some()) {
+            library::extract_text(file.name, &file.bytes)
         } else {
-            (None, None, String::new())
+            String::new()
         };
+        (
+            Some(file.name),
+            Some(store.stage(&file.bytes)?),
+            text,
+            has_image,
+            file.original,
+        )
+    } else {
+        (None, None, String::new(), false, None)
+    };
     let tx = write_transaction(db)?;
     if previously_submitted(&tx, &id, &fingerprint)? {
         return Ok(json!({"id":id}));
@@ -526,8 +538,8 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         .map(|project| library::project_info(&tx, project))
         .transpose()?;
     let manage = allowed.is_some_and(|p| p.ai_write != 0) && body["manage_files"] == true;
-    let file_only = kind == "chat" && prompt.trim().is_empty() && filename.is_some();
-    let (provider, model, effort, history) = if kind == "chat" && !file_only {
+    let store_only = kind == "chat" && prompt.trim().is_empty() && filename.is_some() && !has_image;
+    let (provider, model, effort, history) = if kind == "chat" && !store_only {
         let configuration = settings(&tx)?;
         let provider = match &body["provider"] {
             Value::Null => configuration.default.as_str(),
@@ -581,7 +593,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     } else {
         None
     };
-    let target = if file_only {
+    let target = if store_only {
         String::new()
     } else {
         target(
@@ -594,36 +606,41 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
             !effort.is_empty(),
         )?
     };
-    let attachment_context: Option<String> =
-        if kind == "chat" && filename.is_none() {
-            tx.query_row(
-            "SELECT CASE WHEN provider='' AND status='done' AND filename IS NOT NULL THEN id END
+    let attachment_context = if kind == "chat" && filename.is_none() {
+        tx.query_row(
+            "SELECT CASE WHEN filename IS NOT NULL THEN id END,prompt
              FROM jobs WHERE conversation=?1 AND project IS ?2 AND kind='chat'
              ORDER BY created DESC,id DESC LIMIT 1",
             params![conversation, project],
-            |row| row.get(0),
-        ).optional()?.flatten()
-        } else {
-            None
-        };
-    let input_sha = input.as_ref().map(|input| &input.sha);
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .filter(|(_, prompt)| prompt.trim().is_empty())
+        .and_then(|(attachment, _)| attachment)
+    } else {
+        None
+    };
+    let input_sha = input
+        .as_ref()
+        .filter(|_| original.is_none())
+        .map(|input| &input.sha);
     let input_text = extracted
         .chars()
         .take(ATTACHMENT_TEXT_LIMIT)
         .collect::<String>();
-    let status = if file_only { "done" } else { "queued" };
+    let status = if store_only { "done" } else { "queued" };
     tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text,dot_project,status,effort,attachment_context)
         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text,dot_project,status,effort,attachment_context])?;
     if kind == "chat" {
         dot::followup::cancel(&tx, &conversation)?;
     }
-    if !file_only {
+    if !store_only {
         crate::research::attach(&tx, &id, project.as_deref(), &body, kind, &provider)?;
     }
     references::capture(&tx, &id, &body["references"])?;
     if kind == "chat"
-        && !file_only
+        && !store_only
         && let Some(project) = &project
     {
         let explicit = body["references"].as_array().map_or(0, Vec::len);
@@ -632,7 +649,9 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     if let Some(input) = input {
         let bytes = i64::try_from(input.length).map_err(Problem::internal)?;
         let sha = store.publish(input)?;
-        if let (Some(project), Some(name)) = (&project, filename) {
+        if let Some(original) = original {
+            original.register(&tx, &id, &sha)?;
+        } else if let (Some(project), Some(name)) = (&project, filename) {
             library::chat_materials::uploaded(&tx, project, &id, (name, &sha, bytes), &extracted)?;
         }
     }
@@ -665,6 +684,14 @@ pub(crate) fn retry(
         .optional()?
     {
         return Ok(json!({"id":existing}));
+    }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM job_image_previews p JOIN jobs j ON j.id=p.job
+         WHERE p.job=?1 AND j.input_sha IS NULL)",
+        [&previous],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Problem::conflict("原图还在上传。请在原图上传后重试。"));
     }
     let can_retry = tx
         .query_row(
@@ -806,7 +833,8 @@ fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result
     let mut context = Vec::new();
     for (id, prompt, mut message, name, sha, text, kind) in turns {
         let assistant_update = kind == "dot" && prompt.is_empty();
-        let mut notes = model_prompt(String::new(), name.as_deref(), sha.as_deref(), &text, &kind);
+        let attachment = model_prompt(String::new(), name.as_deref(), sha.as_deref(), &text, &kind);
+        let mut notes = String::new();
         references::append_prompt(
             if assistant_update {
                 &mut message
@@ -815,7 +843,10 @@ fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result
             },
             &references::for_job(db, &id)?,
         );
-        let size = prompt.chars().count() + message.chars().count() + notes.chars().count();
+        let size = prompt.chars().count()
+            + message.chars().count()
+            + notes.chars().count()
+            + attachment.chars().count();
         let Some(budget) = remaining.checked_sub(size) else {
             break;
         };
@@ -825,6 +856,9 @@ fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result
         }
         if !notes.is_empty() {
             context.push(json!({"role":"reference","content":notes}));
+        }
+        if !attachment.is_empty() {
+            context.push(json!({"role":"reference","content":attachment,"attachment":true}));
         }
         if !assistant_update && !prompt.trim().is_empty() {
             context.push(json!({"role":"user","content":prompt}));
@@ -1032,6 +1066,12 @@ pub(crate) fn claim(
             image = attachments::image_metadata(blob, sha.as_deref())?;
         }
     }
+    if job.kind == "chat" {
+        let source = job.attachment_context.as_deref().unwrap_or(&job.id);
+        if let Some((sha, file)) = attachments::preview(store, &tx, source)? {
+            image = attachments::image_metadata(file.blob, Some(&sha))?;
+        }
+    }
     if image.is_some() && body["chat_images"] != true {
         tx.execute(
             "UPDATE jobs SET status='error',message=?1,touched=?2 WHERE id=?3",
@@ -1080,6 +1120,12 @@ pub(crate) fn claim(
     };
     let references = references::for_job(&tx, &job.id)?;
     let separated = job.kind == "chat" && body["literal_chat"] == true;
+    let attachment_reads = separated && body["attachment_reads"] == true;
+    let attachment_index = if attachment_reads {
+        attachments::reader::manifest(&tx, &job.id)?
+    } else {
+        Vec::new()
+    };
     let mut notes = if job.kind == "chat" && job.conversation == dot::assistant::CONVERSATION {
         dot::assistant::chat_notes(&tx, job.project.as_deref())?
     } else if job.kind == "chat"
@@ -1097,6 +1143,12 @@ pub(crate) fn claim(
                 return true;
             }
             if let Some(text) = entry["content"].as_str() {
+                if attachment_reads
+                    && (entry["attachment"] == true
+                        || text.trim_start().starts_with("附件（参考资料）："))
+                {
+                    return false;
+                }
                 let _ = writeln!(notes, "\n历史附件或引用：{}", text.trim());
             }
             false
@@ -1105,6 +1157,9 @@ pub(crate) fn claim(
         for entry in &mut context {
             if entry["role"] == "reference" {
                 entry["role"] = json!("user");
+                if let Some(entry) = entry.as_object_mut() {
+                    entry.remove("attachment");
+                }
             }
         }
     }
@@ -1123,7 +1178,7 @@ pub(crate) fn claim(
     )?;
     tx.commit()?;
     let prompt = if separated {
-        if image.is_none() {
+        if image.is_none() && !attachment_reads {
             notes = model_prompt(
                 notes,
                 job.filename.as_deref(),
@@ -1166,6 +1221,10 @@ pub(crate) fn claim(
     }
     if separated && !notes.trim().is_empty() {
         response["notes"] = json!(notes.trim());
+    }
+    if attachment_reads {
+        response["attachment_reads"] = json!(true);
+        response["attachments"] = json!(attachment_index);
     }
     response["pdf"] = pdf.map_or(Value::Null, Value::String);
     if let Some(image) = image {
@@ -1541,7 +1600,10 @@ pub(crate) fn leased_input(
                 [&job.id],
                 |row| row.get(0),
             )?;
-            let mut file = attachment(store, &tx, &source)?;
+            let mut file = match attachments::preview(store, &tx, &source)? {
+                Some((_, file)) => file,
+                None => attachment(store, &tx, &source)?,
+            };
             if file.length > MAX_INPUT as u64 {
                 return Err(Problem::bad("图片原件超出大小限制。"));
             }
@@ -1572,7 +1634,7 @@ pub(crate) fn attachment(store: &Store, db: &Connection, id: &str) -> Result<Art
     let (kind, filename, sha, legacy) = db
         .query_row(
             "SELECT kind,filename,input_sha,input FROM jobs WHERE id=?1 AND filename IS NOT NULL",
-            [id],
+            [&id],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -1589,6 +1651,9 @@ pub(crate) fn attachment(store: &Store, db: &Connection, id: &str) -> Result<Art
     } else {
         "application/octet-stream"
     };
+    if sha.is_none() && legacy.is_none() && attachments::original_size(db, &id).is_ok() {
+        return Err(Problem::conflict("原图还在上传，请稍后打开或下载。"));
+    }
     Artifact::whole(
         store.blob(sha.as_deref(), legacy)?.ok_or_else(missing)?,
         filename,

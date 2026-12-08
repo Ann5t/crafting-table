@@ -156,7 +156,10 @@ impl Replies {
                 || turn.thinking != thinking
                 || turn.reasoning_preview.as_str() != preview
             {
-                turn.live_reply = SharedString::from(live);
+                if turn.live_reply.as_str() != live {
+                    turn.live_blocks = crate::rich_chat::render(live, Some(&turn.live_blocks));
+                    turn.live_reply = SharedString::from(live);
+                }
                 turn.thinking = thinking;
                 turn.reasoning_preview = SharedString::from(preview);
                 turns.set_row_data(index, turn);

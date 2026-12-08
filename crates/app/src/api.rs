@@ -421,6 +421,8 @@ pub(crate) struct Job {
     pub model: Option<String>,
     pub filename: Option<String>,
     #[serde(default)]
+    pub attachment_pending: bool,
+    #[serde(default)]
     pub attachment_text_length: u64,
     #[serde(default)]
     pub attachment_excerpt: String,
@@ -939,6 +941,18 @@ impl Connection {
         Ok(())
     }
 
+    pub fn put_attachment_original(&self, job: &str, file: File) -> Result<(), Error> {
+        let size = file.metadata().map_err(|_| "无法读取暂存原图。")?.len();
+        checked(
+            self.request("PUT", &["api", "jobs", job, "attachment", "content"])?
+                .timeout(Duration::from_secs(90))
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(Body::sized(file, size))
+                .send()?,
+        )?;
+        Ok(())
+    }
+
     pub fn post_file(
         &self,
         platform: &dyn Platform,
@@ -1032,7 +1046,7 @@ impl Connection {
     }
 }
 
-fn decode_preview(bytes: &[u8]) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
+pub(crate) fn decode_preview(bytes: &[u8]) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
     let failed = "无法预览这张 PNG 页图。";
     let mut decoder = png::Decoder::new(io::Cursor::new(bytes));
     decoder.set_limits(png::Limits {
@@ -1131,6 +1145,12 @@ pub(crate) struct PreparedFile {
 }
 
 impl PreparedFile {
+    pub fn original(&self) -> io::Result<File> {
+        let mut file = self.content.try_clone()?;
+        file.rewind()?;
+        Ok(file)
+    }
+
     pub fn new(platform: &dyn Platform, source: InputFile) -> Result<Self, Error> {
         Self::with_limit(platform, source, MAX_INPUT)
     }

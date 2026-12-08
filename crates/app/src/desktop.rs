@@ -107,6 +107,15 @@ mod windows {
             Ok(())
         }
 
+        fn image_outbox(&self) -> Option<PathBuf> {
+            Some(
+                local_app_data()
+                    .ok()?
+                    .join("Crafting Table")
+                    .join("image-uploads"),
+            )
+        }
+
         fn pick_input(&self) -> Result<Option<InputFile>, String> {
             let Some(path) = dialog(None)? else {
                 return Ok(None);

@@ -1,0 +1,221 @@
+import { ScrollView } from "std-widgets.slint";
+import { Body, Rule, Theme } from "design.slint";
+
+export enum MessageBlockKind { paragraph, code, equation, divider, table }
+
+export struct MessageSpan {
+    text: styled-text,
+    formula: image,
+    latex: string,
+    width-em: float,
+    height-em: float,
+}
+
+export struct MessageCell { spans: [MessageSpan] }
+export struct MessageTableRow { cells: [MessageCell] }
+
+export struct MessageBlock {
+    kind: MessageBlockKind,
+    spans: [MessageSpan],
+    text: styled-text,
+    font-scale: float,
+    indent: int,
+    quoted: bool,
+    table: [MessageTableRow],
+    columns: int,
+}
+
+component MessageText inherits StyledText {
+    in property <length> size;
+    callback open-link(string);
+    default-color: Theme.ink;
+    default-font-size: root.size;
+    link-color: Theme.brand;
+    selectable: !Theme.mobile;
+    link-clicked(url) => { root.open-link(url); }
+}
+
+component MessageFragment inherits VerticalLayout {
+    in property <MessageSpan> span;
+    in property <length> size;
+    in property <length> width-limit: root.compact ? 14rem : 34rem;
+    in property <bool> compact;
+    callback open-link(string);
+    min-width: 0px;
+    horizontal-stretch: 0;
+
+    if root.span.width-em > 0 : Image {
+        property <length> natural-width: root.size * root.span.width-em;
+        preferred-width: min(root.width-limit, self.natural-width);
+        max-width: self.preferred-width;
+        min-width: 0px;
+        preferred-height: root.span.height-em * root.size * self.preferred-width / max(1px, self.natural-width);
+        image-fit: contain;
+        source: root.span.formula;
+        accessible-role: image;
+        accessible-label: root.span.latex;
+    }
+    if root.span.width-em <= 0 : MessageText {
+        text: root.span.text;
+        size: root.size;
+        open-link(url) => { root.open-link(url); }
+    }
+}
+
+component MessageInline inherits VerticalLayout {
+    in property <[MessageSpan]> spans;
+    in property <length> size;
+    in property <bool> compact;
+    in property <length> width-limit: root.compact ? 14rem : 34rem;
+    callback open-link(string);
+    min-width: 0px;
+
+    if root.spans.length == 1 : MessageFragment {
+        span: root.spans[0];
+        size: root.size;
+        width-limit: root.width-limit;
+        compact: root.compact;
+        open-link(url) => { root.open-link(url); }
+    }
+    if root.spans.length > 1 : FlexboxLayout {
+        spacing-horizontal: 0.14rem;
+        spacing-vertical: 2px;
+        cross-axis-alignment: center;
+        cross-axis-line-alignment: start;
+        for span in root.spans : MessageFragment {
+            span: span;
+            size: root.size;
+            width-limit: root.width-limit;
+            compact: root.compact;
+            open-link(url) => { root.open-link(url); }
+        }
+    }
+}
+
+component DisplayEquation inherits Rectangle {
+    in property <MessageSpan> formula;
+    in property <length> size;
+    property <length> natural-width: max(1px, root.formula.width-em * root.size);
+    property <length> picture-width: min(root.width, root.natural-width);
+    property <length> picture-height: root.formula.height-em * root.size * root.picture-width / root.natural-width;
+    min-width: 0px;
+    preferred-width: root.natural-width;
+    horizontal-stretch: 1;
+    min-height: root.picture-height + 2 * Theme.tight-gap;
+    preferred-height: self.min-height;
+
+    Image {
+        x: (root.width - root.picture-width) / 2;
+        y: Theme.tight-gap;
+        width: root.picture-width;
+        height: root.picture-height;
+        image-fit: contain;
+        source: root.formula.formula;
+        accessible-role: image;
+        accessible-label: root.formula.latex;
+    }
+}
+
+component MessageTable inherits VerticalLayout {
+    in property <[MessageTableRow]> data;
+    in property <int> columns;
+    in property <length> size;
+    in property <bool> compact;
+    callback open-link(string);
+    property <length> table-width: max(root.width, root.columns * 6rem);
+    min-width: 0px;
+
+    if root.data.length > 0 && root.columns > 0 : ScrollView {
+        min-height: table.preferred-height;
+        preferred-height: table.preferred-height;
+        content-height: table.preferred-height;
+        content-width: root.table-width;
+        table := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: root.table-width;
+            min-width: 0px;
+            spacing: 1px;
+            for row[i] in root.data : HorizontalLayout {
+                spacing: 1px;
+                for cell in row.cells : Rectangle {
+                    width: root.table-width / root.columns;
+                    background: i == 0 ? Theme.selected : Theme.rail;
+                    VerticalLayout {
+                        padding-left: 0.5 * root.size;
+                        padding-right: 0.5 * root.size;
+                        padding-top: 0.23 * root.size;
+                        padding-bottom: 0.23 * root.size;
+                        MessageInline {
+                            spans: cell.spans;
+                            size: root.size;
+                            compact: root.compact;
+                            width-limit: max(0px, root.table-width / root.columns - root.size);
+                            open-link(url) => { root.open-link(url); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component RichMessage inherits VerticalLayout {
+    in property <[MessageBlock]> blocks;
+    in property <string> original;
+    in property <bool> compact;
+    callback open-link(string);
+    accessible-role: text;
+    accessible-label: root.original;
+    property <length> text-size: 1rem * Theme.body-text-scale;
+    spacing: 0.45 * root.text-size;
+    min-width: 0px;
+
+    if root.blocks.length == 0 : Body { text: root.original; }
+    for block in root.blocks : VerticalLayout {
+        if block.kind == MessageBlockKind.paragraph : HorizontalLayout {
+            padding-left: block.indent * 0.75 * root.text-size;
+            spacing: Theme.gap;
+            if block.quoted : Rectangle {
+                width: 2px;
+                background: Theme.control-line;
+            }
+            MessageInline {
+                spans: block.spans;
+                size: root.text-size * block.font-scale;
+                compact: root.compact;
+                open-link(url) => { root.open-link(url); }
+            }
+        }
+        if block.kind == MessageBlockKind.code : Rectangle {
+            background: Theme.rail;
+            border-radius: Theme.control-radius;
+            VerticalLayout {
+                padding: 0.6 * root.text-size;
+                MessageText {
+                    text: block.text;
+                    size: root.text-size * 0.93;
+                    default-font-family: Theme.mobile ? "monospace" : "Consolas";
+                }
+            }
+        }
+        if block.kind == MessageBlockKind.equation && block.spans.length > 0 : VerticalLayout {
+            if block.spans[0].width-em > 0 : DisplayEquation {
+                formula: block.spans[0];
+                size: root.text-size * 1.12;
+            }
+            if block.spans[0].width-em <= 0 : MessageText {
+                text: block.spans[0].text;
+                size: root.text-size;
+            }
+        }
+        if block.kind == MessageBlockKind.divider : Rule {}
+        if block.kind == MessageBlockKind.table : MessageTable {
+            data: block.table;
+            columns: block.columns;
+            size: root.text-size * 0.94;
+            compact: root.compact;
+            open-link(url) => { root.open-link(url); }
+        }
+    }
+}

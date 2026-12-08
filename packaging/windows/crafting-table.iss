@@ -4,7 +4,7 @@
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
-#define ReleaseVersion "0.3.0"
+#define ReleaseVersion "0.3.1"
 
 [Setup]
 AppId={{CA51651F-8D1B-487D-AB27-79BFBA295681}
@@ -60,6 +60,8 @@ Source: "{#BuildDir}\crafting-table-worker.exe"; DestDir: "{app}"; Flags: ignore
 Source: "Start-LocalCenter.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\backup_center.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\docs\network-setup.md"; DestDir: "{app}"; DestName: "NETWORK-SETUP.md"; Flags: ignoreversion
+Source: "..\..\android\assets\licenses\RaTeX-MIT.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\..\android\assets\licenses\KaTeX-OFL.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{cm:ProductName}"; Filename: "{app}\crafting-table.exe"; WorkingDir: "{app}"; AppUserModelID: "dev.craftingtable.desk"; Check: CanWriteMenuShortcut

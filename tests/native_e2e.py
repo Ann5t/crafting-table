@@ -118,6 +118,13 @@ class ModelFixture(BaseHTTPRequestHandler):
         self.server.requests.append(body)
         prompt = body["messages"][-1]["content"]
         if isinstance(prompt, list):
+            if len(prompt) == 1:
+                assert prompt[0]["type"] == "image_url"
+                assert "tools" not in body
+                self.json_response(200, {"id": "photo-receipt", "model": body["model"], "choices": [
+                    {"message": {"role": "assistant", "content": "已查看这张图片。"}},
+                ]})
+                return
             words, picture = prompt
             assert words["type"] == "text" and picture["type"] == "image_url"
             prompt = words["text"]
@@ -144,9 +151,17 @@ class ModelFixture(BaseHTTPRequestHandler):
                 "function": {"name": "read_material", "arguments": json.dumps({"id": material_id})},
             }]}}]})
             return
+        if prompt == "从附件读取校验标记":
+            file, = json.loads(body["messages"][0]["content"].splitlines()[-1])
+            assert {tool["function"]["name"] for tool in body["tools"]} == {"read_attachment"}
+            self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
+                "id": "chat-attachment-read", "type": "function",
+                "function": {"name": "read_attachment", "arguments": json.dumps({"id": file["id"]})},
+            }]}}]})
+            return
         if body["messages"][-1]["role"] == "user" and prompt.startswith("验证生成 Markdown 初稿"):
             assert {tool["function"]["name"] for tool in body["tools"]} == {
-                "find_materials", "read_material", "save_note",
+                "find_materials", "read_material", "read_attachment", "save_note",
             }
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "first-markdown-draft", "type": "function",
@@ -688,18 +703,30 @@ def main():
             print("PASS original image bytes reach both model request formats and image rejection stays visible")
             print("PASS PDF page previews, bounded thumbnails, original image preview and owner-only access")
             model_calls = len(fixture.requests)
-            file_message = run_job({"id": str(uuid4()), "kind": "chat", "prompt": "",
-                                    "attachment": picture})
+            file_message = run_job({"id": str(uuid4()), "kind": "chat", "prompt": "", "attachment": {
+                "name": "notes.txt", "data": base64.b64encode(b"Upload only.").decode(),
+            }})
             assert file_message["prompt"] == file_message["message"] == file_message["target"] == ""
-            assert file_message["filename"] == "page.png" and len(fixture.requests) == model_calls
+            assert file_message["filename"] == "notes.txt" and len(fixture.requests) == model_calls
             api(url, "/api/config", owner, {
                 "default": "deepseek", "models": {"deepseek": "deepseek-flash"},
                 "model_efforts": {"deepseek": "high"},
             })
             assert state()["model_efforts"]["deepseek"] == "high"
+            photo_request = {"id": str(uuid4()), "kind": "chat", "prompt": "", "attachment": picture}
+            photo = run_job(photo_request)
+            assert photo["prompt"] == "" and photo["message"] == "已查看这张图片。"
+            assert photo["provider_request"] == "photo-receipt" and photo["request_node"] == "center"
+            assert photo["provider"] == "deepseek" and photo["actual_effort"] == "high"
+            [media] = fixture.requests[-1]["messages"][-1]["content"]
+            assert media["type"] == "image_url"
+            assert base64.b64decode(media["image_url"]["url"].split(",", 1)[1]) == first
+            assert api(url, f"/api/jobs/{photo['id']}/attachment", owner, raw=True) == first
+            assert api(url, "/api/jobs", owner, photo_request)["id"] == photo["id"]
+            assert len(fixture.requests) == model_calls + 1
             literal = "  Read the image I just sent.\n"
             answer = run_job({"id": str(uuid4()), "kind": "chat", "prompt": literal,
-                              "conversation": file_message["conversation"], "target": "auto"})
+                              "conversation": photo["conversation"], "target": "auto"})
             invoked = fixture.requests[-1]
             words, media = invoked["messages"][-1]["content"]
             assert words["text"] == answer["prompt"] == literal
@@ -727,7 +754,7 @@ def main():
             run_job({"id": str(uuid4()), "kind": "chat", "prompt": "Use the model's own default.", "effort": "auto"})
             assert "reasoning_effort" not in fixture.requests[-1]
             api(url, "/api/config", owner, {**config, "model_efforts": {"deepseek": ""}})
-            print("PASS attachment-only sent no inference, preserved literal text and image, and applied real request options")
+            print("PASS photo-only received a reply once, plain files were stored, and a follow-up kept literal text and the image")
 
             chat = run_job({"id": str(uuid4()), "kind": "chat", "prompt": "复查样本 A", "target": "center",
                             "project": project, "provider": "deepseek"})
@@ -754,6 +781,7 @@ def main():
             print("PASS native history and Dot: scoped search, source digest, duplicate filtering and archive/restore after restart")
             artifact_text = "金橘计划的校验标记是雪山四十七。"
             attachment = artifact_text.encode("utf-8")
+            before = len(fixture.requests)
             attached = run_job({
                 "id": str(uuid4()), "kind": "chat", "prompt": "从附件读取校验标记",
                 "target": "center", "provider": "deepseek", "attachment": {
@@ -774,8 +802,12 @@ def main():
                     assert error.code == 401
                 else:
                     raise AssertionError("private attachment exposed without owner authentication")
-            assert artifact_text in json.dumps(fixture.requests[-1], ensure_ascii=False)
-            assert fixture.requests[-1]["messages"][-1]["content"] == "从附件读取校验标记"
+            initial, after_read = fixture.requests[before:]
+            assert initial["messages"][-1]["content"] == "从附件读取校验标记"
+            assert artifact_text not in json.dumps(initial, ensure_ascii=False)
+            result_message = after_read["messages"][-1]
+            assert result_message["role"] == "tool" and result_message["tool_call_id"] == "chat-attachment-read"
+            assert json.loads(result_message["content"])["text"] == artifact_text
             api(url, archive_chat, owner, {"archived": True})
             other_project = str(uuid4())
             api(url, "/api/projects", owner, {"id": other_project, "name": "Reuse archived evidence"})
@@ -791,7 +823,7 @@ def main():
             assert source["id"] == chat["id"] and source["project"] == project
             assert source["excerpt"] == excerpt and source["conversation"] == chat["conversation"]
             assert excerpt in json.dumps(fixture.requests[-1], ensure_ascii=False)
-            print("PASS ordinary chat attachment, authorized original download, and archived cross-project reference")
+            print("PASS on-demand chat attachment reads, authorized original download, and archived cross-project reference")
 
             def restart_dot_center():
                 stop(hub)

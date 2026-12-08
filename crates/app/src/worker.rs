@@ -2,7 +2,9 @@ use crate::api::{
     CloudCodex, Connection, Error, ExternalSources, MaterialHistory, ModelCatalog, Models,
     PreparedFile, ProjectTimeline, ReferenceInput, SearchPage, State, StateUpdate, UploadField,
 };
+use crate::image_upload::{self, Originals};
 use crate::{InputFile, LocalRecord, Platform, Settings};
+use serde_json::Value;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
@@ -311,6 +313,8 @@ pub(crate) struct Worker<'a> {
     platform: &'a dyn Platform,
     connection: Option<Arc<Connection>>,
     attachment: Option<PreparedFile>,
+    image_preview: Option<Value>,
+    originals: Option<Originals>,
     client_id: Option<String>,
     last_presence: Instant,
 }
@@ -332,6 +336,8 @@ impl<'a> Worker<'a> {
             platform,
             connection: None,
             attachment: None,
+            image_preview: None,
+            originals: None,
             client_id: client_identity(platform),
             last_presence: Instant::now(),
         }
@@ -361,6 +367,8 @@ impl<'a> Worker<'a> {
             Command::SignOut(url) => {
                 self.connection = None;
                 self.attachment = None;
+                self.image_preview = None;
+                self.originals = None;
                 let saved = Settings {
                     url,
                     token: String::new(),
@@ -372,6 +380,8 @@ impl<'a> Worker<'a> {
                 if result.as_ref().is_err_and(Error::unauthorized) {
                     self.connection = None;
                     self.attachment = None;
+                    self.image_preview = None;
+                    self.originals = None;
                 }
                 result
             }
@@ -441,8 +451,16 @@ impl<'a> Worker<'a> {
         let scope = connection.draft_scope();
         let connection = Arc::new(connection);
         let replies = state.supports("live_replies").then(|| connection.clone());
+        self.originals = if state.supports("background_image_upload") {
+            self.platform
+                .image_outbox()
+                .and_then(|path| Originals::start(path, connection.clone()).ok())
+        } else {
+            None
+        };
         self.connection = Some(connection);
         self.attachment = None;
+        self.image_preview = None;
         self.last_presence = Instant::now();
         Event::Link {
             url,
@@ -495,6 +513,10 @@ impl<'a> Worker<'a> {
                 progress("正在读取所选附件…");
                 let file = PreparedFile::new(self.platform, source)?;
                 let name = file.name.clone();
+                self.image_preview = self
+                    .originals
+                    .as_ref()
+                    .and_then(|_| image_upload::preview(&file));
                 self.attachment = Some(file);
                 Ok(Event::Attached(name))
             }
@@ -533,18 +555,40 @@ impl<'a> Worker<'a> {
                         .as_mut()
                         .filter(|file| &file.name == name)
                         .ok_or("该附件已不可用，请重新选择。")?;
-                    progress("正在上传附件并提交任务…");
-                    connection.post_file(
-                        self.platform,
-                        &["api", "jobs"],
-                        value,
-                        UploadField::Attachment,
-                        file,
-                    )?;
+                    let queued = if let (Some(queue), Some(preview)) =
+                        (&self.originals, &self.image_preview)
+                    {
+                        value["attachment"] = preview.clone();
+                        queue
+                            .stage(&submission.id, &value, file)
+                            .ok()
+                            .map(|_| queue)
+                    } else {
+                        None
+                    };
+                    if let Some(queue) = queued {
+                        progress("正在发送图片…");
+                        let sent = connection.post(&["api", "jobs"], &value);
+                        queue.nudge();
+                        sent?;
+                    } else {
+                        if let Some(fields) = value.as_object_mut() {
+                            fields.remove("attachment");
+                        }
+                        progress("正在上传附件并提交任务…");
+                        connection.post_file(
+                            self.platform,
+                            &["api", "jobs"],
+                            value,
+                            UploadField::Attachment,
+                            file,
+                        )?;
+                    }
                 } else {
                     connection.post(&["api", "jobs"], &value)?;
                 }
                 self.attachment = None;
+                self.image_preview = None;
                 Ok(Event::Submitted {
                     conversation: submission
                         .draft

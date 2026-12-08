@@ -110,6 +110,22 @@ fn pdf_text(data: &[u8], allow_ocr: bool) -> Option<String> {
     Some(contents)
 }
 
+pub(crate) fn extract_pdf_page(data: &[u8], page: u32) -> Result<String> {
+    let document =
+        lopdf::Document::load_mem(data).map_err(|_| Problem::bad("无法解析这份 PDF。"))?;
+    if !document.get_pages().contains_key(&page) {
+        return Err(Problem::missing("未找到这页 PDF。"));
+    }
+    let text = document.extract_text(&[page]).unwrap_or_default();
+    if text.trim().is_empty() {
+        Ok(ocr::Scanner::new(data)
+            .and_then(|mut scanner| scanner.recognize(page))
+            .unwrap_or_default())
+    } else {
+        Ok(text)
+    }
+}
+
 #[derive(Serialize)]
 pub(crate) struct Project {
     pub(crate) id: String,

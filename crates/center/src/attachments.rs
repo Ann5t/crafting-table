@@ -1,20 +1,43 @@
 use std::io::{Read, Seek};
 
 use image::ImageFormat;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::{
     auth,
     error::{Problem, Result},
+    jobs::Artifact,
     library,
-    storage::Blob,
-    validate::{MAX_INPUT, decode},
+    storage::{Blob, StagedBlob, Store, write_transaction},
+    validate::{MAX_INPUT, decode, identifier},
 };
+
+pub(crate) mod reader;
+
+const MAX_PREVIEW: usize = 128 * 1024;
 
 pub(crate) struct Attachment<'a> {
     pub name: &'a str,
     pub bytes: Vec<u8>,
     pub convert_pages: bool,
+    pub original: Option<OriginalImage<'a>>,
+}
+
+pub(crate) struct OriginalImage<'a> {
+    sha: &'a str,
+    bytes: u64,
+}
+
+impl OriginalImage<'_> {
+    pub(crate) fn register(&self, db: &Connection, id: &str, preview_sha: &str) -> Result<()> {
+        db.execute(
+            "INSERT INTO job_image_previews(job,preview_sha,original_sha,original_bytes)
+             VALUES(?1,?2,?3,?4)",
+            params![id, preview_sha, self.sha, self.bytes as i64],
+        )?;
+        Ok(())
+    }
 }
 
 pub(crate) fn image_mime(blob: &mut Blob) -> Result<Option<&'static str>> {
@@ -28,13 +51,17 @@ pub(crate) fn image_mime(blob: &mut Blob) -> Result<Option<&'static str>> {
         }
         Blob::Legacy(bytes) => &bytes[..bytes.len().min(header.len())],
     };
-    Ok(match image::guess_format(bytes) {
+    Ok(image_mime_from_bytes(bytes))
+}
+
+pub(crate) fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    match image::guess_format(bytes) {
         Ok(ImageFormat::Jpeg) => Some("image/jpeg"),
         Ok(ImageFormat::Png) => Some("image/png"),
         Ok(ImageFormat::Gif) => Some("image/gif"),
         Ok(ImageFormat::WebP) => Some("image/webp"),
         _ => None,
-    })
+    }
 }
 
 pub(crate) fn image_metadata(mut blob: Blob, sha: Option<&str>) -> Result<Option<Value>> {
@@ -62,7 +89,48 @@ pub(crate) fn read<'a>(
         return Ok(None);
     };
     let name = library::filename(name)?;
-    let bytes = decode(data, MAX_INPUT)?;
+    let original = &body["attachment"]["original"];
+    let original = if original.is_null() {
+        None
+    } else {
+        let invalid = || Problem::bad("图片原图的校验信息无效。");
+        let sha = original["sha"]
+            .as_str()
+            .filter(|sha| {
+                sha.len() == 64
+                    && sha
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or_else(invalid)?;
+        let bytes = original["bytes"]
+            .as_u64()
+            .filter(|len| (1..=MAX_INPUT as u64).contains(len))
+            .ok_or_else(invalid)?;
+        Some(OriginalImage { sha, bytes })
+    };
+    let bytes = decode(
+        data,
+        if original.is_some() {
+            MAX_PREVIEW
+        } else {
+            MAX_INPUT
+        },
+    )?;
+    if let Some(original) = original {
+        if legacy_conversion
+            || image_mime_from_bytes(&bytes) != Some("image/jpeg")
+            || bytes.len() as u64 >= original.bytes
+        {
+            return Err(Problem::bad("图片缩略图或原图大小无效。"));
+        }
+        return Ok(Some(Attachment {
+            name,
+            bytes,
+            convert_pages: false,
+            original: Some(original),
+        }));
+    }
     // A caller can select a model explicitly to discuss or handle the attachment.
     let automatic = ["provider", "model", "session"]
         .iter()
@@ -85,7 +153,99 @@ pub(crate) fn read<'a>(
         name,
         bytes,
         convert_pages,
+        original: None,
     }))
+}
+
+pub(crate) fn preview(
+    store: &Store,
+    db: &Connection,
+    id: &str,
+) -> Result<Option<(String, Artifact)>> {
+    let source: Option<(String, String)> = db
+        .query_row(
+            "SELECT p.preview_sha,j.filename FROM job_image_previews p JOIN jobs j ON j.id=p.job
+             WHERE p.job=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    source
+        .map(|(sha, name)| {
+            let blob = store
+                .blob(Some(&sha), None)?
+                .ok_or_else(|| Problem::missing("未找到图片缩略图。"))?;
+            Ok((sha, Artifact::whole(blob, name, "image/jpeg")?))
+        })
+        .transpose()
+}
+
+pub(crate) fn original_size(db: &Connection, id: &str) -> Result<u64> {
+    let size = db
+        .query_row(
+            "SELECT original_bytes FROM job_image_previews WHERE job=?1",
+            [identifier(id)?],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .ok_or_else(|| Problem::missing("未找到等待原图的消息。"))?;
+    u64::try_from(size).map_err(Problem::internal)
+}
+
+pub(crate) fn finish_upload(
+    store: &Store,
+    db: &mut Connection,
+    id: &str,
+    staged: StagedBlob,
+) -> Result<()> {
+    let tx = write_transaction(db)?;
+    let (original_sha, original_bytes, saved, filename, project): (
+        String,
+        i64,
+        Option<String>,
+        String,
+        Option<String>,
+    ) = tx
+        .query_row(
+            "SELECT p.original_sha,p.original_bytes,j.input_sha,j.filename,
+                CASE WHEN c.id IS NULL THEN j.project ELSE c.project END
+         FROM job_image_previews p JOIN jobs j ON j.id=p.job
+         LEFT JOIN conversation_projects c ON c.id=j.conversation WHERE p.job=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Problem::missing("未找到等待原图的消息。"))?;
+    if original_sha != staged.sha || original_bytes != staged.length as i64 {
+        return Err(Problem::conflict("上传的原图与这条消息的校验信息不一致。"));
+    }
+    if saved.as_deref() == Some(&original_sha) {
+        return Ok(());
+    }
+    if image_mime(&mut staged.open()?)?.is_none() {
+        return Err(Problem::bad("选择的原图格式不受支持。"));
+    }
+    let sha = store.publish(staged)?;
+    tx.execute("UPDATE jobs SET input_sha=?1 WHERE id=?2", params![sha, id])?;
+    if let Some(project) = project {
+        library::chat_materials::uploaded(
+            &tx,
+            &project,
+            id,
+            (&filename, &sha, original_bytes),
+            "",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn strip_prefix<'a>(text: &'a str, prefixes: &[&str]) -> &'a str {

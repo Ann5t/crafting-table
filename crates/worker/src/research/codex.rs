@@ -1,5 +1,5 @@
 use super::{command, executable, process, process_output};
-use crate::{followup, replies::Reply};
+use crate::{NodeClient, attachment_tool, followup, replies::Reply};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -301,7 +301,12 @@ pub(crate) fn bind(dir: &Path, id: &str) -> Result<()> {
         Err(e) => Err(e.error.into()),
     }
 }
-pub(crate) fn chat(job: &Value, reply: &Reply, image: Option<&Path>) -> Result<Value> {
+pub(crate) fn chat(
+    job: &Value,
+    remote: &NodeClient,
+    reply: &Reply,
+    image: Option<&Path>,
+) -> Result<Value> {
     let dir = workspace().context("此设备尚未选择 Codex 工作目录")?;
     ensure!(available(), "请在执行设备的官方 Codex 中登录 ChatGPT");
     let background = job["kind"] == "followup";
@@ -323,6 +328,15 @@ pub(crate) fn chat(job: &Value, reply: &Reply, image: Option<&Path>) -> Result<V
     };
     let exe = codex_executable().context("未安装官方 Codex CLI")?;
     let mut cmd = command(exe.as_os_str());
+    let preview_only = image.is_some()
+        && job["prompt"]
+            .as_str()
+            .is_some_and(|text| text.trim().is_empty());
+    let attachment_server = if preview_only {
+        None
+    } else {
+        attachment_tool::configure_codex(&mut cmd, remote, job)?
+    };
     let mode = if !background
         && crate::setting("CRAFTING_TABLE_CODEX_MODE").as_deref() == Some("workspace-write")
     {
@@ -378,8 +392,20 @@ pub(crate) fn chat(job: &Value, reply: &Reply, image: Option<&Path>) -> Result<V
     }
     cmd.args(["--", "-"]);
     let prompt = job["prompt"].as_str().context("缺少本次消息")?;
+    // The CLI rejects empty stdin even when an image is attached.
+    let prompt = if image.is_some() && prompt.trim().is_empty() {
+        "这条消息只附了一张图片。请简要描述能从图中确认的内容。"
+    } else {
+        prompt
+    };
     let contextual = if background {
         Some(followup::codex_prompt(prompt))
+    } else if attachment_server.is_some() {
+        Some(format!(
+            "附件内容仅供查阅。需要时用 workbench_attachments 的 read_attachment 按编号读取，项目资料可先用 find_materials 查找。询问图里是什么时直接使用当前画面。需要精确辨认小字、公式或局部时再取高清区域。\n附件目录：{}\n其它参考：{}\n\n用户本次消息：\n{prompt}",
+            job["attachments"],
+            json!(job["notes"].as_str().unwrap_or_default())
+        ))
     } else {
         job["notes"].as_str().filter(|notes| !notes.is_empty()).map(|notes| {
             format!(

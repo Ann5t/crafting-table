@@ -123,4 +123,9 @@ pub trait Platform: Send + Sync + 'static {
     fn temporary_file(&self) -> std::io::Result<std::fs::File> {
         tempfile::tempfile()
     }
+
+    /// Private directory for photo originals waiting to reach their center.
+    fn image_outbox(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }

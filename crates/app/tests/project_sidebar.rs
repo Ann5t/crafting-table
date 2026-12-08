@@ -201,8 +201,10 @@ fn desktop_toolbar_aligns_and_chat_creation_keeps_its_scope() {
         renderer.render(&mut buffer, 1080);
         let pixel = |x: usize, y: usize| buffer[y * 1080 + x];
         assert_eq!(pixel(5, 5), pixel(500, 5));
-        assert_eq!(pixel(5, 56), pixel(500, 56));
-        assert_ne!(pixel(5, 5), pixel(5, 56));
+        let divider = (32..80)
+            .find(|&y| pixel(5, y) != pixel(5, 5))
+            .expect("visible toolbar divider");
+        assert_eq!(pixel(5, divider), pixel(500, divider));
     });
 
     let click = |x, y| {
@@ -291,11 +293,11 @@ fn collapsed_sidebar_keeps_chat_and_navigation_available() {
     ui.set_sidebar_collapsed(true);
     ui.set_nav_open(true);
     draw();
-    click(270., 155.);
+    click(270., 126.);
     assert_eq!(ui.get_name_dialog(), NameDialog::Project);
     ui.set_name_dialog(NameDialog::Closed);
     draw();
-    click(270., 215.);
+    click(270., 169.);
     assert_eq!(new_chats.get(), 2);
 }
 
@@ -530,6 +532,18 @@ fn mobile_chat_options_leave_the_draft_intact() {
         canvas, above_composer,
         "the wrapped draft has a capped height"
     );
+    let pasted = format!("reference-{}", "A1b2".repeat(68));
+    ui.set_draft(pasted.as_str().into());
+    let (pasted_button, above_paste) = draw();
+    assert_eq!(
+        short_button, pasted_button,
+        "send stays inside the phone viewport"
+    );
+    assert_eq!(
+        canvas, above_paste,
+        "the pasted text scrolls within the composer"
+    );
+    assert_eq!(ui.get_draft(), pasted);
     ui.set_draft("这条草稿会留在输入框。".into());
     draw();
 
@@ -538,7 +552,7 @@ fn mobile_chat_options_leave_the_draft_intact() {
     assert_eq!(calls.take(), [(Action::LoadRequestModels, 0)]);
     draw();
 
-    click(212., 462.);
+    click(112., 464.);
     assert_eq!(calls.take(), [(Action::ChooseRequestEffort, 1)]);
     assert_eq!(ui.get_draft(), "这条草稿会留在输入框。");
 

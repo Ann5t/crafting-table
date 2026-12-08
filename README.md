@@ -2,16 +2,16 @@
 
 在 Windows 和 Android 上使用同一个工作台。对话、资料和任务由你自己的服务器同步，普通任务优先在云端执行。
 
-## 下载 0.3.0
+## 下载
 
 | 平台 | 安装包 |
 |---|---|
-| Windows | [x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/Crafting-Table-Setup-0.3.0-windows-x64.exe) |
-| Android 10 及以上 | [ARM64 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/Crafting-Table-0.3.0-android-arm64.apk) |
-| Linux 云服务器 | [x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-x86_64-unknown-linux-gnu.tar.gz) · [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) |
-| 树莓派（64 位系统） | [ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) · [接入为独立执行端](packaging/linux/INSTALL.md#独立执行端) |
+| Windows | [0.3.1 x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.1/Crafting-Table-Setup-0.3.1-windows-x64.exe) |
+| Android 10 及以上 | [0.3.1 ARM64 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.1/Crafting-Table-0.3.1-android-arm64.apk) |
+| Linux 云服务器 | [0.3.0 x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-x86_64-unknown-linux-gnu.tar.gz) · [0.3.0 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) |
+| 树莓派（64 位系统） | [0.3.0 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/crafting-table-0.3.0-aarch64-unknown-linux-gnu.tar.gz) · [接入为独立执行端](packaging/linux/INSTALL.md#独立执行端) |
 
-[0.3.0 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.0) · [SHA-256 校验清单](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/SHA256SUMS.txt)
+[0.3.1 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.1) · [客户端 SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.1/SHA256SUMS.txt) · [服务包 SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.0/SHA256SUMS.txt)
 
 ## 从零部署
 

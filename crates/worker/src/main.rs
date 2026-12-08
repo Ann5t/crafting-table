@@ -1,8 +1,10 @@
+mod attachment_tool;
 mod followup;
 mod model;
 mod net;
 mod nexus;
 mod pdf;
+mod photo;
 mod replies;
 mod research;
 mod transport;
@@ -155,6 +157,7 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
         "claim",
         &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true,"live_replies":true,
             "chat_images":true,"conversation_followup":true,"model_effort":true,"literal_chat":true,
+            "attachment_reads":true,
             "wait_for_job":wait_for_job}),
     )?;
     if job.is_null() {
@@ -194,8 +197,10 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
                 };
                 let image = transport::download_input(remote, dir, identity, &job["image"])
                     .context("原图未能传到执行端，图片仍保存在对话里。")?;
-                model::chat(&job, remote, &reply, image.as_ref().map(|file| file.path()))
-                    .map(|receipt| (receipt, None))
+                let original = image.as_ref().map(|file| file.path());
+                let smaller = original.and_then(|path| photo::for_model(&job, path, dir));
+                let input = smaller.as_ref().map(|file| file.path()).or(original);
+                model::chat(&job, remote, &reply, input).map(|receipt| (receipt, None))
             })(),
             Some("research") => (|| {
                 let input =
@@ -247,6 +252,7 @@ const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        [op, ticket] if op == "attachment-mcp" => return attachment_tool::serve(Path::new(ticket)),
         [op] if op == "--capabilities" => {
             println!("{}", serde_json::to_string(&capabilities())?);
             return Ok(());

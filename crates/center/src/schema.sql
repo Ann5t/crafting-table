@@ -15,6 +15,9 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS pending ON jobs(target,status,created);
 CREATE INDEX IF NOT EXISTS history ON jobs(conversation,created);
 CREATE INDEX IF NOT EXISTS project_history_lookup ON jobs(project,created DESC,id DESC) WHERE status='done';
+CREATE TABLE IF NOT EXISTS job_image_previews (
+    job TEXT PRIMARY KEY, preview_sha TEXT NOT NULL, original_sha TEXT NOT NULL, original_bytes INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS conversation_archives (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS conversation_projects (id TEXT PRIMARY KEY, project TEXT);
 CREATE TABLE IF NOT EXISTS assistant_pauses (conversation TEXT PRIMARY KEY, created REAL NOT NULL);

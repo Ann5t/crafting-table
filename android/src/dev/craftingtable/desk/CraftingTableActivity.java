@@ -174,6 +174,10 @@ public final class CraftingTableActivity extends NativeActivity {
         return getCacheDir().getAbsolutePath();
     }
 
+    public String filesPath() {
+        return getFilesDir().getAbsolutePath();
+    }
+
     public boolean openBrowser(String address) {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address)));

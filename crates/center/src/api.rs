@@ -23,6 +23,7 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 
 use crate::{
+    attachments,
     auth::{self, Device},
     cloud_codex, dot,
     error::{Problem, Result},
@@ -116,6 +117,11 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         )
         .route("/api/artifacts/{job}/{name}", get(artifact))
         .route("/api/jobs/{job}/attachment", get(job_attachment))
+        .route(
+            "/api/jobs/{job}/attachment/content",
+            put(upload_attachment)
+                .layer(middleware::from_fn_with_state(app.clone(), limit_uploads)),
+        )
         .route("/api/jobs/{job}/attachment-text", get(job_attachment_text))
         .route("/api/previews/{job}/{source}/{page}", get(media_preview))
         .route(
@@ -529,7 +535,7 @@ async fn upload_content(
             Ok(upload)
         })
         .await?;
-    let staged = stage_original(&app.store, &headers, body).await?;
+    let staged = stage_original(&app.store, &headers, body, MAX_MATERIAL).await?;
     let result = app
         .store
         .run(move |store, db| upload.commit(store, db, staged))
@@ -538,23 +544,25 @@ async fn upload_content(
     Ok(Json(result))
 }
 
-async fn stage_original(store: &Store, headers: &HeaderMap, body: Body) -> Result<StagedBlob> {
+async fn stage_original(
+    store: &Store,
+    headers: &HeaderMap,
+    body: Body,
+    limit: u64,
+) -> Result<StagedBlob> {
     let length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    if length.is_some_and(|length| length > MAX_MATERIAL) {
+    if length.is_some_and(|length| length > limit) {
         return Err(Problem::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "原件大小超出限制。",
         ));
     }
-    let staged = tokio::time::timeout(
-        Duration::from_secs(300),
-        store.stage_stream(body, MAX_MATERIAL),
-    )
-    .await
-    .map_err(|_| Problem::new(StatusCode::REQUEST_TIMEOUT, "原件传输超时，请重试。"))??;
+    let staged = tokio::time::timeout(Duration::from_secs(300), store.stage_stream(body, limit))
+        .await
+        .map_err(|_| Problem::new(StatusCode::REQUEST_TIMEOUT, "原件传输超时，请重试。"))??;
     if length.is_some_and(|length| length != staged.length) {
         return Err(Problem::bad("原件传输不完整，请重试。"));
     }
@@ -591,6 +599,26 @@ async fn job_attachment(State(app): State<App>, Path(job): Path<String>) -> Resu
     download(artifact).await
 }
 
+async fn upload_attachment(
+    State(app): State<App>,
+    Path(job): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<StatusCode> {
+    let job = identifier(&job)?;
+    let pending = job.clone();
+    let size = app
+        .store
+        .run(move |_, db| attachments::original_size(db, &pending))
+        .await?;
+    let staged = stage_original(&app.store, &headers, body, size).await?;
+    app.store
+        .run(move |store, db| attachments::finish_upload(store, db, &job, staged))
+        .await?;
+    app.store.dot_changed().notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn job_attachment_text(
     State(app): State<App>,
     Path(job): Path<String>,
@@ -623,7 +651,17 @@ async fn media_preview(
     let artifact = app
         .store
         .run(move |store, db| match source.as_str() {
-            "attachment" => jobs::attachment(store, db, &job),
+            "attachment" => {
+                if !query.thumbnail
+                    && let Ok(original) = jobs::attachment(store, db, &job)
+                {
+                    return Ok(original);
+                }
+                match attachments::preview(store, db, &job)? {
+                    Some((_, preview)) => Ok(preview),
+                    None => jobs::attachment(store, db, &job),
+                }
+            }
             _ => jobs::artifact(store, db, &job, format!("page-{page:04}.png")),
         })
         .await?;
@@ -757,7 +795,13 @@ async fn material_tool(
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
     app.store
-        .run(move |store, db| library::tool(store, db, &device, &body))
+        .run(move |store, db| {
+            if body["tool"] == "read_attachment" {
+                attachments::reader::tool(store, db, &device, &body)
+            } else {
+                library::tool(store, db, &device, &body)
+            }
+        })
         .await
         .map(Json)
 }
@@ -807,7 +851,7 @@ async fn node_output(
     {
         return Ok(Json(json!({"ignored":true})));
     }
-    let blob = stage_original(&app.store, &headers, body).await?;
+    let blob = stage_original(&app.store, &headers, body, MAX_MATERIAL).await?;
     app.store
         .run(move |store, db| jobs::stage_output(store, db, &device, &id, &lease, blob))
         .await

@@ -192,6 +192,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     {
         ui.set_platform_font_family("Noto Sans CJK SC".into());
         ui.set_use_window_insets(true);
+        ui.global::<crate::Theme>().set_mobile(true);
     }
     let (send, commands) = mpsc::sync_channel(1);
     let (report, events) = mpsc::sync_channel(1);
@@ -292,6 +293,21 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     });
     #[cfg(not(target_os = "android"))]
     watch_desktop_events(&ui, session.clone(), timer.clone());
+    ui.on_open_message_link({
+        let weak = ui.as_weak();
+        let platform = codex_platform.clone();
+        move |url| {
+            if let (Some(ui), Some(url)) = (weak.upgrade(), safe_source_url(url.as_str())) {
+                if cfg!(target_os = "android") {
+                    if let Err(error) = platform.open_browser(url) {
+                        notice(&ui, &error, true);
+                    }
+                } else {
+                    ui.invoke_show_web_source(url.into());
+                }
+            }
+        }
+    });
     let weak = ui.as_weak();
     let owner = session.clone();
     let deadline = timer.clone();
@@ -871,6 +887,24 @@ impl Session {
                     return;
                 };
                 command
+            }
+            Action::CiteMaterial => {
+                if self.state.supports("structured_references")
+                    && let Some(material) = self.state.materials.iter().find(|material| {
+                        material.id == id
+                            && material.project == self.project
+                            && material.status == "active"
+                    })
+                {
+                    let input = ReferenceInput {
+                        kind: String::from("material"),
+                        id: material.id.clone(),
+                        revision: Some(material.revision),
+                        excerpt: String::new(),
+                    };
+                    self.add_draft_reference(ui, input, material.name.clone());
+                }
+                return;
             }
             Action::RenameMaterial | Action::TrashMaterial | Action::RestoreMaterial => {
                 let Some(file) = self
@@ -1710,23 +1744,22 @@ impl Session {
             .map(|entry| entry.id)
             .filter(|provider| self.provider_ready(provider))
             .filter_map(|provider| {
-                let active = chosen == provider;
-                let current = if active { override_model.as_str() } else { "" };
+                let overridden = chosen == provider;
+                let current = if overridden {
+                    override_model.as_str()
+                } else {
+                    ""
+                };
                 let choices = self.request_models(provider, current);
                 if choices.is_empty() {
                     return None;
                 }
                 let saved = self.state.models.get(provider);
-                let default = if saved.is_empty() {
-                    "默认模型"
-                } else {
-                    self.model_label(provider, saved)
-                };
                 Some(ModelGroup {
                     id: provider.into(),
                     label: provider_name(provider).into(),
-                    active,
-                    selected: if active {
+                    active: connection == provider,
+                    selected: if overridden {
                         choices.iter().position(|id| id == current).unwrap_or(0) as i32
                     } else {
                         -1
@@ -1734,14 +1767,13 @@ impl Session {
                     models: rows(
                         choices
                             .iter()
-                            .map(|id| {
-                                if id.is_empty() && !saved.is_empty() {
-                                    format!("{default}（默认）").into()
-                                } else if id.is_empty() {
-                                    default.into()
-                                } else {
-                                    self.model_label(provider, id).into()
+                            .map(|id| match (id.is_empty(), saved.is_empty()) {
+                                (true, true) => "默认模型".into(),
+                                (true, false) => {
+                                    format!("默认模型 · {}", self.model_label(provider, saved))
+                                        .into()
                                 }
+                                (false, _) => self.model_label(provider, id).into(),
                             })
                             .collect(),
                     ),
@@ -1758,7 +1790,7 @@ impl Session {
         let current = ui.get_request_effort();
         let first = stored.map_or_else(
             || "跟随设置".to_owned(),
-            |value| format!("跟随设置 · {}", effort_name(value)),
+            |value| format!("设置 · {}", effort_name(value)),
         );
         ui.set_request_effort_labels(if efforts.is_empty() && stored.is_none() {
             rows(Vec::new())
@@ -2457,26 +2489,7 @@ impl Session {
                 revision: hit.revision,
                 excerpt: excerpt.to_owned(),
             };
-            if self
-                .draft_references
-                .iter()
-                .any(|reference| reference.input == input)
-            {
-                ui.set_pane(Pane::Conversation);
-                return;
-            }
-            if self.draft_references.len() >= MAX_REFERENCES {
-                notice(ui, "每次最多随任务发送 8 条引用。", true);
-                return;
-            }
-            self.draft_references.push(DraftReference {
-                input,
-                title: hit.title.clone(),
-            });
-            self.pending_submission = None;
-            self.render_draft_references(ui);
-            ui.set_pane(Pane::Conversation);
-            notice(ui, "引用已添加，提交时会一并发送。", false);
+            self.add_draft_reference(ui, input, hit.title.clone());
             return;
         }
         let project = hit
@@ -2513,6 +2526,26 @@ impl Session {
         self.edit_draft(ui, &combined);
         ui.set_pane(Pane::Conversation);
         notice(ui, "引用已放入当前对话输入框。", false);
+    }
+
+    fn add_draft_reference(&mut self, ui: &MainWindow, input: ReferenceInput, title: String) {
+        if self
+            .draft_references
+            .iter()
+            .any(|reference| reference.input == input)
+        {
+            ui.set_pane(Pane::Conversation);
+            return;
+        }
+        if self.draft_references.len() >= MAX_REFERENCES {
+            notice(ui, "每次最多随任务发送 8 条引用。", true);
+            return;
+        }
+        self.draft_references.push(DraftReference { input, title });
+        self.pending_submission = None;
+        self.render_draft_references(ui);
+        ui.set_pane(Pane::Conversation);
+        notice(ui, "已添加引用。", false);
     }
 
     fn render_draft_references(&self, ui: &MainWindow) {

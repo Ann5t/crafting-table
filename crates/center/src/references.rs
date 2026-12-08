@@ -111,7 +111,9 @@ pub(crate) fn capture(db: &Connection, job: &str, input: &Value) -> Result<()> {
         }
         .optional()?
         .ok_or_else(|| Problem::missing("要引用的记录或资料版本已不可用。"))?;
-        let excerpt = if entry["excerpt"].is_null() {
+        let excerpt = if kind == "material" && entry["excerpt"].as_str() == Some("") {
+            String::new()
+        } else if entry["excerpt"].is_null() {
             let text = source.contents.trim();
             let text = if text.is_empty() { &source.title } else { text };
             text.chars().take(MAX_EXCERPT).collect()
@@ -317,6 +319,8 @@ pub(crate) fn append_prompt(prompt: &mut String, references: &[Reference]) {
         if let Some(url) = &reference.url {
             let _ = write!(prompt, "\n{url}");
         }
-        let _ = write!(prompt, "\n{}", reference.excerpt);
+        if !reference.excerpt.is_empty() {
+            let _ = write!(prompt, "\n{}", reference.excerpt);
+        }
     }
 }

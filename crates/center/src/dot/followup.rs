@@ -109,9 +109,8 @@ pub(crate) fn set_paused(db: &mut Connection, conversation: &str, body: &Value) 
     Ok(json!({"id":id,"paused":paused}))
 }
 
-fn could_change(prompt: &str, answer: &str) -> bool {
-    let latest = prompt.to_ascii_lowercase();
-    let substantive = latest.chars().count() >= 8;
+fn could_change(prompt: &str) -> bool {
+    let prompt = prompt.to_ascii_lowercase();
     if [
         "不用跟进",
         "不用再跟进",
@@ -129,53 +128,142 @@ fn could_change(prompt: &str, answer: &str) -> bool {
         "don't follow up",
     ]
     .iter()
-    .any(|end| latest.contains(end))
+    .any(|end| prompt.contains(end))
     {
         return false;
     }
-    let answer = answer.to_ascii_lowercase();
-    [
-        "什么时候",
-        "还没",
-        "有没有",
-        "接下来",
-        "截止",
-        "开放",
-        "公布",
-        "哪家",
-        "发布",
-        "库存",
-        "现货",
+
+    let instruction = prompt
+        .split(['：', ':', '“', '「'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let instruction = instruction
+        .strip_prefix("请")
+        .unwrap_or(instruction)
+        .trim_start();
+    let instruction = instruction
+        .strip_prefix("帮我")
+        .unwrap_or(instruction)
+        .trim_start();
+    let instruction = instruction.strip_prefix("please ").unwrap_or(instruction);
+    if [
+        "跟进",
+        "留意",
+        "有变化告诉我",
+        "有更新提醒我",
+        "有消息告诉我",
+        "到时提醒我",
+        "到时候提醒我",
+        "follow up",
+        "keep me posted",
+        "let me know when",
+    ]
+    .iter()
+    .any(|ask| instruction.starts_with(ask))
+    {
+        return true;
+    }
+    if [
+        "翻译",
+        "润色",
+        "改写",
+        "校对",
+        "写一",
+        "写点",
+        "直接写",
+        "生成一",
+        "编一",
+        "translate ",
+        "rewrite ",
+        "proofread ",
+        "write a ",
+    ]
+    .iter()
+    .any(|action| instruction.starts_with(action))
+        || (instruction.starts_with('把')
+            && ["译成", "译为", "翻译", "润色", "改写", "校对"]
+                .iter()
+                .any(|action| instruction.contains(action)))
+    {
+        return false;
+    }
+
+    // Only a user's unresolved question about something that can change starts a review.
+    // Assistant answers frequently contain these words in examples or generated prose.
+    let changing_fact = [
         "价格",
-        "活动",
         "优惠",
         "报价",
-        "报名",
-        "等待",
-        "后续",
+        "折扣",
+        "库存",
+        "现货",
+        "到货",
+        "开售",
         "上市",
-        "预算",
-        "划算",
-        "查到",
-        "有变化",
+        "发布",
+        "公布",
+        "公告",
+        "准信",
+        "档期",
+        "报名",
+        "名额",
+        "截止",
+        "开放",
+        "到期",
         "price",
         "discount",
         "in stock",
         "availability",
         "deadline",
-        "announcement",
-        "waiting for",
+        "announc",
         "release date",
-        "not yet confirmed",
     ]
     .iter()
-    .any(|cue| latest.contains(cue) || (substantive && answer.contains(cue)))
+    .any(|fact| prompt.contains(fact));
+    changing_fact
+        && [
+            "什么时候",
+            "何时",
+            "哪家",
+            "哪里",
+            "有没有",
+            "是否",
+            "多少",
+            "还剩",
+            "还会有变化",
+            "还会变",
+            "会不会变",
+            "有吗",
+            "了吗",
+            "还没",
+            "还在",
+            "还未",
+            "尚未",
+            "待定",
+            "待确认",
+            "想确认",
+            "请确认",
+            "再拍板",
+            "再决定",
+            "才决定",
+            "等门店",
+            "等通知",
+            "等结果",
+            "等消息",
+            "等报价",
+            "waiting for",
+            "not yet confirmed",
+            "still deciding",
+        ]
+        .iter()
+        .any(|cue| prompt.contains(cue))
 }
 
 pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
     let origin = db
         .query_row(
-            "SELECT j.conversation,j.provider,j.model,substr(j.prompt,1,1600),substr(j.message,1,2600)
+            "SELECT j.conversation,j.provider,j.model,substr(j.prompt,1,1600)
              FROM jobs j WHERE j.id=?1 AND j.kind='chat' AND j.status='done'
                AND NOT EXISTS (
                  SELECT 1 FROM conversation_archives WHERE id=j.conversation)
@@ -191,17 +279,14 @@ pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((conversation, provider, model, prompt, answer)) = origin else {
+    let Some((conversation, provider, model, prompt)) = origin else {
         return Ok(());
     };
-    if !matches!(provider.as_str(), "deepseek" | "minimax" | "codex")
-        || !could_change(&prompt, &answer)
-    {
+    if !matches!(provider.as_str(), "deepseek" | "minimax" | "codex") || !could_change(&prompt) {
         return Ok(());
     }
     let mut turns = select(
@@ -355,4 +440,35 @@ pub(crate) fn finish(db: &Connection, id: &str, body: &Value, clock: f64) -> Res
         params![id, clock],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::could_change;
+
+    #[test]
+    fn schedules_unresolved_changes_instead_of_static_requests() {
+        for (prompt, expected) in [
+            (
+                "我还在比较两台样机的价格，晚点等门店给准信再决定。你觉得先等等好吗？",
+                true,
+            ),
+            (
+                "两台样机我都相中了，店员说傍晚才给我个准信，我拿到纸条再拍板。你说我现在怎么安排？",
+                true,
+            ),
+            ("这次活动什么时候公布报名价格？", true),
+            ("这本书的翻译版什么时候上市？", true),
+            ("帮我跟进这件事，有消息告诉我。", true),
+            ("Please keep me posted about this.", true),
+            ("把以下文案译成英文：库存、价格和优惠以订单为准。", false),
+            ("请直接写一段描写荷花等待开放的文字。", false),
+            ("写一个店员说「报价还没出来？」的场景。", false),
+            ("帮我用优惠两个字编一句押韵的话可以吗？", false),
+            ("I already bought it, no need to follow the price.", false),
+            ("我已经买到了，不用再查优惠。", false),
+        ] {
+            assert_eq!(could_change(prompt), expected, "{prompt}");
+        }
+    }
 }

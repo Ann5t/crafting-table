@@ -32,12 +32,13 @@ struct AndroidPlatform {
     vm: JavaVM,
     activity: Global<JObject<'static>>,
     cache_dir: PathBuf,
+    files_dir: PathBuf,
 }
 
 impl AndroidPlatform {
     fn new(app: &AndroidApp) -> jni::errors::Result<Self> {
         let vm = JavaVM::singleton()?;
-        let (activity, cache_dir) =
+        let (activity, cache_dir, files_dir) =
             vm.attach_current_thread_for_scope(|env| -> jni::errors::Result<_> {
                 // The activity reference is valid while `app` lives. Clone it so
                 // the shared app's background thread owns its reference.
@@ -53,12 +54,26 @@ impl AndroidPlatform {
                     )?
                     .l()?;
                 let cache = env.cast_local::<JString>(cache)?.try_to_string(env)?;
-                Ok((env.new_global_ref(activity)?, PathBuf::from(cache)))
+                let files = env
+                    .call_method(
+                        activity,
+                        jni_str!("filesPath"),
+                        jni_sig!(() -> java.lang.String),
+                        &[],
+                    )?
+                    .l()?;
+                let files = env.cast_local::<JString>(files)?.try_to_string(env)?;
+                Ok((
+                    env.new_global_ref(activity)?,
+                    PathBuf::from(cache),
+                    PathBuf::from(files),
+                ))
             })?;
         Ok(Self {
             vm,
             activity,
             cache_dir,
+            files_dir,
         })
     }
 
@@ -227,6 +242,10 @@ impl Platform for AndroidPlatform {
 
     fn temporary_file(&self) -> io::Result<File> {
         tempfile::tempfile_in(&self.cache_dir)
+    }
+
+    fn image_outbox(&self) -> Option<PathBuf> {
+        Some(self.files_dir.join("image-uploads"))
     }
 }
 

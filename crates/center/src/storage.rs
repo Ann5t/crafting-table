@@ -285,6 +285,7 @@ impl Store {
             "SELECT EXISTS(SELECT 1 FROM materials WHERE sha=?1 AND status<>'purged'
             UNION ALL SELECT 1 FROM material_versions WHERE sha=?1
             UNION ALL SELECT 1 FROM jobs WHERE input_sha=?1 OR result_sha256=?1
+            UNION ALL SELECT 1 FROM job_image_previews WHERE preview_sha=?1
             UNION ALL SELECT 1 FROM staged_job_outputs WHERE sha=?1)",
             [sha],
             |row| row.get::<_, bool>(0),
@@ -383,6 +384,10 @@ pub(crate) struct StagedBlob {
 }
 
 impl StagedBlob {
+    pub(crate) fn open(&self) -> Result<Blob> {
+        Ok(Blob::Disk(File::open(self.file.path())?))
+    }
+
     pub(crate) fn read_small(&self, limit: u64) -> Result<Option<Vec<u8>>> {
         if self.length > limit {
             return Ok(None);

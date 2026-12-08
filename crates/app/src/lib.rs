@@ -6,6 +6,7 @@ mod desktop;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod dictation;
 mod drafts;
+mod image_upload;
 mod media;
 #[path = "../../../shared/model_providers.rs"]
 mod model_providers;
@@ -13,6 +14,7 @@ mod model_providers;
 mod notifications;
 mod platform;
 mod replies;
+mod rich_chat;
 mod session;
 mod view;
 mod worker;

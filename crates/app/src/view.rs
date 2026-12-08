@@ -4,6 +4,7 @@ use crate::api::{
     Source, State,
 };
 use crate::model_providers::{self, COMPATIBLE_API, PROVIDERS, Route};
+use crate::rich_chat;
 use crate::{
     ActivityItem, CitationItem, DeviceItem, DocumentItem, Entry, MainWindow, PageFile, SearchItem,
     SourceItem, TimelineItem, VersionItem,
@@ -40,10 +41,9 @@ pub(crate) fn render(
     conversation: &str,
     local_client: Option<&str>,
 ) {
-    let media: HashMap<_, _> = ui
+    let previous: HashMap<_, _> = ui
         .get_turns()
         .iter()
-        .filter(|row| row.thumbnail_requested || row.page_files.row_count() > 0)
         .map(|row| (row.id.clone(), row))
         .collect();
     let project = state
@@ -187,7 +187,8 @@ pub(crate) fn render(
             .iter()
             .map(|job| {
                 let mut row = turn(state, job, project_id, &available);
-                if let Some(saved) = media.get(&row.id) {
+                let saved = previous.get(&row.id);
+                if let Some(saved) = saved {
                     if row.media == saved.media && saved.thumbnail_requested {
                         row.thumbnail_requested = true;
                         row.thumbnail = saved.thumbnail.clone();
@@ -196,7 +197,26 @@ pub(crate) fn render(
                     if row.page_files.row_count() == saved.page_files.row_count() {
                         row.page_files = saved.page_files.clone();
                     }
+                    if matches!(job.status.as_str(), "queued" | "running") {
+                        row.live_reply = saved.live_reply.clone();
+                        row.live_blocks = saved.live_blocks.clone();
+                        row.thinking = saved.thinking;
+                        row.reasoning_preview = saved.reasoning_preview.clone();
+                    }
                 }
+                row.prompt_blocks =
+                    if let Some(saved) = saved.filter(|saved| saved.prompt == row.prompt) {
+                        saved.prompt_blocks.clone()
+                    } else {
+                        rich_chat::render(row.prompt.as_str(), None)
+                    };
+                row.result_blocks = match saved {
+                    Some(saved) if saved.result == row.result => saved.result_blocks.clone(),
+                    Some(saved) if saved.live_reply == row.result => saved.live_blocks.clone(),
+                    _ => {
+                        rich_chat::render(row.result.as_str(), saved.map(|turn| &turn.live_blocks))
+                    }
+                };
                 row
             })
             .collect(),
@@ -812,6 +832,7 @@ fn turn(
             .unwrap_or("")
             .into(),
         attachment: attachment.unwrap_or("").into(),
+        attachment_pending: job.attachment_pending,
         attachment_excerpt: if media == MediaKind::Document {
             job.attachment_excerpt.as_str().into()
         } else {
@@ -819,7 +840,7 @@ fn turn(
         },
         media,
         media_pages: 1,
-        save_attachment: attachment.is_some() && can_save("attachment"),
+        save_attachment: attachment.is_some() && !job.attachment_pending && can_save("attachment"),
         save_reply: job.kind == "chat"
             && job.status == "done"
             && job
