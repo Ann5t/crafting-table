@@ -259,8 +259,9 @@ component WorkspaceDivider inherits Rule {
 
 component WorkspaceBar inherits VerticalLayout {
     in property <length> inset: Theme.page-inset;
+    in property <length> bar-height: 56px;
     in property <bool> centered;
-    height: max(56px, 2.05rem) + Theme.divider-width;
+    height: max(root.bar-height, 2.05rem) + Theme.divider-width;
     spacing: 0px;
     HorizontalLayout {
         height: root.height - Theme.divider-width;
@@ -292,6 +293,7 @@ component SidebarSectionHeader inherits Rectangle {
         Detail {
             text: root.title;
             color: root.title-color;
+            font-size: root.touch-target ? 1rem * Theme.body-text-scale : max(12px, 0.9rem);
             font-weight: 600;
             horizontal-stretch: 1;
             overflow: elide;
@@ -360,8 +362,8 @@ component Sidebar inherits Rectangle {
         height: max(0px, root.height - self.y);
         padding-left: root.inset;
         padding-right: root.inset;
-        padding-top: Theme.inset;
-        padding-bottom: Theme.inset;
+        padding-top: root.desktop ? Theme.inset : Theme.gap;
+        padding-bottom: root.desktop ? Theme.inset : Theme.gap;
         spacing: Theme.gap;
         if root.connected && root.collapsed : ActionButton {
             label: "新建独立对话";
@@ -370,40 +372,47 @@ component Sidebar inherits Rectangle {
             pressed => { root.action(Action.new-chat, "", 0); }
             Tooltip { text: @markdown("新建独立对话"); }
         }
-        if root.connected && root.history-available : ActionButton {
-            label: "搜索";
-            icon-path: root.collapsed ? Icons.search : "";
-            leading-icon: root.collapsed ? "" : Icons.search;
-            accessible-label: "搜索工作记录";
-            align-left: !root.collapsed;
-            side-padding: Theme.gap;
-            selected: root.search-open;
-            enabled: !root.busy;
-            touch-target: !root.wide;
-            pressed => { root.open-search(); }
-            Tooltip { text: @markdown("搜索工作记录"); }
-        }
-        if root.connected && root.dot-available : ActionButton {
-            label: Theme.assistant-name + (root.dot-unread ? " · 新消息" : "");
-            leading-icon: root.collapsed ? "" : Icons.dot;
-            icon-path: root.collapsed ? Icons.dot : "";
-            align-left: !root.collapsed;
-            side-padding: Theme.gap;
-            list-row: !root.collapsed;
-            tonal: root.dot-unread;
-            selected: root.dot-selected;
-            enabled: !root.busy;
-            touch-target: !root.wide;
-            pressed => { root.action(Action.open-assistant, "", 0); }
-            if root.collapsed && root.dot-unread : Rectangle {
-                x: parent.width - 11px;
-                y: 7px;
-                width: 6px;
-                height: 6px;
-                border-radius: 3px;
-                background: Theme.success;
+        if root.connected && (root.history-available || root.dot-available) : GridLayout {
+            spacing: root.desktop ? Theme.gap : Theme.tight-gap;
+            if root.history-available : ActionButton {
+                row: 0;
+                col: 0;
+                label: "搜索";
+                icon-path: root.collapsed ? Icons.search : "";
+                leading-icon: root.collapsed ? "" : Icons.search;
+                accessible-label: "搜索工作记录";
+                align-left: !root.collapsed;
+                side-padding: Theme.gap;
+                selected: root.search-open;
+                enabled: !root.busy;
+                touch-target: !root.wide;
+                pressed => { root.open-search(); }
+                Tooltip { text: @markdown("搜索工作记录"); }
             }
-            Tooltip { text: @markdown("助手"); }
+            if root.dot-available : ActionButton {
+                row: root.desktop && root.history-available ? 1 : 0;
+                col: !root.desktop && root.history-available ? 1 : 0;
+                label: Theme.assistant-name + (root.dot-unread ? " · 新消息" : "");
+                leading-icon: root.collapsed ? "" : Icons.dot;
+                icon-path: root.collapsed ? Icons.dot : "";
+                align-left: !root.collapsed;
+                side-padding: Theme.gap;
+                list-row: !root.collapsed;
+                tonal: root.dot-unread;
+                selected: root.dot-selected;
+                enabled: !root.busy;
+                touch-target: !root.wide;
+                pressed => { root.action(Action.open-assistant, "", 0); }
+                if root.collapsed && root.dot-unread : Rectangle {
+                    x: parent.width - 11px;
+                    y: 7px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.success;
+                }
+                Tooltip { text: @markdown("助手"); }
+            }
         }
         if root.connected && !root.collapsed : WorkspaceDivider {}
         if root.collapsed : Rectangle { vertical-stretch: 1; }
@@ -683,10 +692,10 @@ component TurnCard inherits VerticalLayout {
         Rectangle {
             background: Theme.selected;
             border-radius: Theme.panel-radius;
-            max-width: 610px;
+            max-width: root.compact ? min(610px, max(0px, root.width - 30px)) : 610px;
             VerticalLayout {
                 alignment: start;
-                padding: Theme.inset;
+                padding: root.compact ? 10px : Theme.inset;
                 Body { text: root.turn.prompt; compact: root.compact; }
             }
         }
@@ -850,6 +859,257 @@ component TurnCard inherits VerticalLayout {
         }
     }
 }
+component ConversationMenu inherits MenuButton {
+    in property <bool> busy;
+    in property <bool> archive-available;
+    in property <bool> archived;
+    in property <bool> move-available;
+    in property <bool> project-chat-available;
+    in property <string> followup-status;
+    in property <bool> followup-paused;
+    callback archive;
+    callback move-chat;
+    callback project-chat;
+    callback toggle-followup;
+
+    label: "对话菜单";
+    icon-path: Icons.more;
+    hint: @markdown("对话菜单");
+
+    if root.project-chat-available : ActionButton {
+        label: "项目内新对话";
+        leading-icon: Icons.add;
+        align-left: true;
+        touch-target: root.touch-target;
+        enabled: !root.busy;
+        pressed => { root.menu-open = false; root.project-chat(); }
+    }
+    if root.archive-available : ActionButton {
+        label: root.archived ? "恢复对话" : "归档对话";
+        leading-icon: Icons.archive;
+        align-left: true;
+        touch-target: root.touch-target;
+        enabled: !root.busy;
+        pressed => { root.menu-open = false; root.archive(); }
+    }
+    if root.move-available : ActionButton {
+        label: "移动对话";
+        leading-icon: Icons.folder;
+        align-left: true;
+        touch-target: root.touch-target;
+        enabled: !root.busy;
+        pressed => { root.menu-open = false; root.move-chat(); }
+    }
+    if root.followup-status != "" : VerticalLayout {
+        spacing: Theme.tight-gap;
+        Rule {}
+        ActionButton {
+            label: root.followup-paused ? "恢复跟进" : "暂停跟进";
+            leading-icon: Icons.dot;
+            align-left: true;
+            touch-target: root.touch-target;
+            enabled: !root.busy;
+            pressed => { root.menu-open = false; root.toggle-followup(); }
+        }
+        HorizontalLayout {
+            padding-left: Theme.inset;
+            padding-right: Theme.inset;
+            padding-bottom: Theme.gap;
+            Detail {
+                text: root.followup-status;
+                font-size: 1rem;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component ConversationOptions inherits ScrollView {
+    in property <bool> compact;
+    in property <bool> keyboard-open;
+    in property <bool> busy;
+    in-out property <int> target;
+    in property <int> provider-choice;
+    in-out property <bool> manage;
+    in property <bool> allow-manage;
+    in property <[string]> targets;
+    in property <[ModelGroup]> model-groups;
+    in property <bool> default-model-available;
+    in property <string> default-model;
+    in property <string> model-status;
+    in property <[string]> effort-labels;
+    in property <string> effort-status;
+    in property <int> effort-choice;
+    in property <bool> codex-choice;
+    in-out property <string> codex-session;
+    property <bool> resume-open;
+    property <bool> model-chooser-open;
+    property <string> expanded-provider;
+    property <bool> all-provider-models;
+    callback action(Action, string, int);
+
+    min-height: 0px;
+    preferred-height: form.preferred-height;
+    content-width: self.visible-width;
+    content-height: form.preferred-height;
+    horizontal-scrollbar-policy: always-off;
+    changed provider-choice => { root.resume-open = false; }
+
+    form := VerticalLayout {
+        width: root.visible-width;
+        height: self.preferred-height;
+        spacing: Theme.gap;
+        GridLayout {
+            spacing: Theme.gap;
+            VerticalLayout {
+                row: 0;
+                col: 0;
+                spacing: Theme.tight-gap;
+                FieldLabel { text: "执行位置"; }
+                ComboBox {
+                    model: root.targets;
+                    current-index <=> root.target;
+                    accessible-label: "执行位置";
+                    enabled: !root.busy;
+                    touch-target: root.compact;
+                    prefer-above: true;
+                }
+            }
+            VerticalLayout {
+                row: root.compact ? 1 : 0;
+                col: root.compact ? 0 : 1;
+                spacing: Theme.tight-gap;
+                FieldLabel { text: "模型"; }
+                ActionButton {
+                    label: root.default-model;
+                    label-size: 1rem * (root.compact ? Theme.touch-label-scale : Theme.body-text-scale);
+                    trailing-icon: Icons.chevron-down;
+                    framed: true;
+                    align-left: true;
+                    horizontal-stretch: 1;
+                    accessible-label: "选择本次模型 " + root.default-model;
+                    accessible-expandable: true;
+                    accessible-expanded: root.model-chooser-open;
+                    enabled: !root.busy;
+                    touch-target: root.compact;
+                    selected: root.model-chooser-open;
+                    pressed => { root.model-chooser-open = !root.model-chooser-open; }
+                }
+            }
+        }
+        if root.model-chooser-open : VerticalLayout {
+            spacing: Theme.tight-gap;
+            if root.default-model-available : ActionButton {
+                label: "跟随默认模型";
+                align-left: true;
+                framed: false;
+                selected: root.provider-choice == 0;
+                touch-target: root.compact;
+                enabled: !root.busy;
+                pressed => {
+                    root.action(Action.choose-request-provider, "", 0);
+                    root.model-chooser-open = false;
+                }
+            }
+            for group in root.model-groups : VerticalLayout {
+                spacing: Theme.tight-gap;
+                ActionButton {
+                    label: group.label;
+                    align-left: true;
+                    leading-icon: Icons.chevron-down;
+                    touch-target: root.compact;
+                    enabled: !root.busy;
+                    selected: group.active;
+                    accessible-expandable: true;
+                    accessible-expanded: root.expanded-provider == group.id;
+                    pressed => {
+                        root.expanded-provider = root.expanded-provider == group.id ? "" : group.id;
+                        root.all-provider-models = false;
+                    }
+                }
+                if root.expanded-provider == group.id : ChoiceGrid {
+                    choices: group.models;
+                    selected-index: group.selected;
+                    touch-target: root.compact;
+                    enabled: !root.busy;
+                    limit: root.all-provider-models ? group.models.length : max(6, group.selected + 1);
+                    selected(index) => {
+                        root.action(Action.choose-request-model, group.id, index);
+                        root.model-chooser-open = false;
+                    }
+                }
+                if root.expanded-provider == group.id && group.models.length > max(6, group.selected + 1) : HorizontalLayout {
+                    alignment: start;
+                    ActionButton {
+                        label: root.all-provider-models ? "收起列表" : "全部模型";
+                        framed: false;
+                        touch-target: root.compact;
+                        pressed => { root.all-provider-models = !root.all-provider-models; }
+                    }
+                }
+            }
+        }
+        if !root.model-chooser-open : VerticalLayout {
+            spacing: Theme.tight-gap;
+            FieldLabel { text: "思考强度"; }
+            if root.effort-labels.length == 0 : Detail {
+                text: root.effort-status;
+                wrap: word-wrap;
+            }
+            if root.effort-labels.length > 0 : ChoiceGrid {
+                choices: root.effort-labels;
+                selected-index: root.effort-choice;
+                touch-target: root.compact;
+                enabled: !root.busy;
+                selected(index) => { root.action(Action.choose-request-effort, "", index); }
+            }
+        }
+        if root.model-status != "" : Detail { text: root.model-status; wrap: word-wrap; }
+        if root.codex-choice : HorizontalLayout {
+            alignment: start;
+            ActionButton {
+                label: root.codex-session != "" ? "接续已有会话 · 已设置" : "接续已有 Codex 会话";
+                accessible-label: "接续已有 Codex 会话";
+                enabled: !root.busy;
+                touch-target: root.compact;
+                selected: root.resume-open;
+                accessible-expandable: true;
+                accessible-expanded: root.resume-open;
+                pressed => { root.resume-open = !root.resume-open; }
+            }
+            if root.resume-open && root.codex-session != "" : ActionButton {
+                label: "取消接续";
+                enabled: !root.busy;
+                touch-target: root.compact;
+                pressed => { root.codex-session = ""; root.resume-open = false; }
+            }
+        }
+        if root.codex-choice && root.resume-open : LineEdit {
+            text <=> root.codex-session;
+            enabled: !root.busy;
+            touch-target: root.compact;
+            placeholder-text: "粘贴会话 UUID";
+            accessible-label: "要接续的 Codex 会话 UUID";
+            property <length> viewport-height: root.visible-height;
+            function show-focused-field() {
+                if root.keyboard-open && self.has-focus {
+                    root.content-y = min(-self.y,
+                        max(self.viewport-height - self.y - self.height, root.content-y));
+                }
+            }
+            changed viewport-height => { self.show-focused-field(); }
+            changed has-focus => { self.show-focused-field(); }
+        }
+        if root.allow-manage : CheckBox {
+            text: "允许此任务整理项目资料";
+            enabled: !root.busy;
+            checked <=> root.manage;
+            touch-target: root.compact;
+        }
+    }
+}
+
 component Composer inherits Surface {
     in-out property <string> draft;
     in property <string> placeholder: "写消息";
@@ -875,6 +1135,8 @@ component Composer inherits Surface {
     in property <string> effort-status;
     in property <bool> busy;
     in property <bool> compact;
+    in property <bool> mobile;
+    in property <length> page-width;
     in property <bool> keyboard-open;
     in property <bool> desktop-shortcuts;
     in property <bool> ime-composing;
@@ -888,10 +1150,19 @@ component Composer inherits Surface {
     property <bool> can-send: !root.busy && !root.dictating && (root.draft != "" || (root.file-messages && root.attachment != ""));
     property <bool> custom-dispatch: root.target > 0 || root.provider-choice > 0 || root.custom-effort ||
         root.codex-session != "" || root.manage;
-    property <bool> resume-open;
-    property <bool> model-chooser-open;
-    property <string> expanded-provider;
-    property <bool> all-provider-models;
+    property <bool> dictation-details: root.dictation-available &&
+        (root.dictation-status != "" || root.dictation-stage != DictationStage.idle);
+    property <bool> editor-focused;
+    property <length> mobile-font: 1rem * Theme.touch-text-scale;
+    property <length> mobile-padding: Theme.tight-gap;
+    property <length> mobile-tools: root.attachments-available ? 2 * Theme.touch-height : Theme.touch-height;
+    property <length> mobile-text-width: max(0px, root.page-width - 2 * root.mobile-padding);
+    property <bool> mobile-multiline: root.mobile && root.draft != "" &&
+        short-draft.preferred-height > reference-line.preferred-height + 1px;
+    property <length> mobile-draft-limit: (root.keyboard-open ? 2 : 3) *
+        reference-line.preferred-height + 2 * Theme.gap;
+    property <length> mobile-draft-height: (wide-draft.preferred-height + 2 * Theme.gap).clamp(
+        Theme.touch-height, max(Theme.touch-height, root.mobile-draft-limit));
     in property <length> options-height-limit;
     in-out property <bool> options;
     property <bool> can-load-models: root.options && !root.busy;
@@ -902,29 +1173,49 @@ component Composer inherits Surface {
     callback dictation-download;
     callback dictation-cancel;
     background: root.file-hovered ? Theme.selected : Theme.surface;
-    border-color: root.file-hovered || message.has-focus ? Theme.focus : Theme.line;
+    border-color: root.file-hovered || root.editor-focused ? Theme.focus : Theme.line;
+    border-radius: root.mobile ? 22px : Theme.panel-radius;
+    height: contents.preferred-height;
     vertical-stretch: 0;
 
     changed can-load-models => {
         if root.can-load-models { root.action(Action.load-request-models, "", 0); }
     }
-    changed options => {
-        if !root.options {
-            root.resume-open = false;
-            root.model-chooser-open = false;
+    // The measurements use the page width so draft growth cannot resize the tool buttons.
+    Rectangle {
+        width: 0px;
+        height: 0px;
+        reference-line := Text {
+            visible: false;
+            text: "文";
+            font-size: root.mobile-font;
+        }
+        short-draft := Text {
+            visible: false;
+            text: root.draft;
+            font-size: root.mobile-font;
+            width: max(1px, root.mobile-text-width - root.mobile-tools - Theme.touch-height - 2 * Theme.tight-gap);
+            wrap: word-wrap;
+        }
+        wide-draft := Text {
+            visible: false;
+            text: root.draft;
+            font-size: root.mobile-font;
+            width: max(1px, root.mobile-text-width - 2 * Theme.gap);
+            wrap: word-wrap;
         }
     }
-    changed provider-choice => { root.resume-open = false; }
 
-    VerticalLayout {
+    contents := VerticalLayout {
         alignment: start;
-        padding: Theme.inset;
-        spacing: Theme.gap;
-        message := TextEdit {
+        padding: root.mobile ? root.mobile-padding : Theme.inset;
+        spacing: root.mobile ? Theme.tight-gap : Theme.gap;
+        if !root.mobile : TextEdit {
             text <=> root.draft;
             borderless: true;
             inset: root.compact ? Theme.gap : (Theme.control-height - Theme.icon-size) / 2;
             enabled: !root.busy;
+            changed has-focus => { root.editor-focused = self.has-focus; }
             placeholder-text: root.file-hovered ? "放开添加附件" : root.placeholder;
             accessible-label: "消息";
             edited(text) => { root.draft-edited(text); }
@@ -948,13 +1239,15 @@ component Composer inherits Surface {
             }
             wrap: word-wrap;
             font-size: 1rem * (root.compact ? Theme.touch-text-scale : Theme.body-text-scale);
+            min-width: 0px;
             min-height: max(Theme.touch-height, 2.8rem);
-            preferred-height: root.keyboard-open || (root.compact && root.options) ?
-                self.min-height : max(self.min-height, root.compact ? 64px : 56px);
+            preferred-height: root.compact && root.options ? self.min-height : max(self.min-height, root.compact ? 64px : 56px);
             max-height: 100px;
+            vertical-stretch: 0;
         }
         if root.draft-status != "" && !root.keyboard-open : Detail {
             text: root.draft-status;
+            wrap: word-wrap;
             overflow: elide;
         }
         if root.attachment != "" : Surface {
@@ -1009,171 +1302,36 @@ component Composer inherits Surface {
                 }
             }
         }
-        if root.options : Surface {
+        if !root.mobile && root.options : Surface {
             background: Theme.canvas;
             border-width: 0px;
-            height: min(root.options-height-limit, task-options.preferred-height + 2 * Theme.gap);
-            options-scroll := ScrollView {
+            height: min(root.options-height-limit, inline-options.preferred-height + 2 * Theme.gap);
+            inline-options := ConversationOptions {
                 x: Theme.gap;
                 y: Theme.gap;
-                width: parent.width - 2 * Theme.gap;
+                width: max(1px, parent.width - 2 * Theme.gap);
                 height: max(1px, parent.height - 2 * Theme.gap);
-                horizontal-scrollbar-policy: always-off;
-                content-width: self.visible-width;
-                task-options := VerticalLayout {
-                    width: options-scroll.visible-width;
-                    spacing: Theme.gap;
-                    GridLayout {
-                        spacing: Theme.gap;
-                        VerticalLayout {
-                            row: 0;
-                            col: 0;
-                            spacing: Theme.tight-gap;
-                            FieldLabel { text: "执行位置"; }
-                            ComboBox {
-                                model: root.targets;
-                                current-index <=> root.target;
-                                accessible-label: "执行位置";
-                                enabled: !root.busy;
-                                touch-target: root.compact;
-                                prefer-above: true;
-                            }
-                        }
-                        VerticalLayout {
-                            row: root.compact ? 1 : 0;
-                            col: root.compact ? 0 : 1;
-                            spacing: Theme.tight-gap;
-                            FieldLabel { text: "模型"; }
-                            ActionButton {
-                                label: root.default-model;
-                                label-size: 1rem * Theme.body-text-scale;
-                                trailing-icon: Icons.chevron-down;
-                                framed: true;
-                                align-left: true;
-                                horizontal-stretch: 1;
-                                accessible-label: "选择本次模型 " + root.default-model;
-                                accessible-expandable: true;
-                                accessible-expanded: root.model-chooser-open;
-                                enabled: !root.busy;
-                                touch-target: root.compact;
-                                selected: root.model-chooser-open;
-                                pressed => { root.model-chooser-open = !root.model-chooser-open; }
-                            }
-                        }
-                    }
-                    if root.model-chooser-open : VerticalLayout {
-                        spacing: Theme.tight-gap;
-                        if root.default-model-available : ActionButton {
-                            label: "跟随默认模型";
-                            align-left: true;
-                            framed: false;
-                            selected: root.provider-choice == 0;
-                            touch-target: root.compact;
-                            enabled: !root.busy;
-                            pressed => {
-                                root.action(Action.choose-request-provider, "", 0);
-                                root.model-chooser-open = false;
-                            }
-                        }
-                        for group in root.model-groups : VerticalLayout {
-                            spacing: Theme.tight-gap;
-                            ActionButton {
-                                label: group.label;
-                                align-left: true;
-                                leading-icon: Icons.chevron-down;
-                                touch-target: root.compact;
-                                enabled: !root.busy;
-                                selected: group.active;
-                                accessible-expandable: true;
-                                accessible-expanded: root.expanded-provider == group.id;
-                                pressed => {
-                                    root.expanded-provider = root.expanded-provider == group.id ? "" : group.id;
-                                    root.all-provider-models = false;
-                                }
-                            }
-                            if root.expanded-provider == group.id : ChoiceGrid {
-                                choices: group.models;
-                                selected-index: group.selected;
-                                touch-target: root.compact;
-                                enabled: !root.busy;
-                                limit: root.all-provider-models ? group.models.length : max(6, group.selected + 1);
-                                selected(index) => {
-                                    root.action(Action.choose-request-model, group.id, index);
-                                    root.model-chooser-open = false;
-                                }
-                            }
-                            if root.expanded-provider == group.id && group.models.length > max(6, group.selected + 1) : HorizontalLayout {
-                                alignment: start;
-                                ActionButton {
-                                    label: root.all-provider-models ? "收起列表" : "全部模型";
-                                    framed: false;
-                                    touch-target: root.compact;
-                                    pressed => { root.all-provider-models = !root.all-provider-models; }
-                                }
-                            }
-                        }
-                    }
-                    if !root.model-chooser-open : VerticalLayout {
-                        spacing: Theme.tight-gap;
-                        FieldLabel { text: "思考强度"; }
-                        if root.effort-labels.length == 0 : Detail {
-                            text: root.effort-status;
-                            wrap: word-wrap;
-                        }
-                        if root.effort-labels.length > 0 : ChoiceGrid {
-                            choices: root.effort-labels;
-                            selected-index: root.effort-choice;
-                            touch-target: root.compact;
-                            enabled: !root.busy;
-                            selected(index) => { root.action(Action.choose-request-effort, "", index); }
-                        }
-                    }
-                    if root.model-status != "" : Detail { text: root.model-status; wrap: word-wrap; }
-                    if root.codex-choice : HorizontalLayout {
-                        alignment: start;
-                        ActionButton {
-                            label: root.codex-session != "" ? "接续已有会话 · 已设置" : "接续已有 Codex 会话";
-                            accessible-label: "接续已有 Codex 会话";
-                            enabled: !root.busy;
-                            touch-target: root.compact;
-                            selected: root.resume-open;
-                            accessible-expandable: true;
-                            accessible-expanded: root.resume-open;
-                            pressed => { root.resume-open = !root.resume-open; }
-                        }
-                        if root.resume-open && root.codex-session != "" : ActionButton {
-                            label: "取消接续";
-                            enabled: !root.busy;
-                            touch-target: root.compact;
-                            pressed => { root.codex-session = ""; root.resume-open = false; }
-                        }
-                    }
-                    if root.codex-choice && root.resume-open : LineEdit {
-                        text <=> root.codex-session;
-                        enabled: !root.busy;
-                        touch-target: root.compact;
-                        placeholder-text: "粘贴会话 UUID";
-                        accessible-label: "要接续的 Codex 会话 UUID";
-                        property <length> viewport-height: options-scroll.visible-height;
-                        function show-focused-field() {
-                            if root.keyboard-open && self.has-focus {
-                                options-scroll.content-y = min(-self.y,
-                                    max(self.viewport-height - self.y - self.height, options-scroll.content-y));
-                            }
-                        }
-                        changed viewport-height => { self.show-focused-field(); }
-                        changed has-focus => { self.show-focused-field(); }
-                    }
-                    if root.allow-manage : CheckBox {
-                        text: "允许此任务整理项目资料";
-                        enabled: !root.busy;
-                        checked <=> root.manage;
-                        touch-target: root.compact;
-                    }
-                }
+                compact: root.compact;
+                keyboard-open: root.keyboard-open;
+                busy: root.busy;
+                target <=> root.target;
+                provider-choice: root.provider-choice;
+                manage <=> root.manage;
+                allow-manage: root.allow-manage;
+                targets: root.targets;
+                model-groups: root.model-groups;
+                default-model-available: root.default-model-available;
+                default-model: root.default-model;
+                model-status: root.model-status;
+                effort-labels: root.effort-labels;
+                effort-status: root.effort-status;
+                effort-choice: root.effort-choice;
+                codex-choice: root.codex-choice;
+                codex-session <=> root.codex-session;
+                action(op, id, arg) => { root.action(op, id, arg); }
             }
         }
-        if root.dictation-available && (root.dictation-status != "" || root.dictation-stage != DictationStage.idle) : HorizontalLayout {
+        if root.dictation-details : HorizontalLayout {
             spacing: Theme.gap;
             cross-axis-alignment: center;
             Detail {
@@ -1197,7 +1355,7 @@ component Composer inherits Surface {
                 Tooltip { text: @markdown("取消语音输入"); }
             }
         }
-        HorizontalLayout {
+        if !root.mobile : HorizontalLayout {
             spacing: Theme.tight-gap;
             if root.attachments-available : ActionButton {
                 label: root.compact ? "附件" : "添加附件";
@@ -1251,6 +1409,65 @@ component Composer inherits Surface {
                 Tooltip {
                     text: root.desktop-shortcuts ? @markdown("Enter 发送 · Shift+Enter 换行") : @markdown("发送");
                 }
+            }
+        }
+        if root.mobile : Rectangle {
+            height: Theme.touch-height + (root.mobile-multiline ? root.mobile-draft-height : 0px);
+            vertical-stretch: 0;
+            TextEdit {
+                x: root.mobile-multiline ? 0px : root.mobile-tools;
+                y: 0px;
+                width: root.mobile-multiline ? parent.width : max(1px, parent.width - self.x - Theme.touch-height);
+                height: root.mobile-multiline ? root.mobile-draft-height : Theme.touch-height;
+                text <=> root.draft;
+                borderless: true;
+                inset: root.mobile-multiline ? Theme.gap : Theme.tight-gap;
+                center-when-short: !root.mobile-multiline;
+                enabled: !root.busy && !root.options;
+                placeholder-text: root.file-hovered ? "放开添加附件" : root.placeholder;
+                accessible-label: "消息";
+                font-size: root.mobile-font;
+                changed has-focus => { root.editor-focused = self.has-focus; }
+                edited(text) => { root.draft-edited(text); }
+            }
+            if root.attachments-available : ActionButton {
+                x: 0px;
+                y: parent.height - self.height;
+                width: Theme.touch-height;
+                height: Theme.touch-height;
+                label: "添加附件";
+                icon-path: Icons.paperclip;
+                icon-disc: 34px;
+                touch-target: true;
+                enabled: !root.busy;
+                pressed => { root.action(Action.attach, "", 0); }
+            }
+            ActionButton {
+                x: root.mobile-tools - Theme.touch-height;
+                y: parent.height - self.height;
+                width: Theme.touch-height;
+                height: Theme.touch-height;
+                label: "执行位置、模型与思考强度";
+                icon-path: Icons.sliders;
+                icon-disc: 34px;
+                touch-target: true;
+                selected: root.options || root.custom-dispatch;
+                accessible-expandable: true;
+                accessible-expanded: root.options;
+                pressed => { root.options = !root.options; }
+            }
+            ActionButton {
+                x: parent.width - self.width;
+                y: parent.height - self.height;
+                width: Theme.touch-height;
+                height: Theme.touch-height;
+                label: "发送消息";
+                icon-path: Icons.send;
+                icon-disc: 34px;
+                touch-target: true;
+                primary: true;
+                enabled: root.can-send;
+                pressed => { root.action(Action.submit, "", 0); }
             }
         }
     }
@@ -1464,7 +1681,8 @@ export component MainWindow inherits Window {
     in property <MediaKind> preview-kind;
     in property <bool> file-hovered;
     in property <bool> ime-composing;
-    out property <bool> can-drop-attachment: root.showing-composer && root.attachments-available && !root.busy;
+    out property <bool> can-drop-attachment: root.showing-composer && root.attachments-available &&
+        !root.busy && !(root.use-window-insets && root.composer-options-open);
     in property <string> focused-notice;
     in property <string> focused-timeline-event;
     property <bool> dot-open: root.dot-conversation != "" && root.selected-thread == root.dot-conversation;
@@ -1498,6 +1716,10 @@ export component MainWindow inherits Window {
         (root.projects.length > 0 || root.selected-project != "");
     property <bool> has-conversation-actions: !root.dot-open && root.focused-job == "" &&
         (root.history-available || root.can-assign-conversation);
+    property <bool> phone-chat: root.use-window-insets && root.connected && !root.settings-open &&
+        !root.showing-navigation && root.pane == Pane.conversation;
+    property <bool> can-followup: root.followup-status != "" && !root.history-archived && root.focused-job == "";
+    property <bool> can-jump-to-latest: !root.follow-latest && root.focused-job == "" && root.turns.length > 0;
     property <bool> chat-actions-open;
     property <bool> composer-options-open;
     property <bool> about-open;
@@ -1554,6 +1776,11 @@ export component MainWindow inherits Window {
         root.rename-client = client;
         root.item-name = device.label;
         root.name-dialog = NameDialog.device;
+    }
+
+    function move-current-conversation() {
+        root.assign-choice = 0;
+        root.pane = Pane.assign;
     }
 
     function close-options() {
@@ -1651,6 +1878,7 @@ export component MainWindow inherits Window {
         VerticalLayout {
             WorkspaceBar {
                 inset: root.compact ? Theme.inset : Theme.page-inset;
+                bar-height: root.use-window-insets ? Theme.touch-height : 56px;
                 if root.compact && !root.connected : Brand {}
                 if root.compact && root.connected && !root.settings-open : ActionButton {
                     label: root.nav-open ? "返回" : "工作区";
@@ -1661,15 +1889,16 @@ export component MainWindow inherits Window {
                 }
                 if !root.compact || root.connected : SectionTitle {
                     text: root.settings-open ? "设置" : root.showing-navigation ? "项目和对话" :
-                        root.pane == Pane.search ? "搜索" :
-                        root.dot-open ? Theme.assistant-name : root.project-name;
+                        root.pane == Pane.search ? "搜索" : root.dot-open ? Theme.assistant-name :
+                        root.phone-chat && root.conversation-name != "" ? root.conversation-name : root.project-name;
                     horizontal-stretch: 1;
                     overflow: elide;
                 }
                 if root.connected && !root.settings-open && !root.showing-navigation && root.pane == Pane.conversation && root.selected-project != "" : ActionButton {
                     label: "资料";
                     accessible-label: "项目资料";
-                    leading-icon: Icons.file;
+                    icon-path: root.phone-chat ? Icons.file : "";
+                    leading-icon: root.phone-chat ? "" : Icons.file;
                     framed: false;
                     touch-target: root.compact;
                     side-padding: root.compact ? 6px : 12px;
@@ -1684,7 +1913,23 @@ export component MainWindow inherits Window {
                     side-padding: root.compact ? 6px : 12px;
                     pressed => { root.pane = Pane.conversation; }
                 }
-                if root.showing-project : ActionButton {
+                if root.phone-chat && ((root.turns.length > 0 && root.has-conversation-actions) ||
+                    root.showing-project || root.can-followup) : ConversationMenu {
+                    touch-target: true;
+                    busy: root.busy;
+                    menu-open <=> root.chat-actions-open;
+                    archive-available: root.turns.length > 0 && root.has-conversation-actions && root.history-available;
+                    archived: root.selected-thread-archived;
+                    move-available: root.turns.length > 0 && root.has-conversation-actions && root.can-assign-conversation;
+                    project-chat-available: root.showing-project;
+                    followup-status: root.can-followup ? root.followup-status : "";
+                    followup-paused: root.followup-paused;
+                    archive => { root.action(Action.archive-conversation, root.selected-thread, root.selected-thread-archived ? 0 : 1); }
+                    move-chat => { root.move-current-conversation(); }
+                    project-chat => { root.action(Action.new-chat, root.selected-project, 0); }
+                    toggle-followup => { root.action(Action.set-followup, root.selected-thread, root.followup-paused ? 0 : 1); }
+                }
+                if root.showing-project && !root.phone-chat : ActionButton {
                     label: root.compact ? "新对话" : "项目内新对话";
                     accessible-label: "项目内新对话";
                     leading-icon: root.compact ? "" : Icons.add;
@@ -2148,7 +2393,8 @@ export component MainWindow inherits Window {
                 }
                 if root.pane == Pane.conversation : HorizontalLayout {
                     VerticalLayout {
-                        if root.turns.length > 0 && !root.keyboard-open && (!root.dot-open || root.focused-job != "") : HorizontalLayout {
+                        if root.turns.length > 0 && !root.keyboard-open &&
+                            (root.focused-job != "" || (!root.phone-chat && !root.dot-open)) : HorizontalLayout {
                             alignment: center;
                             padding-left: root.chat-inset;
                             padding-right: root.chat-inset;
@@ -2160,6 +2406,7 @@ export component MainWindow inherits Window {
                                 cross-axis-alignment: center;
                                 SectionTitle {
                                     text: root.conversation-name;
+                                    visible: !root.phone-chat;
                                     horizontal-stretch: 1;
                                     overflow: elide;
                                 }
@@ -2169,89 +2416,86 @@ export component MainWindow inherits Window {
                                     touch-target: root.compact;
                                     pressed => { root.action(Action.show-full-chat, "", 0); }
                                 }
-                                if root.has-conversation-actions : MenuButton {
-                                    label: "对话选项";
-                                    icon-path: Icons.more;
+                                if root.has-conversation-actions : ConversationMenu {
                                     touch-target: root.compact;
-                                    hint: @markdown("对话选项");
+                                    busy: root.busy;
                                     menu-open <=> root.chat-actions-open;
-                                    if root.history-available : ActionButton {
-                                        label: root.selected-thread-archived ? "恢复对话" : "归档对话";
-                                        leading-icon: Icons.archive;
-                                        align-left: true;
-                                        touch-target: root.compact;
-                                        enabled: !root.busy;
-                                        pressed => {
-                                            root.chat-actions-open = false;
-                                            root.action(Action.archive-conversation, root.selected-thread, root.selected-thread-archived ? 0 : 1);
-                                        }
-                                    }
-                                    if root.can-assign-conversation : ActionButton {
-                                        label: "移动对话";
-                                        leading-icon: Icons.folder;
-                                        align-left: true;
-                                        touch-target: root.compact;
-                                        enabled: !root.busy;
-                                        pressed => {
-                                            root.chat-actions-open = false;
-                                            root.assign-choice = 0;
-                                            root.pane = Pane.assign;
-                                        }
-                                    }
+                                    archive-available: root.history-available;
+                                    archived: root.selected-thread-archived;
+                                    move-available: root.can-assign-conversation;
+                                    archive => { root.action(Action.archive-conversation, root.selected-thread, root.selected-thread-archived ? 0 : 1); }
+                                    move-chat => { root.move-current-conversation(); }
                                 }
                             }
                         }
-                        timeline := ScrollView {
-                            horizontal-scrollbar-policy: always-off;
+                        Rectangle {
                             vertical-stretch: 1;
                             min-height: root.keyboard-open ? 0px : 50px;
-                            property <length> bottom: min(0px, self.visible-height - self.content-height);
-                            property <bool> following: root.follow-latest;
-                            function restore-position() {
-                                self.content-y = self.following ? self.bottom : max(self.bottom, min(0px, root.conversation-offset));
-                            }
-                            init => { self.restore-position(); }
-                            changed bottom => { self.restore-position(); }
-                            changed following => { if self.following { self.restore-position(); } }
-                            changed content-y => {
-                                // Keep the stored position when this viewport is being created without a layout.
-                                if !self.following && self.bottom < 0px {
-                                    root.conversation-offset = self.content-y;
+                            timeline := ScrollView {
+                                horizontal-scrollbar-policy: always-off;
+                                width: parent.width;
+                                height: parent.height;
+                                property <length> bottom: min(0px, self.visible-height - self.content-height);
+                                property <bool> following: root.follow-latest;
+                                function restore-position() {
+                                    self.content-y = self.following ? self.bottom : max(self.bottom, min(0px, root.conversation-offset));
                                 }
-                            }
-                            scrolled => {
-                                root.conversation-offset = self.content-y;
-                                root.follow-latest = self.content-y <= self.bottom + 2px;
-                            }
-                            HorizontalLayout {
-                                alignment: center;
-                                padding-left: root.chat-inset;
-                                padding-right: root.chat-inset;
-                                padding-top: root.chat-inset;
-                                padding-bottom: root.chat-inset;
-                                VerticalLayout {
-                                    alignment: start;
-                                    width: min(root.chat-page-width, max(0px, timeline.visible-width - 2 * root.chat-inset));
-                                    spacing: Theme.page-inset;
-                                    if root.turns.length == 0 : VerticalLayout {
-                                        spacing: Theme.gap;
-                                        if !root.dot-open : Title {
-                                            text: root.history-archived && root.selected-thread == "" ? "暂无归档对话" :
-                                                root.conversation-name != "" ? root.conversation-name :
-                                                root.selected-project != "" ? "项目内新对话" : "新对话";
-                                            wrap: word-wrap;
+                                init => { self.restore-position(); }
+                                changed bottom => { self.restore-position(); }
+                                changed following => { if self.following { self.restore-position(); } }
+                                changed content-y => {
+                                    // Keep the stored position when this viewport is being created without a layout.
+                                    if !self.following && self.bottom < 0px {
+                                        root.conversation-offset = self.content-y;
+                                    }
+                                }
+                                scrolled => {
+                                    root.conversation-offset = self.content-y;
+                                    root.follow-latest = self.content-y <= self.bottom + 2px;
+                                }
+                                HorizontalLayout {
+                                    alignment: center;
+                                    padding-left: root.chat-inset;
+                                    padding-right: root.chat-inset;
+                                    padding-top: root.chat-inset;
+                                    padding-bottom: root.chat-inset;
+                                    VerticalLayout {
+                                        alignment: start;
+                                        width: min(root.chat-page-width, max(0px, timeline.visible-width - 2 * root.chat-inset));
+                                        spacing: root.use-window-insets ? Theme.dialog-inset : Theme.page-inset;
+                                        if root.turns.length == 0 &&
+                                            (!root.phone-chat || (root.history-archived && root.selected-thread == "")) : VerticalLayout {
+                                            spacing: Theme.gap;
+                                            if !root.dot-open : Title {
+                                                text: root.history-archived && root.selected-thread == "" ? "暂无归档对话" :
+                                                    root.conversation-name != "" ? root.conversation-name :
+                                                    root.selected-project != "" ? "项目内新对话" : "新对话";
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        for record in root.turns : TurnCard {
+                                            turn: record;
+                                            busy: root.busy;
+                                            compact: root.compact;
+                                            action(op, id, arg) => { root.action(op, id, arg); }
                                         }
                                     }
-                                    for record in root.turns : TurnCard {
-                                        turn: record;
-                                        busy: root.busy;
-                                        compact: root.compact;
-                                        action(op, id, arg) => { root.action(op, id, arg); }
-                                    }
                                 }
                             }
+                            if root.phone-chat && root.can-jump-to-latest && parent.height >= Theme.touch-height : ActionButton {
+                                x: parent.width - self.width - root.chat-inset;
+                                y: parent.height - self.height;
+                                width: Theme.touch-height;
+                                height: Theme.touch-height;
+                                label: "回到最新";
+                                icon-path: Icons.chevron-down;
+                                icon-disc: 36px;
+                                framed: true;
+                                touch-target: true;
+                                pressed => { root.follow-latest = true; }
+                            }
                         }
-                        if !root.follow-latest && root.focused-job == "" && root.turns.length > 0 : HorizontalLayout {
+                        if !root.phone-chat && root.can-jump-to-latest : HorizontalLayout {
                             alignment: center;
                             ActionButton {
                                 label: "回到最新";
@@ -2260,8 +2504,7 @@ export component MainWindow inherits Window {
                                 pressed => { root.follow-latest = true; }
                             }
                         }
-                        if root.followup-status != "" && !root.history-archived && root.focused-job == "" &&
-                            !root.keyboard-open : HorizontalLayout {
+                        if !root.phone-chat && root.can-followup && !root.keyboard-open : HorizontalLayout {
                             alignment: center;
                             padding-left: root.chat-inset;
                             padding-right: root.chat-inset;
@@ -2288,12 +2531,14 @@ export component MainWindow inherits Window {
                             vertical-stretch: 0;
                             padding-left: root.chat-inset;
                             padding-right: root.chat-inset;
-                            padding-top: Theme.gap;
-                            padding-bottom: Theme.inset;
+                            padding-top: root.use-window-insets ? Theme.tight-gap : Theme.gap;
+                            padding-bottom: root.use-window-insets ? Theme.gap : Theme.inset;
                             Composer {
                                 preferred-width: root.chat-page-width;
                                 max-width: root.chat-page-width;
                                 compact: root.compact;
+                                mobile: root.use-window-insets;
+                                page-width: root.chat-page-width;
                                 keyboard-open: root.keyboard-open;
                                 desktop-shortcuts: !root.use-window-insets;
                                 options <=> root.composer-options-open;
@@ -3022,6 +3267,57 @@ export component MainWindow inherits Window {
                     enabled: !root.busy && (root.name-dialog == NameDialog.model-key || root.item-name != "");
                     pressed => { root.confirm-name(); }
                 }
+            }
+        }
+    }
+
+    if root.use-window-insets && root.showing-composer && root.composer-options-open : Modal {
+        x: root.content-insets.left;
+        y: root.content-insets.top;
+        width: root.content-width;
+        height: root.content-height;
+        at-bottom: true;
+        panel-width: Theme.page-width;
+        panel-height: options-sheet.preferred-height;
+        dismiss => { root.composer-options-open = false; }
+        options-sheet := VerticalLayout {
+            padding: Theme.inset;
+            spacing: Theme.gap;
+            HorizontalLayout {
+                cross-axis-alignment: center;
+                SectionTitle {
+                    text: "对话选项";
+                    horizontal-stretch: 1;
+                }
+                ActionButton {
+                    label: "完成";
+                    accessible-label: "完成对话选项";
+                    touch-target: true;
+                    tonal: true;
+                    pressed => { root.composer-options-open = false; }
+                }
+            }
+            Rule {}
+            ConversationOptions {
+                vertical-stretch: 1;
+                compact: root.compact;
+                keyboard-open: root.keyboard-open;
+                busy: root.busy;
+                target <=> root.target-choice;
+                provider-choice: root.provider-choice;
+                manage <=> root.manage-files;
+                allow-manage: root.allow-manage && root.selected-project != "";
+                targets: root.target-labels;
+                model-groups: root.request-model-groups;
+                default-model-available: root.request-default-available;
+                default-model: root.request-default-model;
+                model-status: root.request-model-status;
+                effort-labels: root.request-effort-labels;
+                effort-status: root.request-effort-status;
+                effort-choice: root.request-effort-choice;
+                codex-choice: root.codex-choice;
+                codex-session <=> root.codex-session;
+                action(op, id, arg) => { root.action(op, id, arg); }
             }
         }
     }

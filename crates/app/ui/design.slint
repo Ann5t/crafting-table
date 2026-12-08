@@ -36,7 +36,8 @@ export global Theme {
     out property <length> icon-size: 20px;
     out property <float> control-height-scale: 2.1;
     out property <float> body-text-scale: 15 / 14;
-    out property <float> touch-text-scale: 17 / 14;
+    out property <float> touch-text-scale: 18 / 14;
+    out property <float> touch-label-scale: 16 / 14;
     out property <length> tight-gap: 4px;
     out property <length> gap: 8px;
     out property <length> popup-inset: 6px;
@@ -161,16 +162,17 @@ export component ActionButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <length> button-height: Theme.control-height;
     in property <length> side-padding: Theme.inset;
-    in property <length> label-size: max(14px, 1rem);
+    in property <length> label-size: max(14px, 1rem * (root.touch-target ? Theme.touch-label-scale : 1));
     in property <bool> context-menu-enabled;
     callback pressed;
     callback pointer-pressed;
     callback context-requested(length, length);
 
     border-radius: Theme.control-radius;
-    border-width: focus.has-focus || root.framed ? 1px : 0px;
+    border-width: root.icon-disc == 0px && (focus.has-focus || root.framed) ? 1px : 0px;
     border-color: focus.has-focus ? Theme.focus : !root.enabled ? Theme.line : Theme.control-line;
-    background: !root.enabled ? (root.primary ? Theme.disabled : transparent)
+    background: root.icon-disc > 0px ? transparent : root.button-fill;
+    property <color> button-fill: !root.enabled ? (root.primary ? Theme.disabled : transparent)
         : root.primary ? (root.danger
             ? (touch.pressed ? Theme.error-pressed : touch.has-hover ? Theme.error-hover : Theme.error)
             : (touch.pressed ? Theme.brand-pressed : touch.has-hover ? Theme.brand-hover : Theme.brand))
@@ -179,6 +181,7 @@ export component ActionButton inherits Rectangle {
     property <length> effective-height: max(root.button-height,
         root.touch-target ? Theme.touch-height : 0px, 1rem * Theme.control-height-scale);
     in property <length> icon-size: Theme.icon-size;
+    in property <length> icon-disc;
     property <length> icon-space: root.leading-icon != "" ? root.icon-size + Theme.gap : 0px;
     property <length> trailing-space: root.trailing-icon != "" ? root.icon-size + Theme.gap : 0px;
     property <length> label-start: root.align-left || root.icon-space == 0px ? root.side-padding :
@@ -222,6 +225,16 @@ export component ActionButton inherits Rectangle {
         y: 7px;
         border-radius: 1px;
         background: Theme.success;
+    }
+    if root.icon-disc > 0px : Rectangle {
+        width: root.icon-disc;
+        height: self.width;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: self.width / 2;
+        border-width: focus.has-focus || root.framed ? 1px : 0px;
+        border-color: root.border-color;
+        background: root.button-fill;
     }
     caption := Label {
         x: root.label-start + root.icon-space;
@@ -368,6 +381,8 @@ export component Modal inherits Rectangle {
     in property <length> panel-height;
     in property <bool> dismiss-on-backdrop: true;
     in property <bool> focus-container: true;
+    in property <bool> at-bottom;
+    property <length> panel-inset: root.at-bottom ? Theme.gap : Theme.inset;
     callback dismiss;
     callback key-pressed(KeyEvent) -> EventResult;
     background: Theme.scrim;
@@ -376,11 +391,11 @@ export component Modal inherits Rectangle {
     }
     HorizontalLayout {
         alignment: center;
-        cross-axis-alignment: center;
-        padding: Theme.inset;
+        cross-axis-alignment: root.at-bottom ? end : center;
+        padding: root.panel-inset;
         Surface {
-            width: min(root.panel-width, max(0px, root.width - 2 * Theme.inset));
-            height: min(root.panel-height, max(0px, root.height - 2 * Theme.inset));
+            width: min(root.panel-width, max(0px, root.width - 2 * root.panel-inset));
+            height: min(root.panel-height, max(0px, root.height - 2 * root.panel-inset));
             border-radius: Theme.dialog-radius;
             border-width: 0px;
             drop-shadow-color: Theme.shadow;
@@ -428,6 +443,7 @@ component InputField inherits Rectangle {
     in property <bool> multiline;
     in property <bool> secret;
     in property <bool> borderless;
+    in property <bool> center-when-short;
     in property <TextWrap> wrap: word-wrap;
     in property <length> font-size: 1rem * Theme.body-text-scale;
     out property <bool> has-focus: edit.has-focus;
@@ -466,7 +482,8 @@ component InputField inherits Rectangle {
     property <length> clear-space: !root.multiline && !root.secret && !root.read-only && root.enabled && root.has-focus && root.text != "" ?
         min(root.height, Theme.touch-height) : 0px;
     in property <length> inset: root.borderless ? Theme.tight-gap : Theme.inset;
-    property <length> top-inset: root.multiline ? root.inset : 0px;
+    property <length> top-inset: !root.multiline ? 0px : root.center-when-short ?
+        max(root.inset, (Theme.touch-height - 1.5 * root.font-size) / 2) : root.inset;
 
     ContextMenuArea {
         enabled: root.enabled;
@@ -621,7 +638,7 @@ export component ComboBox inherits Rectangle {
         cross-axis-alignment: center;
         Label {
             text: root.model[root.current-index];
-            font-size: 1rem * Theme.body-text-scale;
+            font-size: 1rem * (root.touch-target ? Theme.touch-label-scale : Theme.body-text-scale);
             color: root.enabled ? Theme.ink : Theme.disabled-ink;
             overflow: elide;
             horizontal-stretch: 1;
@@ -693,6 +710,7 @@ export component ComboBox inherits Rectangle {
                             label: value;
                             side-padding: Theme.inset + 12px;
                             button-height: root.row-height;
+                            touch-target: root.touch-target;
                             align-left: true;
                             selected: index == root.highlight;
                             pressed => { root.choose(index); }

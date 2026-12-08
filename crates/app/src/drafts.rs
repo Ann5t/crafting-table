@@ -261,9 +261,11 @@ impl Drafts {
             .cloned()
     }
 
-    pub fn status(&self) -> &'static str {
+    pub fn status(&self, errors_only: bool) -> &'static str {
         if self.failed {
             "草稿暂未保存到本机"
+        } else if errors_only {
+            ""
         } else if self.revision > self.saved {
             "正在保存草稿…"
         } else {

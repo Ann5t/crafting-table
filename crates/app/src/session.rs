@@ -661,7 +661,7 @@ impl Session {
         let status = if ui.get_draft().is_empty() || self.draft_scope.is_none() {
             ""
         } else {
-            self.drafts.status()
+            self.drafts.status(ui.get_use_window_insets())
         };
         ui.set_draft_status(status.into());
     }

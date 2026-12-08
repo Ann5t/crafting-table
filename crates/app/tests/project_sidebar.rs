@@ -460,3 +460,91 @@ fn dragging_changes_conversation_scope_and_context_menu_only_archives() {
         );
     }
 }
+
+#[test]
+fn mobile_chat_options_leave_the_draft_intact() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    window.set_size(PhysicalSize::new(360, 500));
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_attachments_available(true);
+    ui.set_request_default_model("验收模型".into());
+    ui.set_request_effort_labels(
+        Rc::new(VecModel::from(vec![
+            SharedString::from("跟随设置"),
+            SharedString::from("高"),
+        ]))
+        .into(),
+    );
+    ui.set_draft("这条草稿会留在输入框。".into());
+    ui.show().unwrap();
+
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    ui.on_action({
+        let calls = calls.clone();
+        move |action, _, index| {
+            if matches!(
+                action,
+                Action::LoadRequestModels | Action::ChooseRequestEffort | Action::Submit
+            ) {
+                calls.borrow_mut().push((action, index));
+            }
+        }
+    });
+    let draw = || {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 500];
+        ui.window().request_redraw();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 360);
+        });
+        let send_ink = (412..492)
+            .filter(|y| {
+                pixels[y * 360 + 294..y * 360 + 345]
+                    .iter()
+                    .any(|pixel| (pixel.r, pixel.g, pixel.b) == (0x2e, 0x51, 0x41))
+            })
+            .count();
+        (send_ink, pixels[330 * 360 + 20])
+    };
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    let (short_button, canvas) = draw();
+    let long_draft = "适合放入很多行的验收草稿。".repeat(14);
+    ui.set_draft(long_draft.into());
+    let (long_button, above_composer) = draw();
+    assert!((30..=34).contains(&short_button), "send is a small circle");
+    assert_eq!(
+        short_button, long_button,
+        "wrapping cannot grow the send button"
+    );
+    assert_eq!(
+        canvas, above_composer,
+        "the wrapped draft has a capped height"
+    );
+    ui.set_draft("这条草稿会留在输入框。".into());
+    draw();
+
+    click(92., 468.);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(calls.take(), [(Action::LoadRequestModels, 0)]);
+    draw();
+
+    click(212., 462.);
+    assert_eq!(calls.take(), [(Action::ChooseRequestEffort, 1)]);
+    assert_eq!(ui.get_draft(), "这条草稿会留在输入框。");
+
+    click(180., 100.);
+    draw();
+    click(320., 468.);
+    assert_eq!(calls.take(), [(Action::Submit, 0)]);
+    assert_eq!(ui.get_draft(), "这条草稿会留在输入框。");
+}
