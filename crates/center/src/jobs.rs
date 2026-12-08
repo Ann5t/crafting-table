@@ -424,6 +424,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
             "features",
             &[
                 "job_retry",
+                "stop_reply",
                 "streamed_materials",
                 "material_history",
                 "chat_material_saves",
@@ -659,6 +660,43 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     Ok(json!({"id":id}))
 }
 
+pub(crate) fn stop_reply(
+    db: &mut Connection,
+    id: &str,
+    replies: &crate::replies::Replies,
+) -> Result<bool> {
+    let tx = write_transaction(db)?;
+    let (kind, status, retried) = tx
+        .query_row(
+            "SELECT kind,status,EXISTS(SELECT 1 FROM job_retries WHERE original=?1)
+             FROM jobs WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Problem::missing("未找到这条回复。"))?;
+    if kind != "chat" {
+        return Err(Problem::bad("只能停止对话中的回复。"));
+    }
+    if retried || !matches!(status.as_str(), "queued" | "running") {
+        return Ok(status == "stopped");
+    }
+    // Stream publication validates the same lease under the write lock.
+    let partial = replies.partial_text(id);
+    tx.execute(
+        "UPDATE jobs SET status='stopped',message=?2,touched=?3 WHERE id=?1",
+        params![id, partial, now()],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
 pub(crate) fn retry(
     store: &Store,
     db: &mut Connection,
@@ -813,7 +851,8 @@ fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result
     let turns = select(
         db,
         "SELECT id,prompt,substr(message,1,12000),filename,input_sha,input_text,kind
-         FROM jobs WHERE conversation=?1 AND project IS ?2 AND status='done'
+         FROM jobs WHERE conversation=?1 AND project IS ?2
+         AND (status='done' OR (status='stopped' AND kind='chat' AND message<>''))
          AND (kind<>'dot' OR prompt<>'' OR followup_from IS NOT NULL)
          ORDER BY created DESC,id DESC LIMIT 24",
         &[&conversation, &project],
@@ -1234,6 +1273,9 @@ pub(crate) fn claim(
         response["live_replies"] = Value::Bool(true);
         response["live_reasoning"] = Value::Bool(true);
     }
+    if job.kind == "chat" && body["stop_reply"] == true {
+        response["stop_reply"] = Value::Bool(true);
+    }
     if !detail.is_null() {
         response["research"] = detail;
     }
@@ -1328,14 +1370,27 @@ pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Resul
         "UPDATE devices SET seen=?1 WHERE id=?2",
         params![clock, device.id],
     )?;
-    tx.execute("UPDATE jobs SET touched=?1 WHERE id=?2 AND target=?3 AND lease=?4 AND status='running'
+    let renewed = tx.execute("UPDATE jobs SET touched=?1 WHERE id=?2 AND target=?3 AND lease=?4 AND status='running'
         AND (credential_source<>'managed' OR touched>?5)
         AND (lease_device IS NULL OR lease_device=?6)
         AND NOT EXISTS(SELECT 1 FROM job_retries WHERE original=?2)
         AND NOT EXISTS(SELECT 1 FROM jobs AS other WHERE other.target=?3 AND other.id<>?2 AND other.status='running' AND other.touched>?5)",
         params![clock,id,device.id,lease,clock-ONLINE_FOR,device.hash])?;
+    let status = if body["wait_for_stop"] == true {
+        let stopped = renewed == 0
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs
+             WHERE id=?1 AND target=?2 AND lease=?3 AND (lease_device IS NULL OR lease_device=?4)
+             AND kind='chat' AND status='stopped')",
+                params![id, device.id, lease, device.hash],
+                |row| row.get::<_, bool>(0),
+            )?;
+        json!({"ok":true,"active":renewed != 0,"stopped":stopped})
+    } else {
+        json!({"ok":true})
+    };
     tx.commit()?;
-    Ok(json!({"ok":true}))
+    Ok(status)
 }
 
 struct OutcomeJob {
@@ -1348,7 +1403,7 @@ fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Resul
     let invalid = || Problem::conflict("执行凭据与任务不一致。");
     let (kind, terminal, saved_lease, project) = db
         .query_row(
-            "SELECT kind,status IN ('done','error') OR EXISTS(SELECT 1 FROM job_retries WHERE original=?1),lease,project
+            "SELECT kind,status IN ('done','error','stopped') OR EXISTS(SELECT 1 FROM job_retries WHERE original=?1),lease,project
              FROM jobs WHERE id=?1 AND target=?2 AND (lease_device IS NULL OR lease_device=?3)",
             params![id, device.id, device.hash],
             |row| {

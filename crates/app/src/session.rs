@@ -2,7 +2,7 @@ use crate::api::{
     CloudCodex, Error, MaterialHistory, ModelCatalog, Models, ProjectEvent, ReferenceInput,
     SearchHit, Source, State, StateUpdate, connection_code,
 };
-use crate::drafts::{Attempt, Drafts, Location};
+use crate::drafts::{Attempt, ComposerDraft, DraftReference, Drafts, Location};
 use crate::media::{self, Gallery, MediaItem};
 use crate::model_providers::{self, COMPATIBLE_API, PROVIDERS, Route};
 use crate::replies::Replies;
@@ -12,8 +12,8 @@ use crate::view::{
     render_search, render_timeline, rows, safe_source_url,
 };
 use crate::worker::{
-    AttachmentInput, Command, Draft, Event, ExternalSourceChange, ModelConnectionChange,
-    ResearchOrder, SearchQuery, Submission, Worker,
+    AttachmentInput, Command, Draft, DraftAttachment, Event, ExternalSourceChange,
+    ModelConnectionChange, ResearchOrder, SearchQuery, Submission, Worker,
 };
 use crate::{
     Action, ConversationTransfer, FileDrop, MainWindow, ModelGroup, NameDialog, Pane, Platform,
@@ -109,11 +109,6 @@ struct TimelineDraft {
     detail: String,
 }
 
-struct DraftReference {
-    input: ReferenceInput,
-    title: String,
-}
-
 struct Origin {
     kind: String,
     id: String,
@@ -155,6 +150,7 @@ struct Session {
     pending_submission: Option<Submission>,
     submit_after_draft: Option<(u64, Box<Submission>)>,
     submitted_job: Option<String>,
+    attachment: Option<DraftAttachment>,
     draft_references: Vec<DraftReference>,
     pending_project: Option<(String, String)>,
     last_url: String,
@@ -261,6 +257,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         pending_submission: None,
         submit_after_draft: None,
         submitted_job: None,
+        attachment: None,
         draft_references: Vec::new(),
         pending_project: None,
         last_url: String::new(),
@@ -670,14 +667,88 @@ impl Session {
         if let Some(location) = self.draft_location() {
             self.drafts.edit(location, text);
         }
+        if self
+            .pending_submission
+            .as_ref()
+            .is_some_and(|pending| pending.draft.prompt != text)
+        {
+            self.pending_submission = None;
+        }
         self.render_draft_status(ui);
     }
 
-    fn reveal_draft(&self, ui: &MainWindow) {
-        let text = self
-            .draft_location()
-            .map_or("", |key| self.drafts.text(&key));
+    fn invalidate_submission(&mut self) {
+        self.pending_submission = None;
+        if let Some(location) = self.draft_location() {
+            self.drafts.clear_attempt(&location);
+        }
+    }
+
+    fn set_attachment(&mut self, ui: &MainWindow, attachment: Option<DraftAttachment>) {
+        ui.set_attachment(attachment.as_ref().map_or("", DraftAttachment::name).into());
+        self.attachment = attachment;
+    }
+
+    fn stash_composer(&mut self, ui: &MainWindow) {
+        let Some(location) = self.draft_location() else {
+            return;
+        };
+        let target = self.target_id(ui).map(str::to_owned);
+        let codex_session = ui.get_codex_session().to_string();
+        let manage_files = ui.get_manage_files();
+        // These controls bind directly to the UI, so compare their current choices before
+        // retaining a request ID for a send whose acknowledgment may have been lost.
+        let pending = self.pending_submission.take().filter(|pending| {
+            let draft = &pending.draft;
+            if draft.research.is_some() {
+                return false;
+            }
+            let unchanged = draft.target == target.as_deref().unwrap_or("auto")
+                && draft.manage_files == (manage_files && ui.get_allow_manage())
+                && draft
+                    .codex_session
+                    .as_deref()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case(codex_session.trim());
+            if !unchanged {
+                self.drafts.clear_attempt(&location);
+            }
+            unchanged
+        });
+        self.drafts.stash_composer(
+            location,
+            ComposerDraft {
+                attachment: self.attachment.take(),
+                references: std::mem::take(&mut self.draft_references),
+                target,
+                provider: ui.get_provider_choice(),
+                model: ui.get_override_model().to_string(),
+                effort: ui.get_request_effort().to_string(),
+                codex_session,
+                manage_files,
+                pending,
+            },
+        );
+    }
+
+    fn reveal_draft(&mut self, ui: &MainWindow) {
+        let location = self.draft_location();
+        let text = location.as_ref().map_or("", |key| self.drafts.text(key));
         ui.set_draft(text.into());
+        let draft = location
+            .as_ref()
+            .and_then(|key| self.drafts.take_composer(key))
+            .unwrap_or_default();
+        self.pending_submission = draft.pending;
+        self.draft_references = draft.references;
+        self.render_draft_references(ui);
+        self.set_attachment(ui, draft.attachment);
+        ui.set_provider_choice(draft.provider);
+        ui.set_override_model(draft.model.into());
+        ui.set_request_effort(draft.effort.into());
+        ui.set_codex_session(draft.codex_session.into());
+        ui.set_manage_files(draft.manage_files);
+        self.update_dispatch_options(ui, draft.target.as_deref());
         self.render_draft_status(ui);
     }
 
@@ -717,6 +788,7 @@ impl Session {
             }
             Action::SignOut => Command::SignOut(self.last_url.clone()),
             Action::Refresh => Command::Refresh(None, None),
+            Action::StopReply => Command::StopReply(id.to_owned()),
             Action::RenameDevice => {
                 let name = ui.get_item_name();
                 let name = name.trim();
@@ -770,9 +842,10 @@ impl Session {
             }
             Action::Attach => Command::Attach(AttachmentInput::Picker),
             Action::ClearAttachment => {
-                ui.set_attachment("".into());
-                self.pending_submission = None;
-                self.update_dispatch_options(ui, None);
+                let target = self.target_id(ui).map(str::to_owned);
+                self.set_attachment(ui, None);
+                self.invalidate_submission();
+                self.update_dispatch_options(ui, target.as_deref());
                 return;
             }
             Action::RemoveDraftReference => {
@@ -780,7 +853,7 @@ impl Session {
                     && index < self.draft_references.len()
                 {
                     self.draft_references.remove(index);
-                    self.pending_submission = None;
+                    self.invalidate_submission();
                     self.render_draft_references(ui);
                 }
                 return;
@@ -795,7 +868,7 @@ impl Session {
                 ui.set_override_model("".into());
                 ui.set_request_effort("".into());
                 ui.set_codex_session("".into());
-                self.pending_submission = None;
+                self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
                 self.request_model_catalogs = true;
                 self.load_model_catalog(ui, false);
@@ -822,7 +895,7 @@ impl Session {
                 ui.set_provider_choice(index as i32 + 1);
                 ui.set_override_model(model.as_str().into());
                 ui.set_request_effort("".into());
-                self.pending_submission = None;
+                self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
                 return;
             }
@@ -839,7 +912,7 @@ impl Session {
                     }
                 };
                 ui.set_request_effort(effort.into());
-                self.pending_submission = None;
+                self.invalidate_submission();
                 self.render_request_models(ui);
                 return;
             }
@@ -1462,8 +1535,7 @@ impl Session {
     }
 
     fn submission(&mut self, ui: &MainWindow) -> Option<Submission> {
-        let attachment = ui.get_attachment();
-        let attachment = nonempty(attachment.as_str());
+        let attachment = self.attachment.clone();
         let prompt = ui.get_draft().to_string();
         if (prompt.trim().is_empty() && attachment.is_none()) || prompt.chars().count() > 12_000 {
             notice(ui, "问题需包含 1 到 12000 个字符。", true);
@@ -2273,12 +2345,13 @@ impl Session {
                 .filter(|_| !archived)
                 .and_then(|scope| {
                     self.drafts.most_recent(scope, |location| {
-                        location.project == project
-                            && (location.conversation.is_empty()
-                                || (self.state.conversation_project(&location.conversation)
-                                    == Some(project)
-                                    && self.state.conversation_archived(&location.conversation)
-                                        == Some(false)))
+                        if location.conversation.is_empty() {
+                            location.project == project
+                        } else {
+                            self.state.conversation_project(&location.conversation) == Some(project)
+                                && self.state.conversation_archived(&location.conversation)
+                                    == Some(false)
+                        }
                     })
                 });
             draft.map_or_else(
@@ -2332,9 +2405,9 @@ impl Session {
             .or(project)
             .unwrap_or_else(|| self.project.clone());
         if self.project != project || self.conversation != conversation {
+            self.stash_composer(ui);
             self.project = project;
             self.conversation = conversation.to_owned();
-            self.reset_composer(ui);
             self.reveal_draft(ui);
         }
         ui.set_follow_latest(true);
@@ -2364,14 +2437,6 @@ impl Session {
             return;
         };
         let conversation = self.conversation.clone();
-        if let Some(from) = self.draft_location() {
-            let to = Location {
-                scope: from.scope.clone(),
-                project: project.clone(),
-                conversation: conversation.clone(),
-            };
-            self.drafts.move_to(from, to);
-        }
         self.open_chat(ui, Some(project), &conversation);
     }
 
@@ -2566,7 +2631,7 @@ impl Session {
             return;
         }
         self.draft_references.push(DraftReference { input, title });
-        self.pending_submission = None;
+        self.invalidate_submission();
         self.render_draft_references(ui);
         ui.set_pane(Pane::Conversation);
         notice(ui, "已添加引用。", false);
@@ -2579,21 +2644,6 @@ impl Session {
                 .map(|reference| reference.title.as_str().into())
                 .collect(),
         ));
-    }
-
-    fn reset_composer(&mut self, ui: &MainWindow) {
-        self.pending_submission = None;
-        self.draft_references.clear();
-        self.render_draft_references(ui);
-        ui.set_draft("".into());
-        ui.set_attachment("".into());
-        ui.set_override_model("".into());
-        ui.set_request_effort("".into());
-        ui.set_codex_session("".into());
-        ui.set_target_choice(0);
-        ui.set_provider_choice(0);
-        ui.set_manage_files(false);
-        self.update_dispatch_options(ui, None);
     }
 
     fn resume_submission(&mut self, ui: &MainWindow) {
@@ -2677,6 +2727,7 @@ impl Session {
                 if let Some((mut state, scope)) = snapshot {
                     self.replies.connect(replies);
                     self.replies_refresh = false;
+                    self.stash_composer(ui);
                     self.drafts
                         .acknowledge(&scope, |id| state.jobs.iter().any(|job| job.id == id));
                     if self.draft_scope.as_deref() != Some(scope.as_str()) || !ui.get_connected() {
@@ -2685,14 +2736,21 @@ impl Session {
                         self.next_cloud_poll = Instant::now();
                         self.request_model_catalogs = false;
                         let draft = self.drafts.most_recent(&scope, |location| {
-                            (location.project.is_empty()
-                                || state.projects.iter().any(|p| p.id == location.project))
-                                && (location.conversation.is_empty()
-                                    || state.conversation_project(&location.conversation).is_some())
+                            if location.conversation.is_empty() {
+                                location.project.is_empty()
+                                    || state.projects.iter().any(|p| p.id == location.project)
+                            } else {
+                                state.conversation_project(&location.conversation).is_some()
+                            }
                         });
                         let latest = state.jobs.iter().find(|job| !job.archived);
                         (self.project, self.conversation) = match draft {
-                            Some(location) => (location.project, location.conversation),
+                            Some(location) => (
+                                state
+                                    .conversation_project(&location.conversation)
+                                    .map_or(location.project, str::to_owned),
+                                location.conversation,
+                            ),
                             None => (
                                 latest
                                     .and_then(|job| state.conversation_project(&job.conversation))
@@ -2702,8 +2760,6 @@ impl Session {
                             ),
                         };
                         self.draft_scope = Some(scope);
-                        self.reset_composer(ui);
-                        self.reveal_draft(ui);
                         self.clear_search(ui);
                         ui.set_pane(Pane::Conversation);
                         ui.set_trash_open(false);
@@ -2716,10 +2772,8 @@ impl Session {
                         );
                         ui.set_follow_latest(true);
                         self.submitted_job = None;
-                    } else if !ui.get_attachment().is_empty() {
-                        // Re-authentication discards the worker's open file handle.
-                        ui.set_attachment("".into());
-                        self.pending_submission = None;
+                    } else if let Some(project) = state.conversation_project(&self.conversation) {
+                        self.project = project.to_owned();
                     }
                     ui.set_connected(true);
                     ui.set_reconnecting(false);
@@ -2731,8 +2785,7 @@ impl Session {
                         .take()
                         .filter(|_| state.supports("state_cursor"));
                     self.state = state;
-                    self.follow_moved_conversation(ui);
-                    self.update_dispatch_options(ui, None);
+                    self.reveal_draft(ui);
                     self.render_connection(ui);
                     self.render(ui);
                 }
@@ -2772,10 +2825,10 @@ impl Session {
                     notice(ui, "已同步。", false);
                 }
             }
-            Ok(Event::Attached(name)) => {
+            Ok(Event::Attached(attachment)) => {
                 let target = self.target_id(ui).map(str::to_owned);
-                ui.set_attachment(name.into());
-                self.pending_submission = None;
+                self.set_attachment(ui, Some(attachment));
+                self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
                 notice(ui, "", false);
             }
@@ -2789,8 +2842,10 @@ impl Session {
                     self.drafts.flush();
                 }
                 if composer || self.conversation != conversation {
+                    if !composer {
+                        self.stash_composer(ui);
+                    }
                     self.conversation = conversation;
-                    self.reset_composer(ui);
                     self.reveal_draft(ui);
                 }
                 if !ui.get_focused_job().is_empty() {
@@ -2903,22 +2958,6 @@ impl Session {
                 self.next_poll = Instant::now();
             }
             Ok(Event::AssignedConversation { id, project }) => {
-                if let Some(scope) = &self.draft_scope
-                    && let Some(previous) = self.state.conversation_project(&id)
-                    && previous != project
-                {
-                    let from = Location {
-                        scope: scope.clone(),
-                        project: previous.to_owned(),
-                        conversation: id.clone(),
-                    };
-                    let to = Location {
-                        scope: scope.clone(),
-                        project: project.clone(),
-                        conversation: id.clone(),
-                    };
-                    self.drafts.move_to(from, to);
-                }
                 if let Some(thread) = self
                     .state
                     .conversations
@@ -3177,6 +3216,7 @@ impl Session {
         };
         let (message, alert) = match job.status.as_str() {
             "done" => ("", false),
+            "stopped" => ("已停止回复。", false),
             "error" => ("执行失败。可以在原对话查看原因。", true),
             "uncertain" => ("执行端失联，结果待确认。", true),
             _ => return,
@@ -3230,6 +3270,7 @@ impl Session {
     }
 
     fn disconnect(&mut self, ui: &MainWindow) {
+        self.stash_composer(ui);
         self.replies.connect(None);
         self.replies_refresh = false;
         self.state = State::default();
@@ -3250,8 +3291,7 @@ impl Session {
         self.draft_scope = None;
         self.submit_after_draft = None;
         ui.set_busy(false);
-        self.reset_composer(ui);
-        self.render_draft_status(ui);
+        self.reveal_draft(ui);
         self.clear_search(ui);
         ui.set_connected(false);
         ui.set_reconnecting(false);

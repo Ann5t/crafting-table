@@ -98,7 +98,7 @@ pub(super) fn process(
     input: Option<&[u8]>,
     limit: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-    process_output(cmd, input, limit, false, None)
+    process_output(cmd, input, limit, false, None, None)
 }
 
 type OutputLine<'a> = &'a mut dyn FnMut(&[u8]);
@@ -109,8 +109,11 @@ fn process_output(
     limit: Duration,
     capture_stderr: bool,
     mut on_line: Option<OutputLine<'_>>,
+    reply: Option<&crate::replies::Reply>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     const MAX_OUTPUT: usize = 4_000_000;
+    let stopped = || reply.is_some_and(crate::replies::Reply::stopped);
+    ensure!(!stopped(), "已停止回复");
     let output = tempfile::NamedTempFile::new()?;
     // Use an independent file position while the child writes stdout.
     let mut reader = output.reopen()?;
@@ -142,6 +145,7 @@ fn process_output(
     let mut delivered = 0;
     let result = (|| {
         loop {
+            ensure!(!stopped(), "已停止回复");
             let finished = child.try_wait()?;
             if on_line.is_some() || finished.is_some() {
                 std::io::Read::by_ref(&mut reader)

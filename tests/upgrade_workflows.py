@@ -115,7 +115,12 @@ def probe(old_center, old_worker, new_center, new_worker):
             assert after == request("/api/state")
             for section in ("projects","materials","models","default","connections","conversations"):
                 assert after[section] == before[section], section
-            assert [j for j in after["jobs"] if j["id"] == existing] == [j for j in before["jobs"] if j["id"] == existing]
+            (old_job,) = (job for job in before["jobs"] if job["id"] == existing)
+            (upgraded_job,) = (job for job in after["jobs"] if job["id"] == existing)
+            # Earlier releases omitted the pending-original flag. This old conversion is complete.
+            if "attachment_pending" not in old_job and "attachment_pending" in upgraded_job:
+                old_job = {**old_job, "attachment_pending": False}
+            assert upgraded_job == old_job
             assert request(f"{path}/{doc}", raw=True) == updated
             assert request(f"{path}/{doc}/versions/1", raw=True) == original
             assert request(f"/api/jobs/{existing}/attachment", raw=True) == pdf

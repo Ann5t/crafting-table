@@ -775,6 +775,7 @@ fn status(state: &State, job: &Job) -> &'static str {
         "uncertain" => "执行端失联，结果待确认",
         "done" => "已完成",
         "error" => "执行失败",
+        "stopped" => "已停止回复",
         _ => "状态待同步",
     }
 }
@@ -826,6 +827,10 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
         detail: detail.into(),
         failure: failure(job).into(),
         recovery_hint: job.recovery_hint.as_str().into(),
+        stop_reply: state.supports("stop_reply")
+            && job.kind == "chat"
+            && matches!(job.status.as_str(), "queued" | "running" | "uncertain")
+            && job.retried_as.is_none(),
         retry_elsewhere: job.can_retry_elsewhere,
         retry_allowed: state.supports("job_retry")
             && matches!(job.status.as_str(), "error" | "uncertain")

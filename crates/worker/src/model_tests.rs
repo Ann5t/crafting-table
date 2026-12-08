@@ -58,6 +58,10 @@ fn fixture_model(status: u16, data: Value) -> Result<(Url, thread::JoinHandle<()
 
 #[test]
 fn provider_authentication_and_quota_failures_keep_receipts() -> Result<()> {
+    let runtime = crate::RuntimeBuilder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()?;
     for (http, data, expected) in [
         (401, json!({}), "authentication"),
         (402, json!({}), "billing"),
@@ -70,7 +74,8 @@ fn provider_authentication_and_quota_failures_keep_receipts() -> Result<()> {
     ] {
         let (address, finish) = fixture_model(http, data)?;
         let api = ChatApi {
-            http: net::client(Duration::from_secs(5), None)?,
+            http: model_http::client(Duration::from_secs(5), None)?,
+            runtime: &runtime,
             address,
             secret: SIMULATED_KEY,
         };
@@ -202,7 +207,8 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
         "choices":[{"message":{"content":format!("执行成功 {SIMULATED_KEY}")}}]}),
     )?;
     let api = ChatApi {
-        http: net::client(Duration::from_secs(5), None)?,
+        http: model_http::client(Duration::from_secs(5), None)?,
+        runtime: &remote.runtime,
         address,
         secret: &key,
     };

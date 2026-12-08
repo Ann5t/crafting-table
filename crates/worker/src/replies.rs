@@ -5,6 +5,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
 
 use crate::NodeClient;
 
@@ -14,7 +15,10 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(100);
 const SEND_TIMEOUT: Duration = Duration::from_millis(800);
 
 #[derive(Default)]
-pub(crate) struct Reply(Option<Pending>);
+pub(crate) struct Reply {
+    pending: Option<Pending>,
+    stop: Option<watch::Receiver<bool>>,
+}
 
 struct Pending {
     progress: Arc<Mutex<Progress>>,
@@ -39,19 +43,36 @@ impl Reply {
         let (changed, updates) = mpsc::sync_channel(1);
         let source = progress.clone();
         scope.spawn(move || relay(remote, identity, &source, &updates));
-        Self(Some(Pending {
-            progress,
-            changed,
-            reasoning,
-        }))
+        Self {
+            pending: Some(Pending {
+                progress,
+                changed,
+                reasoning,
+            }),
+            stop: None,
+        }
+    }
+
+    pub(crate) fn watch_stop(&mut self, stop: watch::Receiver<bool>) {
+        self.stop = Some(stop);
+    }
+
+    pub(crate) fn stop_signal(&self) -> Option<watch::Receiver<bool>> {
+        self.stop.clone()
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| *stop.borrow())
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.0.is_some()
+        self.pending.is_some()
     }
 
     pub(crate) fn reasoning_enabled(&self) -> bool {
-        self.0.as_ref().is_some_and(|pending| pending.reasoning)
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.reasoning)
     }
 
     pub(crate) fn append(&self, text: &str) {
@@ -65,7 +86,7 @@ impl Reply {
     }
 
     pub(crate) fn thinking(&self, text: &str) {
-        if let Some(pending) = &self.0
+        if let Some(pending) = &self.pending
             && let Ok(mut current) = pending.progress.lock()
             && (current.thinking || current.text.is_empty())
         {
@@ -80,7 +101,7 @@ impl Reply {
     }
 
     fn update(&self, text: &str, replace: bool) {
-        if let Some(pending) = &self.0
+        if let Some(pending) = &self.pending
             && let Ok(mut current) = pending.progress.lock()
         {
             if replace || current.thinking {

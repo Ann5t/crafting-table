@@ -8,7 +8,7 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(not(target_os = "android"))]
 use std::{fs::File, path::PathBuf};
@@ -24,7 +24,7 @@ pub(crate) struct Draft {
     pub provider: String,
     pub model: String,
     pub effort: String,
-    pub attachment: Option<String>,
+    pub attachment: Option<DraftAttachment>,
     pub manage_files: bool,
     pub codex_session: Option<String>,
     pub research: Option<ResearchOrder>,
@@ -54,6 +54,35 @@ impl Draft {
             digest.update(&self.effort);
         }
         Some(format!("{:x}", digest.finalize()))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DraftAttachment(Arc<StagedAttachment>);
+
+struct StagedAttachment {
+    name: String,
+    file: Mutex<PreparedFile>,
+    image_preview: Option<Value>,
+}
+
+impl DraftAttachment {
+    pub fn new(file: PreparedFile, image_preview: Option<Value>) -> Self {
+        Self(Arc::new(StagedAttachment {
+            name: file.name.clone(),
+            file: Mutex::new(file),
+            image_preview,
+        }))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+}
+
+impl PartialEq for DraftAttachment {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -211,6 +240,7 @@ pub(crate) enum Command {
     AttachmentText(String),
     TextPreview(Vec<String>),
     ImagePreview(Vec<String>),
+    StopReply(String),
     RetryJob {
         previous: String,
         id: String,
@@ -250,7 +280,7 @@ pub(crate) enum Event {
     },
     SignedOut(Option<String>),
     Snapshot(StateUpdate),
-    Attached(String),
+    Attached(DraftAttachment),
     Submitted {
         id: String,
         conversation: String,
@@ -317,8 +347,6 @@ pub(crate) enum Event {
 pub(crate) struct Worker<'a> {
     platform: &'a dyn Platform,
     connection: Option<Arc<Connection>>,
-    attachment: Option<PreparedFile>,
-    image_preview: Option<Value>,
     originals: Option<Originals>,
     client_id: Option<String>,
     last_presence: Instant,
@@ -340,8 +368,6 @@ impl<'a> Worker<'a> {
         Self {
             platform,
             connection: None,
-            attachment: None,
-            image_preview: None,
             originals: None,
             client_id: client_identity(platform),
             last_presence: Instant::now(),
@@ -371,8 +397,6 @@ impl<'a> Worker<'a> {
             }
             Command::SignOut(url) => {
                 self.connection = None;
-                self.attachment = None;
-                self.image_preview = None;
                 self.originals = None;
                 let saved = Settings {
                     url,
@@ -384,8 +408,6 @@ impl<'a> Worker<'a> {
                 let result = self.execute_connected(command, &progress);
                 if result.as_ref().is_err_and(Error::unauthorized) {
                     self.connection = None;
-                    self.attachment = None;
-                    self.image_preview = None;
                     self.originals = None;
                 }
                 result
@@ -464,8 +486,6 @@ impl<'a> Worker<'a> {
             None
         };
         self.connection = Some(connection);
-        self.attachment = None;
-        self.image_preview = None;
         self.last_presence = Instant::now();
         Event::Link {
             url,
@@ -517,13 +537,11 @@ impl<'a> Worker<'a> {
                 };
                 progress("正在读取所选附件…");
                 let file = PreparedFile::new(self.platform, source)?;
-                let name = file.name.clone();
-                self.image_preview = self
+                let image_preview = self
                     .originals
                     .as_ref()
                     .and_then(|_| image_upload::preview(&file));
-                self.attachment = Some(file);
-                Ok(Event::Attached(name))
+                Ok(Event::Attached(DraftAttachment::new(file, image_preview)))
             }
             Command::Submit(submission) => {
                 let fields = &submission.draft;
@@ -554,18 +572,18 @@ impl<'a> Worker<'a> {
                 if !fields.references.is_empty() {
                     value["references"] = json!(fields.references);
                 }
-                if let Some(name) = &fields.attachment {
-                    let file = self
-                        .attachment
-                        .as_mut()
-                        .filter(|file| &file.name == name)
-                        .ok_or("该附件已不可用，请重新选择。")?;
+                if let Some(attachment) = &fields.attachment {
+                    let mut file = attachment
+                        .0
+                        .file
+                        .lock()
+                        .map_err(|_| "该附件已不可用，请重新选择。")?;
                     let queued = if let (Some(queue), Some(preview)) =
-                        (&self.originals, &self.image_preview)
+                        (&self.originals, &attachment.0.image_preview)
                     {
                         value["attachment"] = preview.clone();
                         queue
-                            .stage(&submission.id, &value, file)
+                            .stage(&submission.id, &value, &file)
                             .ok()
                             .map(|_| queue)
                     } else {
@@ -586,14 +604,12 @@ impl<'a> Worker<'a> {
                             &["api", "jobs"],
                             value,
                             UploadField::Attachment,
-                            file,
+                            &mut file,
                         )?;
                     }
                 } else {
                     connection.post(&["api", "jobs"], &value)?;
                 }
-                self.attachment = None;
-                self.image_preview = None;
                 Ok(Event::Submitted {
                     conversation: submission
                         .draft
@@ -815,6 +831,19 @@ impl<'a> Worker<'a> {
                 let path: Vec<_> = path.iter().map(String::as_str).collect();
                 let image = connection.image_preview(&path)?;
                 Ok(Event::Preview { pages: None, image })
+            }
+            Command::StopReply(job) => {
+                #[derive(serde::Deserialize)]
+                struct StopReceipt {
+                    stopped: bool,
+                }
+                let receipt: StopReceipt =
+                    connection.post_response(&["api", "jobs", &job, "stop"], &json!({}))?;
+                Ok(Event::Changed(if receipt.stopped {
+                    "已停止回复。"
+                } else {
+                    "这条回复已结束。"
+                }))
             }
             Command::RetryJob {
                 previous,

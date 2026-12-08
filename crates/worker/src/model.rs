@@ -1,7 +1,7 @@
 #[path = "model_stream.rs"]
 mod stream;
 
-use crate::{NodeClient, attachment_tool, followup, net, replies::Reply, setting};
+use crate::{NodeClient, attachment_tool, followup, model_http, net, replies::Reply, setting};
 use anyhow::{Context, Result, ensure};
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde::Deserialize;
@@ -139,18 +139,25 @@ pub fn chat(
         .filter(|p| !p.trim().is_empty() && (native.is_some() || !net::loopback(&address)));
     let background = job["kind"] == "followup";
     let timeout = Duration::from_secs(if background { 32 } else { 240 });
-    let Ok(http) = net::client(timeout, proxy.as_deref()) else {
+    let Ok(http) = model_http::client(timeout, proxy.as_deref()) else {
         return Ok(receipt.failure("network", "执行节点的模型代理配置无效。"));
     };
     let api = ChatApi {
         http,
+        runtime: &remote.runtime,
         address,
         secret: &secret,
     };
     if background {
+        let web = net::client(timeout, proxy.as_deref())?;
         let context = job["prompt"].as_str().context("缺少复查上下文")?;
-        let review =
-            followup::api_review(&api.http, api.secret, provider, context, |system, user| {
+        let review = followup::api_review(
+            &web,
+            api.secret,
+            provider,
+            &api.address,
+            context,
+            |system, user| {
                 let mut request = json!({"model":job["model"],"stream":false,"max_tokens":1200,
                 "messages":[{"role":"system","content":system},{"role":"user","content":user}]});
                 if provider == "minimax" {
@@ -160,7 +167,8 @@ pub fn chat(
                 response["choices"][0]["message"]["content"]
                     .as_str()
                     .map(str::to_owned)
-            });
+            },
+        );
         return Ok(json!({"followup":review}));
     }
     let content = if let Some(image) = image {
@@ -279,7 +287,8 @@ impl Failure {
 }
 
 struct ChatApi<'a> {
-    http: ureq::Agent,
+    http: reqwest::Client,
+    runtime: &'a tokio::runtime::Runtime,
     address: Url,
     secret: &'a str,
 }
@@ -291,17 +300,16 @@ impl ChatApi<'_> {
         receipt: &mut Receipt,
         live: &Reply,
     ) -> std::result::Result<Value, Failure> {
-        let bearer = Zeroizing::new(format!("Bearer {}", self.secret));
         receipt.requested = true;
         loop {
-            let reply = match self
+            let outbound = self
                 .http
-                .post(self.address.as_str())
-                .set("Authorization", &bearer)
-                .send_json(&*request)
-            {
-                Ok(reply) | Err(ureq::Error::Status(_, reply)) => reply,
-                Err(ureq::Error::Transport(_)) => {
+                .post(self.address.clone())
+                .bearer_auth(self.secret)
+                .json(&*request);
+            let reply = match model_http::send(self.runtime, outbound, live.stop_signal()) {
+                Ok(reply) => reply,
+                Err(_) => {
                     return Err(Failure::new(
                         "network",
                         "无法连接模型服务，请核对设备网络、代理和证书。",
@@ -310,19 +318,18 @@ impl ChatApi<'_> {
             };
             let header = ["x-request-id", "request-id", "x-trace-id"]
                 .into_iter()
-                .filter_map(|name| reply.header(name))
+                .filter_map(|name| reply.response.headers().get(name)?.to_str().ok())
                 .find(|value| !value.trim().is_empty())
                 .map(|value| clean_field(value, self.secret, 256));
             if let Some(id) = &header {
                 receipt.id.clone_from(id);
             }
-            let status = reply.status();
+            let status = reply.response.status().as_u16();
             if !(200..300).contains(&status) {
                 // Resubmit only when the provider rejected streaming before producing output.
                 if request["stream"] == true
                     && matches!(status, 400 | 422 | 501)
-                    && net::read_json::<Value>(reply, 8192)
-                        .is_ok_and(|body| stream_unsupported(&body))
+                    && reply.json(8192).is_ok_and(|body| stream_unsupported(&body))
                 {
                     request["stream"] = Value::Bool(false);
                     continue;
@@ -344,12 +351,17 @@ impl ChatApi<'_> {
                 return Err(Failure::http(status));
             }
             let mut body: Value = if reply
-                .content_type()
-                .eq_ignore_ascii_case("text/event-stream")
+                .response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.split(';').next())
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
             {
-                stream::completion(reply.into_reader(), self.secret, live)?
+                stream::completion(reply, self.secret, live)?
             } else {
-                let body: Value = net::read_json(reply, 4 * 1024 * 1024)
+                let body = reply
+                    .json(4 * 1024 * 1024)
                     .map_err(|_| Failure::response("模型服务返回了无效的 JSON 响应。"))?;
                 if request["stream"] == true
                     && body["choices"].is_null()

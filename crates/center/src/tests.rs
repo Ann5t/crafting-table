@@ -202,9 +202,9 @@ fn ordinary_conversation_followup_waits_and_returns_to_the_origin_after_restart(
         &mut db,
         &conversation,
         &conversation,
-        "还在比较两台样机，请看看有没有新优惠。",
+        "门店说明天才知道能不能用券，我先等等。",
     );
-    finish_chat(&mut db, &conversation, "目前的报价没算新一轮门店优惠。");
+    finish_chat(&mut db, &conversation, "能否用券要等门店公开确认。");
     let (scheduled, delay): (String, f64) = db
         .query_row(
             "SELECT id,not_before-created FROM jobs WHERE followup_from=?1",
@@ -233,6 +233,23 @@ fn ordinary_conversation_followup_waits_and_returns_to_the_origin_after_restart(
             .unwrap()
             .is_empty()
     );
+    let continuation = record_id();
+    send(&mut db, &continuation, &conversation, "那我再等等。");
+    finish_chat(&mut db, &continuation, "有了活动公告再决定是否前往。");
+    assert_eq!(
+        db.query_row("SELECT status FROM jobs WHERE id=?1", [&scheduled], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap(),
+        "error"
+    );
+    let scheduled: String = db
+        .query_row(
+            "SELECT id FROM jobs WHERE followup_from=?1",
+            [&continuation],
+            |row| row.get(0),
+        )
+        .unwrap();
     db.execute(
         "UPDATE jobs SET not_before=?2 WHERE id=?1",
         params![scheduled, crate::storage::now() - 1.0],
@@ -261,7 +278,8 @@ fn ordinary_conversation_followup_waits_and_returns_to_the_origin_after_restart(
     assert_eq!(interrupted["id"], scheduled);
     assert_eq!(interrupted["kind"], "followup");
     assert!(interrupted["project"].is_null() && interrupted["session"].is_null());
-    assert!(interrupted["prompt"].as_str().unwrap().contains("两台样机"));
+    let latest = interrupted["prompt"].as_str().unwrap();
+    assert!(latest.contains("用券") && latest.contains("那我再等等。"));
     db.execute(
         "UPDATE jobs SET touched=?2 WHERE id=?1",
         params![scheduled, crate::storage::now() - 60.0],
@@ -849,6 +867,82 @@ fn explicit_codex_session_is_reserved_before_dispatch_and_kept_when_quota_stops(
     assert_eq!(job["billing_source"], "chatgpt_subscription");
     assert_eq!(job["failure_code"], "rate_limit");
     assert_eq!(job["request_node"], "worker");
+}
+
+#[test]
+fn stopping_queued_and_streaming_chat_preserves_only_published_text() {
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "center");
+    let replies = crate::replies::Replies::new();
+    let caps = json!({"caps":["minimax"],"live_replies":true,"stop_reply":true});
+    let conversation = record_id();
+    let running = record_id();
+    let submit = |db: &mut Connection, id: &str, prompt: &str| {
+        jobs::submit(
+            &store,
+            db,
+            json!({"id":id,"conversation":conversation,"kind":"chat","target":"center",
+                   "provider":"minimax","prompt":prompt}),
+        )
+        .unwrap();
+    };
+    submit(&mut db, &conversation, "排队时停止");
+    assert!(jobs::stop_reply(&mut db, &conversation, &replies).unwrap());
+    assert!(
+        jobs::claim(&store, &mut db, &worker, &caps)
+            .unwrap()
+            .is_null()
+    );
+
+    submit(&mut db, &running, "输出时停止");
+    let request = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(request["id"], running);
+    assert_eq!(request["stop_reply"], true);
+    let lease = json!({"id":running,"lease":request["lease"],"wait_for_stop":true});
+    assert_eq!(
+        jobs::pulse(&mut db, &worker, &lease).unwrap()["active"],
+        true
+    );
+    for delta in [
+        json!({"sequence":1,"text":"","reasoning":"正在思考"}),
+        json!({"sequence":2,"text":"保留这段"}),
+        json!({"sequence":3,"offset":12,"text":"回复"}),
+    ] {
+        replies
+            .publish(running.clone(), serde_json::from_value(delta).unwrap())
+            .unwrap();
+    }
+    assert!(jobs::stop_reply(&mut db, &running, &replies).unwrap());
+    replies.refresh(Some(&running));
+    assert!(jobs::stop_reply(&mut db, &running, &replies).unwrap());
+    assert_eq!(
+        jobs::pulse(&mut db, &worker, &lease).unwrap()["stopped"],
+        true
+    );
+    let mut wrong_lease = lease.clone();
+    wrong_lease["lease"] = json!("not-the-lease");
+    assert_eq!(
+        jobs::pulse(&mut db, &worker, &wrong_lease).unwrap()["stopped"],
+        false
+    );
+    assert!(jobs::live_job(&db, &worker, &lease).is_err());
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"id":running,"lease":request["lease"],"message":"迟到的模型结果"}),
+    )
+    .unwrap();
+
+    let state = state_json(&store, &mut db);
+    let jobs = state["jobs"].as_array().unwrap();
+    let stopped = jobs.iter().find(|job| job["id"] == running).unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(stopped["message"], "保留这段回复");
+    submit(&mut db, &record_id(), "接着说");
+    let next = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(next["prompt"], "接着说");
+    assert_eq!(next["context"][1]["content"], "保留这段回复");
 }
 
 fn device(store: &Store, id: &str) -> Device {

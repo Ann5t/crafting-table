@@ -1127,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-app"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-center"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -1189,7 +1189,7 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-mobile-platform"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "crafting-table-app",
  "jni 0.22.4",
@@ -1200,15 +1200,18 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-worker"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bytes",
  "image",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
+ "tokio",
  "ureq",
  "url",
  "uuid",

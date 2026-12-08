@@ -1,6 +1,7 @@
 mod attachment_tool;
 mod followup;
 mod model;
+mod model_http;
 mod net;
 mod nexus;
 mod pdf;
@@ -21,6 +22,10 @@ use std::{
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
+};
+use tokio::{
+    runtime::{Builder as RuntimeBuilder, Runtime},
+    sync::watch,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -47,6 +52,8 @@ struct NodeClient {
     server: String,
     pair: Pairing,
     http: ureq::Agent,
+    async_http: reqwest::Client,
+    runtime: Runtime,
 }
 
 impl NodeClient {
@@ -64,6 +71,12 @@ impl NodeClient {
             server,
             pair,
             http: net::client(Duration::from_secs(45), None)?,
+            async_http: model_http::client(Duration::from_secs(8), None)?,
+            runtime: RuntimeBuilder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("crafting-table-chat-http")
+                .enable_all()
+                .build()?,
         })
     }
 
@@ -81,6 +94,38 @@ impl NodeClient {
 
     fn post(&self, action: &str, body: &Value) -> Result<Value> {
         net::read_json(self.request(action, body)?, 20 * 1024 * 1024)
+    }
+
+    fn monitor_stop(
+        &self,
+        identity: &Value,
+        stopped: watch::Sender<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let request = self
+            .async_http
+            .post(format!("{}/node/pulse", self.server))
+            .bearer_auth(&self.pair.token)
+            .header("X-Device", &self.pair.id)
+            .json(&json!({"id":identity["id"],"lease":identity["lease"],"wait_for_stop":true}));
+        self.runtime.spawn(async move {
+            loop {
+                let start = tokio::time::Instant::now();
+                let Some(pulse) = request.try_clone() else {
+                    return;
+                };
+                if let Ok(response) = pulse.send().await
+                    && let Ok(receipt) = response.error_for_status()
+                    && receipt
+                        .json::<Value>()
+                        .await
+                        .is_ok_and(|value| value["stopped"] == true)
+                {
+                    let _ = stopped.send(true);
+                    return;
+                }
+                tokio::time::sleep_until(start + Duration::from_secs(5)).await;
+            }
+        })
     }
 }
 
@@ -157,7 +202,7 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
         "claim",
         &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true,"live_replies":true,
             "chat_images":true,"conversation_followup":true,"model_effort":true,"literal_chat":true,
-            "attachment_reads":true,
+            "attachment_reads":true,"stop_reply":true,
             "wait_for_job":wait_for_job}),
     )?;
     if job.is_null() {
@@ -173,16 +218,20 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
         .filter(|s| !s.is_empty())
         .context("任务缺少租约")?;
     let identity = json!({"id":id.to_string(),"lease":lease});
+    let (stopped, stop_signal) = watch::channel(false);
+    let monitor = (job["stop_reply"] == true).then(|| remote.monitor_stop(&identity, stopped));
     let outcome = thread::scope(|scope| {
         let (stop, done) = mpsc::channel::<()>();
         let identity = &identity;
-        scope.spawn(move || {
-            while let Err(mpsc::RecvTimeoutError::Timeout) =
-                done.recv_timeout(Duration::from_secs(6))
-            {
-                let _ = remote.post("pulse", identity);
-            }
-        });
+        if monitor.is_none() {
+            scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    done.recv_timeout(Duration::from_secs(6))
+                {
+                    let _ = remote.post("pulse", identity);
+                }
+            });
+        }
         let result = match job["kind"].as_str() {
             Some("pdf") => job["pdf"]
                 .as_str()
@@ -190,11 +239,14 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
                 .and_then(pdf::convert)
                 .map(|receipt| (receipt, None)),
             Some("chat" | "followup") => (|| {
-                let reply = if job["live_replies"] == true {
+                let mut reply = if job["live_replies"] == true {
                     replies::Reply::start(scope, remote, identity, job["live_reasoning"] == true)
                 } else {
                     replies::Reply::default()
                 };
+                if monitor.is_some() {
+                    reply.watch_stop(stop_signal.clone());
+                }
                 let image = transport::download_input(remote, dir, identity, &job["image"])
                     .context("原图未能传到执行端，图片仍保存在对话里。")?;
                 let original = image.as_ref().map(|file| file.path());
@@ -213,6 +265,12 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
         drop(stop);
         result
     });
+    if let Some(monitor) = monitor {
+        monitor.abort();
+        if *stop_signal.borrow() {
+            return Ok(Duration::ZERO);
+        }
+    }
     let mut receipt = match outcome {
         Ok((mut receipt, output)) => {
             if let Some(output) = output

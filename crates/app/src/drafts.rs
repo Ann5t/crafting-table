@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::api::ReferenceInput;
+use crate::worker::{DraftAttachment, Submission};
 use crate::{LocalRecord, Platform};
 
 const SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -14,6 +16,47 @@ pub(crate) struct Location {
     pub scope: String,
     pub project: String,
     pub conversation: String,
+}
+
+impl Location {
+    fn same_chat(&self, other: &Self) -> bool {
+        self.scope == other.scope
+            && self.conversation == other.conversation
+            && (!self.conversation.is_empty() || self.project == other.project)
+    }
+}
+
+pub(crate) struct DraftReference {
+    pub input: ReferenceInput,
+    pub title: String,
+}
+
+/// Attachment files and one-time options stay available while the app is open.
+#[derive(Default)]
+pub(crate) struct ComposerDraft {
+    pub attachment: Option<DraftAttachment>,
+    pub references: Vec<DraftReference>,
+    pub target: Option<String>,
+    pub provider: i32,
+    pub model: String,
+    pub effort: String,
+    pub codex_session: String,
+    pub manage_files: bool,
+    pub pending: Option<Submission>,
+}
+
+impl ComposerDraft {
+    fn is_empty(&self) -> bool {
+        self.attachment.is_none()
+            && self.references.is_empty()
+            && self.target.is_none()
+            && self.provider == 0
+            && self.model.is_empty()
+            && self.effort.is_empty()
+            && self.codex_session.is_empty()
+            && !self.manage_files
+            && self.pending.is_none()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,11 +77,16 @@ struct Book(Vec<Entry>);
 
 impl Book {
     fn entry(&self, location: &Location) -> Option<&Entry> {
-        self.0.iter().find(|entry| &entry.location == location)
+        self.0
+            .iter()
+            .find(|entry| entry.location.same_chat(location))
     }
 
     fn edit(&mut self, location: Location, text: &str) -> bool {
-        let previous = self.0.iter().position(|entry| entry.location == location);
+        let previous = self
+            .0
+            .iter()
+            .position(|entry| entry.location.same_chat(&location));
         if previous.is_some_and(|index| self.0[index].text == text) {
             return false;
         }
@@ -77,6 +125,7 @@ enum Report {
 
 pub(crate) struct Drafts {
     book: Arc<Book>,
+    composers: Vec<(Location, ComposerDraft)>,
     revision: u64,
     queued: u64,
     saved: u64,
@@ -126,6 +175,7 @@ impl Drafts {
             })?;
         Ok(Self {
             book: Arc::default(),
+            composers: Vec::new(),
             revision: 0,
             queued: 0,
             saved: 0,
@@ -205,35 +255,56 @@ impl Drafts {
         }
     }
 
-    pub fn move_to(&mut self, from: Location, to: Location) {
-        let book = Arc::make_mut(&mut self.book);
-        if from == to || book.entry(&to).is_some() {
-            return;
-        }
-        if let Some(entry) = book.0.iter_mut().find(|entry| entry.location == from) {
-            entry.location = to;
-            entry.attempt = None;
-            self.changed();
+    pub fn stash_composer(&mut self, location: Location, draft: ComposerDraft) {
+        let _ = self.take_composer(&location);
+        if !draft.is_empty() || !self.text(&location).is_empty() {
+            self.composers.push((location, draft));
         }
     }
 
+    pub fn take_composer(&mut self, location: &Location) -> Option<ComposerDraft> {
+        let index = self
+            .composers
+            .iter()
+            .position(|(saved, _)| saved.same_chat(location))?;
+        Some(self.composers.remove(index).1)
+    }
+
     pub fn acknowledge(&mut self, scope: &str, delivered: impl Fn(&str) -> bool) {
-        if Arc::make_mut(&mut self.book).acknowledge(scope, delivered) {
+        if Arc::make_mut(&mut self.book).acknowledge(scope, &delivered) {
             self.changed();
         }
+        self.composers.retain(|(location, draft)| {
+            location.scope != scope
+                || !draft
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| delivered(&pending.id))
+        });
     }
 
     pub fn mark_attempt(&mut self, location: &Location, attempt: Attempt) -> Option<u64> {
         let entry = Arc::make_mut(&mut self.book)
             .0
             .iter_mut()
-            .find(|entry| &entry.location == location)?;
+            .find(|entry| entry.location.same_chat(location))?;
         if entry.attempt.as_ref() != Some(&attempt) {
             entry.attempt = Some(attempt);
             self.changed();
             self.flush();
         }
         self.awaiting(self.revision).then_some(self.revision)
+    }
+
+    pub fn clear_attempt(&mut self, location: &Location) {
+        if let Some(entry) = Arc::make_mut(&mut self.book)
+            .0
+            .iter_mut()
+            .find(|entry| entry.location.same_chat(location))
+            && entry.attempt.take().is_some()
+        {
+            self.changed();
+        }
     }
 
     pub fn awaiting(&self, revision: u64) -> bool {
@@ -252,11 +323,11 @@ impl Drafts {
     }
 
     pub fn most_recent(&self, scope: &str, valid: impl Fn(&Location) -> bool) -> Option<Location> {
-        self.book
-            .0
+        self.composers
             .iter()
             .rev()
-            .map(|entry| &entry.location)
+            .map(|(location, _)| location)
+            .chain(self.book.0.iter().rev().map(|entry| &entry.location))
             .find(|location| location.scope == scope && valid(location))
             .cloned()
     }
@@ -318,6 +389,88 @@ mod tests {
         assert_eq!(book.entry(&a).unwrap().text, "一");
         assert!(book.entry(&b).is_none());
         assert_eq!(book.entry(&other).unwrap().text, "另一个中心");
+    }
+
+    #[test]
+    fn switched_composers_keep_same_named_files_and_choices_separate() {
+        let platform = Arc::new(MemoryPlatform::default());
+        let mut drafts = Drafts::start(platform.clone(), || {}).unwrap();
+        let first = place("one", "original-chat");
+        let blank = Location {
+            project: "another-project".into(),
+            ..place("one", "")
+        };
+        let other = place("two", "original-chat");
+        let prepare = |content: &'static [u8]| {
+            let file = crate::api::PreparedFile::new(
+                platform.as_ref(),
+                crate::InputFile {
+                    name: "notes.txt".into(),
+                    read: Box::new(content),
+                },
+            )
+            .unwrap_or_else(|error| panic!("draft original: {}", error.message));
+            DraftAttachment::new(file, None)
+        };
+        let original = prepare(b"original project notes");
+        let later = prepare(b"another project notes");
+        assert!(original != later);
+        drafts.edit(first.clone(), "Summarize this.");
+        drafts.stash_composer(
+            first.clone(),
+            ComposerDraft {
+                attachment: Some(original.clone()),
+                references: vec![DraftReference {
+                    input: ReferenceInput {
+                        kind: "material".into(),
+                        id: "versioned-source".into(),
+                        revision: Some(2),
+                        excerpt: "Original project".into(),
+                    },
+                    title: "Project brief".into(),
+                }],
+                target: Some("device-id".into()),
+                provider: 2,
+                model: "specific-model".into(),
+                effort: "high".into(),
+                ..ComposerDraft::default()
+            },
+        );
+        drafts.stash_composer(
+            blank.clone(),
+            ComposerDraft {
+                attachment: Some(later.clone()),
+                ..ComposerDraft::default()
+            },
+        );
+
+        assert!(drafts.most_recent("one", |_| true).unwrap() == blank);
+        assert_eq!(drafts.text(&blank), "");
+        let later_text = Location {
+            project: blank.project.clone(),
+            ..place("one", "text-only")
+        };
+        drafts.edit(later_text.clone(), "A newer draft with no attachment.");
+        drafts.stash_composer(later_text.clone(), ComposerDraft::default());
+        assert!(drafts.most_recent("one", |_| true).unwrap() == later_text);
+        assert!(drafts.take_composer(&other).is_none());
+        assert!(drafts.take_composer(&place("one", "")).is_none());
+        let moved = Location {
+            project: "moved-project".into(),
+            ..first
+        };
+        assert_eq!(drafts.text(&moved), "Summarize this.");
+        let restored = drafts.take_composer(&moved).unwrap();
+        assert!(restored.attachment.as_ref() == Some(&original));
+        assert_eq!(restored.references[0].input.revision, Some(2));
+        assert_eq!(restored.target.as_deref(), Some("device-id"));
+        assert_eq!(restored.provider, 2);
+        assert_eq!(restored.model, "specific-model");
+        assert_eq!(restored.effort, "high");
+        assert!(drafts.take_composer(&moved).is_none());
+        let restored_blank = drafts.take_composer(&blank).unwrap();
+        assert!(restored_blank.attachment.as_ref() == Some(&later));
+        drafts.finish();
     }
 
     #[test]

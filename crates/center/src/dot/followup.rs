@@ -109,121 +109,139 @@ pub(crate) fn set_paused(db: &mut Connection, conversation: &str, body: &Value) 
     Ok(json!({"id":id,"paused":paused}))
 }
 
-fn could_change(prompt: &str) -> bool {
-    let prompt = prompt.to_ascii_lowercase();
-    if [
-        "不用跟进",
-        "不用再跟进",
-        "不用再查",
-        "别再跟进",
-        "已经买了",
-        "已经下单",
-        "买到了",
-        "已买",
-        "已解决",
-        "不买了",
-        "i bought it",
-        "already bought",
-        "no need to follow",
-        "don't follow up",
-    ]
-    .iter()
-    .any(|end| prompt.contains(end))
-    {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Signal {
+    None,
+    Continue,
+    Review,
+}
+
+fn contains_any(text: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|phrase| text.contains(phrase))
+}
+
+fn starts_with_any(text: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|phrase| text.starts_with(phrase))
+}
+
+fn signal(prompt: &str) -> Signal {
+    let prompt = prompt.trim().to_ascii_lowercase();
+    if contains_any(
+        &prompt,
+        &[
+            "不用跟进",
+            "不用再跟进",
+            "不用再查",
+            "别再跟进",
+            "已经买了",
+            "已经下单",
+            "已用上券",
+            "买到了",
+            "已买",
+            "已解决",
+            "不买了",
+            "i bought it",
+            "already bought",
+            "no need to follow",
+            "don't follow up",
+        ],
+    ) {
+        return Signal::None;
     }
 
     let instruction = prompt
         .split(['：', ':', '“', '「'])
         .next()
-        .unwrap_or_default()
-        .trim();
-    let instruction = instruction
-        .strip_prefix("请")
-        .unwrap_or(instruction)
-        .trim_start();
-    let instruction = instruction
-        .strip_prefix("帮我")
-        .unwrap_or(instruction)
-        .trim_start();
-    let instruction = instruction.strip_prefix("please ").unwrap_or(instruction);
-    if [
-        "跟进",
-        "留意",
-        "有变化告诉我",
-        "有更新提醒我",
-        "有消息告诉我",
-        "到时提醒我",
-        "到时候提醒我",
-        "follow up",
-        "keep me posted",
-        "let me know when",
-    ]
-    .iter()
-    .any(|ask| instruction.starts_with(ask))
+        .unwrap_or_default();
+    let instruction = ["请", "帮我", "please "]
+        .into_iter()
+        .fold(instruction, |text, prefix| {
+            text.strip_prefix(prefix).unwrap_or(text).trim_start()
+        });
+    if starts_with_any(
+        instruction,
+        &[
+            "翻译",
+            "润色",
+            "改写",
+            "校对",
+            "写一",
+            "写点",
+            "写个",
+            "直接写",
+            "生成一",
+            "编一",
+            "编个",
+            "假设这是",
+            "translate ",
+            "rewrite ",
+            "proofread ",
+            "write a ",
+            "draft a ",
+        ],
+    ) || (instruction.starts_with('把')
+        && contains_any(
+            instruction,
+            &["译成", "译为", "翻译", "润色", "改写", "校对"],
+        ))
     {
-        return true;
+        return Signal::None;
     }
-    if [
-        "翻译",
-        "润色",
-        "改写",
-        "校对",
-        "写一",
-        "写点",
-        "直接写",
-        "生成一",
-        "编一",
-        "translate ",
-        "rewrite ",
-        "proofread ",
-        "write a ",
-    ]
-    .iter()
-    .any(|action| instruction.starts_with(action))
-        || (instruction.starts_with('把')
-            && ["译成", "译为", "翻译", "润色", "改写", "校对"]
-                .iter()
-                .any(|action| instruction.contains(action)))
-    {
-        return false;
+    if starts_with_any(
+        instruction,
+        &[
+            "跟进",
+            "留意",
+            "有变化告诉我",
+            "有更新提醒我",
+            "有消息告诉我",
+            "到时提醒我",
+            "到时候提醒我",
+            "follow up",
+            "keep me posted",
+            "let me know when",
+        ],
+    ) {
+        return Signal::Review;
     }
 
-    // Only a user's unresolved question about something that can change starts a review.
-    // Assistant answers frequently contain these words in examples or generated prose.
-    let changing_fact = [
-        "价格",
-        "优惠",
-        "报价",
-        "折扣",
-        "库存",
-        "现货",
-        "到货",
-        "开售",
-        "上市",
-        "发布",
-        "公布",
-        "公告",
-        "准信",
-        "档期",
-        "报名",
-        "名额",
-        "截止",
-        "开放",
-        "到期",
-        "price",
-        "discount",
-        "in stock",
-        "availability",
-        "deadline",
-        "announc",
-        "release date",
-    ]
-    .iter()
-    .any(|fact| prompt.contains(fact));
-    changing_fact
-        && [
+    // This gate only limits background model calls. The worker decides whether the user's
+    // pending choice is real, still open and can benefit from verifiable public information.
+    let awaiting = contains_any(
+        &prompt,
+        &[
+            "我先等",
+            "我再等",
+            "那我等",
+            "先不买",
+            "再等等",
+            "等等再",
+            "再观望",
+            "再拍板",
+            "再决定",
+            "才决定",
+            "等确定",
+            "等门店",
+            "等通知",
+            "等结果",
+            "等消息",
+            "等报价",
+            "等他们回",
+            "要等",
+            "还拿不准",
+            "先不定",
+            "waiting for",
+            "still deciding",
+            "hold off",
+            "i'll wait",
+            "wait and see",
+        ],
+    );
+    let uncertain = contains_any(
+        &prompt,
+        &[
             "什么时候",
+            "啥时候",
             "何时",
             "哪家",
             "哪里",
@@ -231,9 +249,12 @@ fn could_change(prompt: &str) -> bool {
             "是否",
             "多少",
             "还剩",
-            "还会有变化",
+            "能不能",
+            "可不可以",
+            "用得上吗",
             "还会变",
-            "会不会变",
+            "还会有变化",
+            "会不会",
             "有吗",
             "了吗",
             "还没",
@@ -242,22 +263,122 @@ fn could_change(prompt: &str) -> bool {
             "尚未",
             "待定",
             "待确认",
+            "确认一下",
             "想确认",
             "请确认",
-            "再拍板",
-            "再决定",
-            "才决定",
-            "等门店",
-            "等通知",
-            "等结果",
-            "等消息",
-            "等报价",
-            "waiting for",
+            "才知道",
+            "才有准话",
+            "没个准",
             "not yet confirmed",
-            "still deciding",
-        ]
-        .iter()
-        .any(|cue| prompt.contains(cue))
+            "is it still",
+            "will the ",
+            "will it ",
+            "when does ",
+            "when will ",
+            "does the ",
+            "is there ",
+            "how much ",
+            "can i use ",
+        ],
+    );
+    let public_change = contains_any(
+        &prompt,
+        &[
+            "价格",
+            "优惠",
+            "报价",
+            "折扣",
+            "用券",
+            "领券",
+            "补贴",
+            "库存",
+            "现货",
+            "到货",
+            "开售",
+            "上市",
+            "发布",
+            "公布",
+            "公告",
+            "准信",
+            "档期",
+            "报名",
+            "名额",
+            "截止",
+            "开放",
+            "到期",
+            "price",
+            "discount",
+            "coupon",
+            "in stock",
+            "availability",
+            "deadline",
+            "announc",
+            "release date",
+        ],
+    );
+    let later = contains_any(
+        &prompt,
+        &[
+            "今天晚",
+            "晚一点",
+            "晚点",
+            "傍晚",
+            "明天",
+            "后天",
+            "这两天",
+            "过几天",
+            "过两天",
+            "下周",
+            "周末",
+            "过段时间",
+            "到时候",
+            "到时再",
+            "才知道",
+            "才有准话",
+            "tomorrow",
+            "next week",
+            "later today",
+            "next month",
+        ],
+    );
+
+    if public_change && (uncertain || awaiting) || later && awaiting {
+        return Signal::Review;
+    }
+
+    let ack = prompt.trim_end_matches(['。', '！', '!', '，', ',', '.', '～', '~']);
+    if awaiting
+        || later && uncertain
+        || uncertain
+            && starts_with_any(
+                &prompt,
+                &["那", "这事", "这个", "它", "他们", "then ", "will it "],
+            )
+        || matches!(
+            ack,
+            "嗯" | "好"
+                | "好的"
+                | "行"
+                | "行吧"
+                | "明白了"
+                | "知道了"
+                | "谢谢"
+                | "ok"
+                | "okay"
+                | "thanks"
+        )
+    {
+        Signal::Continue
+    } else {
+        Signal::None
+    }
+}
+
+fn continues_review<'a>(prompts_newest_first: impl Iterator<Item = &'a str>) -> bool {
+    prompts_newest_first
+        .map(signal)
+        .find(|signal| *signal != Signal::Continue)
+        == Some(Signal::Review)
 }
 
 pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
@@ -286,19 +407,35 @@ pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
     let Some((conversation, provider, model, prompt)) = origin else {
         return Ok(());
     };
-    if !matches!(provider.as_str(), "deepseek" | "minimax" | "codex") || !could_change(&prompt) {
+    let current = signal(&prompt);
+    if current == Signal::None || !matches!(provider.as_str(), "deepseek" | "minimax" | "codex") {
         return Ok(());
     }
-    let mut turns = select(
+    let turns = select(
         db,
         "SELECT substr(prompt,1,1600),substr(message,1,2600) FROM jobs
-         WHERE conversation=?1 AND status='done'
+         WHERE conversation=?1 AND status='done' AND (id=?3 OR created>?2)
            AND (kind='chat' OR (kind='dot' AND followup_from IS NOT NULL))
          ORDER BY created DESC,id DESC LIMIT 4",
-        &[&conversation],
-        |row| Ok(json!({"user":row.get::<_, String>(0)?,"answer":row.get::<_, String>(1)?})),
+        &[&conversation, &(clock - MAX_AGE), &job],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
     )?;
-    turns.reverse();
+    if current == Signal::Continue
+        && !continues_review(
+            turns
+                .iter()
+                .map(|(user, _)| user.as_str())
+                .filter(|user| !user.trim().is_empty())
+                .skip(1),
+        )
+    {
+        return Ok(());
+    }
+    let turns: Vec<_> = turns
+        .into_iter()
+        .rev()
+        .map(|(user, answer)| json!({"user":user,"answer":answer}))
+        .collect();
     db.execute(
         "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,
                           followup_from,not_before)
@@ -444,7 +581,7 @@ pub(crate) fn finish(db: &Connection, id: &str, body: &Value, clock: f64) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::could_change;
+    use super::{Signal, continues_review, signal};
 
     #[test]
     fn schedules_unresolved_changes_instead_of_static_requests() {
@@ -455,6 +592,16 @@ mod tests {
             ),
             (
                 "两台样机我都相中了，店员说傍晚才给我个准信，我拿到纸条再拍板。你说我现在怎么安排？",
+                true,
+            ),
+            ("门店说明天才知道能不能用券，我先等等。", true),
+            ("那边说后天才有准话，我先等他们回我再决定。", true),
+            (
+                "The amount could move by tomorrow, so I'll wait and see.",
+                true,
+            ),
+            (
+                "Will the Northgate shop accept the Winter Phone coupon?",
                 true,
             ),
             ("这次活动什么时候公布报名价格？", true),
@@ -468,7 +615,21 @@ mod tests {
             ("I already bought it, no need to follow the price.", false),
             ("我已经买到了，不用再查优惠。", false),
         ] {
-            assert_eq!(could_change(prompt), expected, "{prompt}");
+            assert_eq!(signal(prompt) == Signal::Review, expected, "{prompt}");
         }
+    }
+
+    #[test]
+    fn tentative_short_replies_carry_only_a_recent_relevant_user_decision() {
+        let open = "门店说明天才知道能不能用券，我先等等。";
+        let waiting = "那我再等等。";
+        let closure = "我已经买了。";
+        let other = "请翻译这句话：有优惠再买。";
+        assert_eq!(signal(waiting), Signal::Continue);
+        assert_eq!(signal("好的。"), Signal::Continue);
+        assert!(continues_review([waiting, open].into_iter()));
+        assert!(!continues_review([waiting, closure, open].into_iter()));
+        assert!(!continues_review([other, open].into_iter()));
+        assert!(!continues_review([waiting, "你好"].into_iter()));
     }
 }

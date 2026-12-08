@@ -102,6 +102,15 @@ impl Replies {
         });
     }
 
+    pub(crate) fn partial_text(&self, id: &str) -> String {
+        self.0
+            .borrow()
+            .active
+            .get(id)
+            .filter(|reply| !reply.thinking)
+            .map_or_else(String::new, |reply| reply.text.clone())
+    }
+
     pub(crate) async fn wait(&self, cursor: Option<&str>) -> Updates {
         let mut receiver = self.0.subscribe();
         let after = {

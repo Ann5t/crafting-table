@@ -51,7 +51,7 @@ fn login_state(exe: &Path) -> Login {
         .args(["login", "status"])
         .env_remove("CODEX_API_KEY")
         .env_remove("OPENAI_API_KEY");
-    match process_output(status, None, Duration::from_secs(4), true, None) {
+    match process_output(status, None, Duration::from_secs(4), true, None, None) {
         Ok((exit, bytes)) => parse_login(exit.success(), &Zeroizing::new(bytes)),
         Err(_) => Login::Unavailable,
     }
@@ -461,6 +461,7 @@ pub(crate) fn chat(
         Duration::from_secs(if background { 55 } else { 240 }),
         false,
         Some(&mut event_line),
+        Some(reply),
     )?;
     if background {
         let mut finding = Value::Null;

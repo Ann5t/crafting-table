@@ -50,6 +50,7 @@ struct App {
     previews: Arc<Semaphore>,
     replies: replies::Replies,
     job_ready: Arc<Notify>,
+    reply_stopped: Arc<Notify>,
     cloud_codex: cloud_codex::CloudCodex,
 }
 
@@ -61,6 +62,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         previews: Arc::new(Semaphore::new(2)),
         replies: replies::Replies::new(),
         job_ready: Arc::new(Notify::new()),
+        reply_stopped: Arc::new(Notify::new()),
         cloud_codex: cloud_codex::CloudCodex::default(),
     };
     let owner_routes = Router::new()
@@ -141,6 +143,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
             "/api/jobs/{job}/retry",
             post(retry_task).layer(DefaultBodyLimit::max(SMALL_JSON)),
         )
+        .route("/api/jobs/{job}/stop", post(stop_reply))
         .route(
             "/api/jobs",
             post(submit)
@@ -699,6 +702,24 @@ async fn retry_task(
     Ok(Json(result))
 }
 
+async fn stop_reply(State(app): State<App>, Path(job): Path<String>) -> Result<Json<Value>> {
+    let id = crate::validate::uuid(&json!(job))?;
+    let replies = app.replies.clone();
+    let reply_stopped = app.reply_stopped.clone();
+    let stopped = app
+        .store
+        .run(move |_, db| {
+            let stopped = jobs::stop_reply(db, &id, &replies)?;
+            if stopped {
+                replies.refresh(Some(&id));
+                reply_stopped.notify_waiters();
+            }
+            Ok(stopped)
+        })
+        .await?;
+    Ok(Json(json!({"stopped":stopped})))
+}
+
 async fn submit(State(app): State<App>, input: JsonInput) -> Result<(StatusCode, Json<Value>)> {
     let body = payload(input)?;
     let created = app
@@ -782,10 +803,29 @@ async fn pulse(
     input: JsonInput,
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
-    app.store
-        .run(move |_, db| jobs::pulse(db, &device, &body))
-        .await
-        .map(Json)
+    if body["wait_for_stop"] != true {
+        return app
+            .store
+            .run(move |_, db| jobs::pulse(db, &device, &body))
+            .await
+            .map(Json);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        // Subscribe first so a stop cannot fall between the lease check and the wait.
+        let stopped = app.reply_stopped.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        let device = device.clone();
+        let body = body.clone();
+        let result = app
+            .store
+            .run(move |_, db| jobs::pulse(db, &device, &body))
+            .await?;
+        if result["active"] != true || tokio::time::timeout_at(deadline, stopped).await.is_err() {
+            return Ok(Json(result));
+        }
+    }
 }
 
 async fn material_tool(

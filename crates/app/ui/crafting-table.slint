@@ -20,7 +20,7 @@ export enum Action {
     project-timeline, more-project-timeline, record-timeline, browse-external-sources,
     add-external-source, remove-external-source, begin-research, choose-research-operation,
     submit-research, assign-conversation, move-chat-to-project, move-chat-to-independent,
-    open-job, show-full-chat, preview-media, turn-preview, save-preview, retry-job,
+    open-job, show-full-chat, preview-media, turn-preview, save-preview, stop-reply, retry-job,
     codex-login, codex-status, cloud-codex-login, cloud-codex-cancel, cloud-codex-open,
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
     set-followup, enable-assistant-notifications, retry-elsewhere
@@ -126,6 +126,7 @@ export struct TimelineItem {
     save-attachment: bool,
     save-reply: bool,
     save-pages: bool,
+    stop-reply: bool,
     retry-allowed: bool,
     retry-elsewhere: bool,
     retried-as: string,
@@ -730,7 +731,8 @@ component TurnCard inherits VerticalLayout {
             open => { root.action(Action.preview-media, root.turn.id, 0); }
         }
     }
-    if root.turn.status != "已完成" && root.turn.failure == "" && root.turn.live-reply == "" : Detail {
+    if root.turn.status != "已完成" && root.turn.status != "已停止回复" &&
+        root.turn.failure == "" && root.turn.live-reply == "" : Detail {
         text: root.turn.thinking ? "模型思考中" : root.turn.status;
         wrap: word-wrap;
     }
@@ -745,6 +747,18 @@ component TurnCard inherits VerticalLayout {
         blocks: root.turn.result != "" ? root.turn.result-blocks : root.turn.live-blocks;
         compact: root.compact;
         open-link(url) => { root.open-link(url); }
+    }
+    if root.turn.stop-reply : HorizontalLayout {
+        alignment: start;
+        ActionButton {
+            label: "停止回复";
+            leading-icon: Icons.stop;
+            enabled: !root.busy;
+            pressed => { root.action(Action.stop-reply, root.turn.id, 0); }
+        }
+    }
+    if root.turn.status == "已停止回复" : Detail {
+        text: root.turn.status;
     }
     if root.turn.failure != "" : Body { text: root.turn.failure; color: Theme.error; }
     if root.turn.recovery-hint != "" : Detail { text: root.turn.recovery-hint; wrap: word-wrap; }
