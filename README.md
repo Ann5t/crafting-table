@@ -6,14 +6,14 @@
 
 | 平台 | 安装包 |
 |---|---|
-| Windows | [0.3.3 x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.3/Crafting-Table-Setup-0.3.3-windows-x64.exe) |
-| Android 10 及以上 | [0.3.3 ARM64 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.3/Crafting-Table-0.3.3-android-arm64.apk) |
-| Linux 云服务器 | [0.3.3 x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.3/crafting-table-0.3.3-x86_64-unknown-linux-gnu.tar.gz) · [0.3.3 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.3/crafting-table-0.3.3-aarch64-unknown-linux-gnu.tar.gz) |
-| 树莓派（64 位系统） | [0.3.3 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.3/crafting-table-0.3.3-aarch64-unknown-linux-gnu.tar.gz) · [接入为独立执行端](packaging/linux/INSTALL.md#独立执行端) |
+| Windows | [0.3.4 x64 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.4/Crafting-Table-Setup-0.3.4-windows-x64.exe) |
+| Android 10 及以上 | [0.3.4 ARM64 签名 APK](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.4/Crafting-Table-0.3.4-android-arm64.apk) |
+| Linux 云服务器 | [0.3.4 x64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.4/crafting-table-0.3.4-x86_64-unknown-linux-gnu.tar.gz) · [0.3.4 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.4/crafting-table-0.3.4-aarch64-unknown-linux-gnu.tar.gz) |
+| 树莓派（64 位系统） | [0.3.4 ARM64 服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.4/crafting-table-0.3.4-aarch64-unknown-linux-gnu.tar.gz) · [接入为独立执行端](packaging/linux/INSTALL.md#独立执行端) |
 
-[0.3.3 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.3) · [SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.3/SHA256SUMS.txt)
+[0.3.4 发布说明](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.4) · [SHA-256](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.4/SHA256SUMS.txt)
 
-从旧版升级时，客户端和中枢都装到 0.3.3，才能使用停止回复和新版自动跟进。[服务端升级说明](packaging/linux/INSTALL.md#升级中心)
+客户端和中枢升级到 0.3.4 后，可以在项目资料中直接预览 PDF。[服务端升级说明](packaging/linux/INSTALL.md#升级中心)
 
 ## 从零部署
 

@@ -965,7 +965,11 @@ impl Session {
             },
             Action::OpenMaterial => {
                 if let Some((name, path)) = self.material_file(id) {
-                    self.gallery = Some(Gallery::stored_file(name, path));
+                    self.gallery = Some(Gallery::stored_file(
+                        name,
+                        path,
+                        self.state.supports("material_preview"),
+                    ));
                     self.request_preview(ui);
                 }
                 return;
@@ -1252,7 +1256,11 @@ impl Session {
                     revision.to_string(),
                 ];
                 if action == Action::PreviewVersion {
-                    self.gallery = Some(Gallery::stored_file(&version.name, path));
+                    self.gallery = Some(Gallery::stored_file(
+                        &version.name,
+                        path,
+                        self.state.supports("material_preview"),
+                    ));
                     self.request_preview(ui);
                     return;
                 }
@@ -1300,7 +1308,11 @@ impl Session {
             }
             Action::OpenOutput => {
                 if let Some((file, path)) = self.output_version(id, arg) {
-                    self.gallery = Some(Gallery::stored_file(&file.name, path));
+                    self.gallery = Some(Gallery::stored_file(
+                        &file.name,
+                        path,
+                        self.state.supports("material_preview"),
+                    ));
                     self.request_preview(ui);
                 }
                 return;
@@ -2895,7 +2907,7 @@ impl Session {
                         .unwrap_or("资料");
                     ui.set_material_name(name.into());
                     ui.set_material_active(material.is_some_and(|file| file.status == "active"));
-                    render_history(ui, &history);
+                    render_history(ui, &history, self.state.supports("material_preview"));
                     self.material_history = Some((id, history));
                     ui.set_pane(Pane::Versions);
                 }

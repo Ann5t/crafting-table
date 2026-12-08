@@ -72,6 +72,40 @@ pub(crate) fn version(
     Artifact::whole(blob, row.0, "application/octet-stream")
 }
 
+pub(crate) fn version_text(
+    db: &Connection,
+    project: &str,
+    material: &str,
+    revision: i64,
+) -> Result<String> {
+    const PREVIEW_CHARS: usize = 32_000;
+    let project = identifier(project)?;
+    let material = identifier(material)?;
+    let (name, mut text): (String, String) = db
+        .query_row(
+            "SELECT v.name,substr(v.extracted,1,?4) FROM material_versions v
+             JOIN materials m ON m.id=v.material
+             WHERE v.material=?1 AND v.project=?2 AND v.revision=?3 AND m.status<>'purged'",
+            params![material, project, revision, PREVIEW_CHARS as i64 + 1],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Problem::missing("指定版本目前不可读取。"))?;
+    let office = name.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["docx", "xlsx", "pptx"]
+            .iter()
+            .any(|format| ext.eq_ignore_ascii_case(format))
+    });
+    if !office || text.trim().is_empty() {
+        return Err(Problem::missing("该版本没有可预览的文字。可下载原件查看。"));
+    }
+    if let Some((boundary, _)) = text.char_indices().nth(PREVIEW_CHARS) {
+        text.truncate(boundary);
+        text.push_str("\n\n… 下载可查看完整文件。");
+    }
+    Ok(text)
+}
+
 pub(crate) fn timeline(db: &Connection, project: &str, before: f64, offset: u32) -> Result<Value> {
     let project = identifier(project)?;
     library::project_info(db, &project)?;

@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
-    sync::{Notify, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
 };
 use tokio_util::io::ReaderStream;
 
@@ -647,10 +647,7 @@ async fn media_preview(
     if page == 0 || !matches!(source.as_str(), "attachment" | "result") {
         return Err(Problem::missing("未找到该预览页。"));
     }
-    let permit = app
-        .previews
-        .try_acquire_owned()
-        .map_err(|_| Problem::new(StatusCode::TOO_MANY_REQUESTS, "预览正在处理，请稍后再试。"))?;
+    let permit = preview_permit(app.previews)?;
     let artifact = app
         .store
         .run(move |store, db| match source.as_str() {
@@ -668,7 +665,22 @@ async fn media_preview(
             _ => jobs::artifact(store, db, &job, format!("page-{page:04}.png")),
         })
         .await?;
-    let (image, pages) = previews::render(artifact, page, query.thumbnail, permit).await?;
+    render_preview(artifact, page, query.thumbnail, permit).await
+}
+
+fn preview_permit(previews: Arc<Semaphore>) -> Result<OwnedSemaphorePermit> {
+    previews
+        .try_acquire_owned()
+        .map_err(|_| Problem::new(StatusCode::TOO_MANY_REQUESTS, "预览正在处理，请稍后再试。"))
+}
+
+async fn render_preview(
+    artifact: Artifact,
+    page: u16,
+    thumbnail: bool,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response> {
+    let (image, pages) = previews::render(artifact, page, thumbnail, permit).await?;
     Ok((
         [
             ("content-type", "image/png"),

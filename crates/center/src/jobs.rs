@@ -427,6 +427,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "stop_reply",
                 "streamed_materials",
                 "material_history",
+                "material_preview",
                 "chat_material_saves",
                 "project_timeline",
                 "dot_sources",

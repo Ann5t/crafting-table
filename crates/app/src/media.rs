@@ -48,6 +48,26 @@ pub(crate) struct Gallery {
     stored_path: Option<Vec<String>>,
 }
 
+fn extension(name: &str) -> &str {
+    name.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+fn office(ext: &str) -> bool {
+    ["docx", "xlsx", "pptx"]
+        .iter()
+        .any(|format| ext.eq_ignore_ascii_case(format))
+}
+
+pub(crate) fn stored_kind(name: &str, version_preview: bool) -> MediaKind {
+    match extension(name).to_ascii_lowercase().as_str() {
+        "md" | "txt" | "json" | "csv" | "tsv" | "log" => MediaKind::Document,
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => MediaKind::Image,
+        "pdf" if version_preview => MediaKind::Pdf,
+        ext if version_preview && office(ext) => MediaKind::Document,
+        _ => MediaKind::File,
+    }
+}
+
 impl Gallery {
     pub(crate) fn open(ui: &MainWindow, id: &str, result_page: i32) -> Option<Self> {
         let rows = ui.get_turns();
@@ -91,13 +111,8 @@ impl Gallery {
         })
     }
 
-    pub(crate) fn stored_file(name: &str, path: Vec<String>) -> Self {
-        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
-        let kind = match ext.to_ascii_lowercase().as_str() {
-            "md" | "txt" | "json" | "csv" | "tsv" | "log" => MediaKind::Document,
-            "png" | "jpg" | "jpeg" | "webp" | "gif" => MediaKind::Image,
-            _ => MediaKind::File,
-        };
+    pub(crate) fn stored_file(name: &str, path: Vec<String>, version_preview: bool) -> Self {
+        let kind = stored_kind(name, version_preview);
         Self {
             items: vec![MediaItem {
                 title: name.into(),
@@ -106,7 +121,7 @@ impl Gallery {
                 page: 1,
             }],
             position: 1,
-            pdf_pages: None,
+            pdf_pages: (kind == MediaKind::Pdf).then_some(1),
             stored_path: Some(path),
         }
     }
@@ -149,11 +164,21 @@ impl Gallery {
             MediaKind::File | MediaKind::None => None,
             MediaKind::Document => Some(self.stored_path.as_ref().map_or_else(
                 || Command::AttachmentText(item.id.to_string()),
-                |path| Command::TextPreview(path.clone()),
+                |path| {
+                    let mut path = path.clone();
+                    if office(extension(&item.title)) {
+                        path.push("text".into());
+                    }
+                    Command::TextPreview(path)
+                },
             )),
             MediaKind::Image if let Some(path) = &self.stored_path => {
                 Some(Command::ImagePreview(path.clone()))
             }
+            MediaKind::Pdf if let Some(path) = &self.stored_path => Some(Command::PdfPreview {
+                path: path.clone(),
+                page: self.position as u16,
+            }),
             _ => Some(item.preview(
                 if self.pdf_pages.is_some() {
                     self.position as u16

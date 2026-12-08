@@ -67,6 +67,67 @@ def preview(url, path, owner, longest_edge, pages):
     return image
 
 
+def verify_material_previews(url, owner, project, pdf, first, second):
+    materials = f"/api/projects/{project}/materials"
+
+    def save(material, name, data, revision=None):
+        action = "upload" if revision is None else "replace"
+        body = {"action": action, "id": material, "name": name, "data": base64.b64encode(data).decode()}
+        if revision is not None:
+            body["revision"] = revision
+        return api(url, materials, owner, body)
+
+    pdf_id = str(uuid4())
+    original = f"{materials}/{pdf_id}/versions/1"
+    save(pdf_id, "复习资料.PDF", pdf)
+    assert preview(url, original + "/preview/1", owner, 1600, 2) == first
+    # Swap the existing PDF page references without changing object offsets.
+    swapped = pdf.replace(b"/Kids [ 3 0 R 4 0 R ]", b"/Kids [ 4 0 R 3 0 R ]", 1)
+    assert swapped != pdf
+    assert save(pdf_id, "复习资料.PDF", swapped, revision=1)["revision"] == 2
+    assert preview(url, f"{materials}/{pdf_id}/versions/2/preview/1", owner, 1600, 2) == second
+    # Page navigation and download from a previously opened version stay pinned after replacement.
+    assert preview(url, original + "/preview/1", owner, 1600, 2) == first
+    assert preview(url, original + "/preview/2", owner, 1600, 2) == second
+    assert api(url, original, owner, raw=True) == pdf
+    assert api(url, f"{materials}/{pdf_id}/versions/2", owner, raw=True) == swapped
+    assert "material_preview" in api(url, "/api/state", owner)["features"]
+
+    def word(text):
+        document = io.BytesIO()
+        with ZipFile(document, "w") as package:
+            package.writestr("word/document.xml", f"""
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body>
+                </w:document>""")
+        return document.getvalue()
+
+    word_id = str(uuid4())
+    original_word = word("复习提纲初稿")
+    save(word_id, "复习提纲.docx", original_word)
+    assert save(word_id, "复习提纲.docx", word("复习提纲定稿"), revision=1)["revision"] == 2
+    word_version = f"{materials}/{word_id}/versions/1"
+    assert api(url, word_version + "/text", owner, raw=True).decode() == "复习提纲初稿"
+    assert api(url, word_version, owner, raw=True) == original_word
+    assert api(url, f"{materials}/{word_id}/versions/2/text", owner, raw=True).decode() == "复习提纲定稿"
+    for address, token, code in [
+        (original + "/preview/1", None, 401),
+        (original + "/preview/0", owner, 404),
+        (original + "/preview/3", owner, 404),
+        (original.replace(project, str(uuid4()), 1) + "/preview/1", owner, 404),
+        (word_version + "/preview/1", owner, 404),
+        (word_version + "/text", None, 401),
+        (original + "/text", owner, 404),
+    ]:
+        try:
+            api(url, address, token, raw=True)
+        except HTTPError as error:
+            assert error.code == code, (address, error.code)
+        else:
+            raise AssertionError(f"invalid project preview request succeeded: {address}")
+    print("PASS current and pinned project material preview, Office text, original download and access scope")
+
+
 def healthy(url):
     return api(url, "/api/health") == {"service": "crafting-table", "protocol": 1, "ok": True}
 
@@ -660,6 +721,7 @@ def main():
             first = preview(url, pdf_preview + "/1", owner, 1600, 2)
             second = preview(url, pdf_preview + "/2", owner, 1600, 2)
             assert first != second
+            verify_material_previews(url, owner, project, pdf, first, second)
             thumbnail = preview(url, pdf_preview + "/1?thumbnail=true", owner, 320, 2)
             assert len(thumbnail) < len(first)
             for address, token, code in [

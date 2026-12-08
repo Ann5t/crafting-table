@@ -791,14 +791,17 @@ impl Connection {
             self.request("GET", &["api", "artifacts", job, &filename])?
         };
         let timeout = if thumbnail { 4 } else { 20 };
-        let response = checked(request.timeout(Duration::from_secs(timeout)).send()?)?;
-        let pages = response
-            .headers()
-            .get("x-crafting-table-pages")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse().ok());
-        let bytes = read_preview_bytes(response)?;
-        Ok((decode_preview(&bytes)?, pages))
+        request_preview(request, timeout)
+    }
+
+    pub fn pdf_preview(
+        &self,
+        path: &[&str],
+        page: u16,
+    ) -> Result<(SharedPixelBuffer<Rgba8Pixel>, Option<u16>), Error> {
+        let page = page.to_string();
+        let path: Vec<_> = path.iter().copied().chain(["preview", &page]).collect();
+        request_preview(self.request("GET", &path)?, 20)
     }
 
     pub fn image_preview(&self, path: &[&str]) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
@@ -1068,6 +1071,20 @@ impl Connection {
             .request(method, url)
             .header(reqwest::header::AUTHORIZATION, self.authorization.clone()))
     }
+}
+
+fn request_preview(
+    request: RequestBuilder,
+    timeout: u64,
+) -> Result<(SharedPixelBuffer<Rgba8Pixel>, Option<u16>), Error> {
+    let response = checked(request.timeout(Duration::from_secs(timeout)).send()?)?;
+    let pages = response
+        .headers()
+        .get("x-crafting-table-pages")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok());
+    let bytes = read_preview_bytes(response)?;
+    Ok((decode_preview(&bytes)?, pages))
 }
 
 fn read_preview_bytes(response: Response) -> Result<Vec<u8>, Error> {

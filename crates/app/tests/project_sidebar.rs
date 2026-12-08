@@ -1,7 +1,7 @@
 #![cfg(not(target_os = "android"))]
 
 use crafting_table_app::{
-    Action, ConversationTransfer, Entry, MainWindow, NameDialog, Pane, SearchItem,
+    Action, ConversationTransfer, Entry, MainWindow, NameDialog, Pane, SearchItem, SettingsTab,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -32,6 +32,57 @@ fn model(entries: Vec<Entry>) -> ModelRc<Entry> {
 }
 
 #[test]
+fn long_model_settings_choices_use_the_available_row_width() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_tab(SettingsTab::Models);
+    ui.set_model_settings_labels(
+        Rc::new(VecModel::from(vec![
+            SharedString::from("OpenRouter compatible model gateway"),
+            SharedString::from("MiniMax API and speech"),
+        ]))
+        .into(),
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    ui.on_action({
+        let events = events.clone();
+        move |action, _, index| {
+            if action == Action::ChooseDefaultProvider {
+                events.borrow_mut().push(index);
+            }
+        }
+    });
+    window.set_size(PhysicalSize::new(360, 700));
+    ui.show().unwrap();
+    window.draw_if_needed(|renderer| {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 700];
+        renderer.render(&mut pixels, 360);
+    });
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        events.take()
+    };
+    let first_row = (120..285)
+        .step_by(4)
+        .find(|&y| click(225., y as f32) == [0])
+        .expect("the long provider choice extends beyond a fixed column");
+    assert!(
+        (first_row + 40..first_row + 100)
+            .step_by(4)
+            .any(|y| click(42., y as f32) == [1]),
+        "the next provider remains clickable on the following row"
+    );
+}
+
+#[test]
 fn search_results_open_from_the_main_row_and_hide_when_editing() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
@@ -40,8 +91,49 @@ fn search_results_open_from_the_main_row_and_hide_when_editing() {
     ui.set_connected(true);
     ui.set_settings_open(false);
     ui.set_selected_project("work".into());
-    ui.set_pane(Pane::Search);
-    ui.set_search_text("迎新".into());
+    ui.set_history_available(true);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    ui.on_action({
+        let events = events.clone();
+        move |action, id, _| {
+            if matches!(
+                action,
+                Action::Search | Action::OpenSearchResult | Action::CiteSearchResult
+            ) {
+                events.borrow_mut().push((action, id.to_string()));
+            }
+        }
+    });
+    ui.show().unwrap();
+    let draw = || {
+        window.draw_if_needed(|renderer| {
+            let mut buffer = vec![slint::Rgb8Pixel::default(); 1080 * 690];
+            renderer.render(&mut buffer, 1080);
+        });
+    };
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    let key = |text: SharedString| {
+        ui.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        ui.window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    draw();
+    click(48., 74.);
+    assert_eq!(ui.get_pane(), Pane::Search);
+    draw();
+    key("迎".into());
+    key("新".into());
+    key(Key::Return.into());
+    assert_eq!(ui.get_search_text(), "迎新", "search is ready to type in");
+    assert_eq!(events.take(), [(Action::Search, String::new())]);
     ui.set_search_results(
         Rc::new(VecModel::from(vec![SearchItem {
             key: "chat:welcome".into(),
@@ -53,28 +145,7 @@ fn search_results_open_from_the_main_row_and_hide_when_editing() {
         .into(),
     );
     ui.set_search_done(true);
-    let events = Rc::new(RefCell::new(Vec::new()));
-    ui.on_action({
-        let events = events.clone();
-        move |action, id, _| {
-            if matches!(action, Action::OpenSearchResult | Action::CiteSearchResult) {
-                events.borrow_mut().push((action, id.to_string()));
-            }
-        }
-    });
-    ui.show().unwrap();
-    window.draw_if_needed(|renderer| {
-        let mut buffer = vec![slint::Rgb8Pixel::default(); 1080 * 690];
-        renderer.render(&mut buffer, 1080);
-    });
-    let click = |x, y| {
-        let position = LogicalPosition::new(x, y);
-        let button = PointerEventButton::Left;
-        ui.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        ui.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
-    };
+
     let row_y = (145..245)
         .step_by(4)
         .find(|&y| {
@@ -97,12 +168,7 @@ fn search_results_open_from_the_main_row_and_hide_when_editing() {
     );
 
     click(540., 91.);
-    ui.window().dispatch_event(WindowEvent::KeyPressed {
-        text: Key::Backspace.into(),
-    });
-    ui.window().dispatch_event(WindowEvent::KeyReleased {
-        text: Key::Backspace.into(),
-    });
+    key(Key::Backspace.into());
     assert_eq!(ui.get_search_text(), "迎");
     assert!(!ui.get_search_done());
     click(540., row_y as f32);

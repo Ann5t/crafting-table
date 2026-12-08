@@ -18,6 +18,14 @@ use crate::{
 
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 
+pub(crate) fn is_pdf(artifact: &Artifact) -> bool {
+    artifact.mime == "application/pdf"
+        || artifact
+            .name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
+}
+
 pub(crate) async fn render(
     artifact: Artifact,
     page: u16,
@@ -25,12 +33,7 @@ pub(crate) async fn render(
     permit: OwnedSemaphorePermit,
 ) -> Result<(Vec<u8>, String)> {
     let size = if thumbnail { 320 } else { 1600 };
-    let pdf = artifact.mime == "application/pdf"
-        || artifact
-            .name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"));
-    if pdf {
+    if is_pdf(&artifact) {
         let (mut file, _permit) =
             task::spawn_blocking(move || pdf_input(artifact.blob).map(|file| (file, permit)))
                 .await

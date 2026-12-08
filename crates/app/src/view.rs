@@ -543,7 +543,7 @@ pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: 
     ui.set_model_status(status.into());
 }
 
-pub(crate) fn render_history(ui: &MainWindow, history: &MaterialHistory) {
+pub(crate) fn render_history(ui: &MainWindow, history: &MaterialHistory, version_preview: bool) {
     let focus = ui.get_focused_version_sha();
     let revision = ui.get_focused_version_revision().parse::<u64>().ok();
     let requested = history
@@ -571,7 +571,7 @@ pub(crate) fn render_history(ui: &MainWindow, history: &MaterialHistory) {
                 label: format!(
                     "{}第 {} 版 · {}",
                     if Some(version.revision) == requested {
-                        "命中 "
+                        "已定位 · "
                     } else {
                         ""
                     },
@@ -587,6 +587,8 @@ pub(crate) fn render_history(ui: &MainWindow, history: &MaterialHistory) {
                 )
                 .into(),
                 checksum: version.sha.as_str().into(),
+                previewable: crate::media::stored_kind(&version.name, version_preview)
+                    != MediaKind::File,
             })
             .collect(),
     ));

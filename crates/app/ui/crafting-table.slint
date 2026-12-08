@@ -2,7 +2,7 @@ import { AboutSlint, ScrollView } from "std-widgets.slint";
 import { MessageBlock, RichMessage } from "rich-message.slint";
 export { MessageBlock, MessageBlockKind, MessageCell, MessageSpan, MessageTableRow } from "rich-message.slint";
 import {
-    ActionButton, Body, CheckBox, ChoiceChip, ChoiceGrid, ChoiceStrip, ComboBox, Detail, DialogBody, FieldLabel,
+    ActionButton, Body, CheckBox, ChoiceChip, ChoiceStrip, ComboBox, Detail, DialogBody, FieldLabel,
     Icon, Icons, Label, LineEdit, MenuButton, Modal, PopupSurface, Rule, SectionTitle, SecretField,
     Surface, TextEdit, Theme, Title
 } from "design.slint";
@@ -58,6 +58,7 @@ export struct VersionItem {
     label: string,
     detail: string,
     checksum: string,
+    previewable: bool,
 }
 
 export struct DeviceItem {
@@ -2165,11 +2166,9 @@ export component MainWindow inherits Window {
                             alignment: start;
                             spacing: Theme.inset;
                             SectionTitle { text: "服务商"; }
-                            ChoiceGrid {
+                            OptionChips {
                                 choices: root.model-settings-labels;
                                 selected-index: root.default-provider;
-                                cell-minimum: max(102px, 6rem);
-                                cell-maximum: 142px;
                                 enabled: !root.busy;
                                 selected(index) => { root.action(Action.choose-default-provider, "", index); }
                             }
@@ -2261,10 +2260,9 @@ export component MainWindow inherits Window {
                                 }
                             }
                             SectionTitle { text: root.model-is-default ? "聊天默认模型" : "此连接的默认模型"; }
-                            ChoiceGrid {
+                            OptionChips {
                                 choices: root.default-model-labels;
                                 selected-index: root.default-model-choice;
-                                cell-minimum: max(140px, 8rem);
                                 limit: root.show-all-models ? root.default-model-labels.length : max(6, root.custom-model ? 0 : root.default-model-choice + 1);
                                 enabled: !root.busy;
                                 selected(index) => { root.action(Action.choose-default-model, "", index); }
@@ -2319,7 +2317,7 @@ export component MainWindow inherits Window {
                                 text: root.default-effort-status;
                                 wrap: word-wrap;
                             }
-                            if root.default-effort-labels.length > 0 : ChoiceGrid {
+                            if root.default-effort-labels.length > 0 : OptionChips {
                                 choices: root.default-effort-labels;
                                 selected-index: root.default-effort-choice;
                                 enabled: !root.busy;
@@ -2773,6 +2771,7 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         search-entry := LineEdit {
+                            init => { if !root.use-window-insets { self.focus(); } }
                             text <=> root.search-text;
                             placeholder-text: "多个关键词用空格隔开";
                             accessible-label: "搜索关键词";
@@ -2895,8 +2894,8 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             alignment: start;
                             spacing: 5px;
-                            ActionButton {
-                                label: "打开该版本";
+                            if version.previewable : ActionButton {
+                                label: "预览此版本";
                                 leading-icon: Icons.file;
                                 enabled: !root.busy && root.material-active;
                                 pressed => { root.action(Action.preview-version, version.id, 0); }
@@ -3237,12 +3236,14 @@ export component MainWindow inherits Window {
                 spacing: 10px;
                 cross-axis-alignment: center;
                 ActionButton {
-                    label: "上一张";
+                    label: root.preview-kind == MediaKind.pdf ? "上一页" : "上一张";
                     icon-path: Icons.previous;
                     framed: true;
                     enabled: !root.preview-loading && !root.busy && root.preview-position > 1;
                     pressed => { root.action(Action.turn-preview, "", -1); }
-                    Tooltip { text: @markdown("上一张"); }
+                    Tooltip {
+                        text: root.preview-kind == MediaKind.pdf ? @markdown("上一页") : @markdown("上一张");
+                    }
                 }
                 Detail {
                     width: 74px;
@@ -3250,12 +3251,14 @@ export component MainWindow inherits Window {
                     text: root.preview-position + " / " + root.preview-count;
                 }
                 ActionButton {
-                    label: "下一张";
+                    label: root.preview-kind == MediaKind.pdf ? "下一页" : "下一张";
                     icon-path: Icons.next;
                     framed: true;
                     enabled: !root.preview-loading && !root.busy && root.preview-position < root.preview-count;
                     pressed => { root.action(Action.turn-preview, "", 1); }
-                    Tooltip { text: @markdown("下一张"); }
+                    Tooltip {
+                        text: root.preview-kind == MediaKind.pdf ? @markdown("下一页") : @markdown("下一张");
+                    }
                 }
             }
         }

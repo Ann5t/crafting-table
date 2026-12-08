@@ -240,6 +240,10 @@ pub(crate) enum Command {
     AttachmentText(String),
     TextPreview(Vec<String>),
     ImagePreview(Vec<String>),
+    PdfPreview {
+        path: Vec<String>,
+        page: u16,
+    },
     StopReply(String),
     RetryJob {
         previous: String,
@@ -831,6 +835,11 @@ impl<'a> Worker<'a> {
                 let path: Vec<_> = path.iter().map(String::as_str).collect();
                 let image = connection.image_preview(&path)?;
                 Ok(Event::Preview { pages: None, image })
+            }
+            Command::PdfPreview { path, page } => {
+                let path: Vec<_> = path.iter().map(String::as_str).collect();
+                let (image, pages) = connection.pdf_preview(&path, page)?;
+                Ok(Event::Preview { pages, image })
             }
             Command::StopReply(job) => {
                 #[derive(serde::Deserialize)]

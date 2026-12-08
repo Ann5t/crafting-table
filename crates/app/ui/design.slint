@@ -351,42 +351,6 @@ export component ChoiceChip inherits ActionButton {
     accessible-checked: root.selected;
 }
 
-export component ChoiceGrid inherits Rectangle {
-    in property <[string]> choices;
-    in property <int> selected-index;
-    in property <int> limit: root.choices.length;
-    in property <length> cell-minimum: 140px;
-    in property <length> cell-maximum: 164px;
-    in property <int> max-columns: 3;
-    in property <bool> touch-target: Theme.mobile;
-    in property <bool> enabled: true;
-    callback selected(int);
-
-    property <int> columns: max(1, min(root.max-columns,
-        floor((root.width + Theme.gap) / (root.cell-minimum + Theme.gap))));
-    property <int> visible-count: min(root.choices.length, root.limit);
-    property <length> cell-width: min(root.cell-maximum,
-        (root.width - Theme.gap * (root.columns - 1)) / root.columns);
-    property <length> cell-height: Theme.target-height(1rem, root.touch-target);
-    min-width: 0px;
-    horizontal-stretch: 1;
-    height: max(0px, ceil(root.visible-count / root.columns) * (root.cell-height + Theme.gap) - Theme.gap);
-
-    for choice[index] in root.choices : ChoiceChip {
-        visible: index < root.visible-count;
-        x: (index - floor(index / root.columns) * root.columns) * (root.cell-width + Theme.gap);
-        y: floor(index / root.columns) * (root.cell-height + Theme.gap);
-        width: root.cell-width;
-        height: root.cell-height;
-        label: choice;
-        side-padding: Theme.gap;
-        touch-target: root.touch-target;
-        enabled: root.enabled && self.visible;
-        selected: index == root.selected-index;
-        pressed => { root.selected(index); }
-    }
-}
-
 export component Modal inherits Rectangle {
     in property <length> panel-width;
     in property <length> panel-height;

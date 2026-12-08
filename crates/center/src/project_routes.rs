@@ -1,6 +1,10 @@
-use super::{App, JsonInput, SMALL_JSON, download, payload};
+use super::{App, JsonInput, SMALL_JSON, download, payload, preview_permit, render_preview};
 use crate::{
-    discovery, error::Result, library::chat_materials, project_history, research, storage::now,
+    discovery,
+    error::{Problem, Result},
+    library::chat_materials,
+    previews, project_history, research,
+    storage::now,
 };
 use axum::{
     Json, Router,
@@ -24,6 +28,14 @@ pub(super) fn routes() -> Router<App> {
         .route(
             "/api/projects/{p}/materials/{id}/versions/{revision}",
             get(version),
+        )
+        .route(
+            "/api/projects/{p}/materials/{id}/versions/{revision}/preview/{page}",
+            get(version_preview),
+        )
+        .route(
+            "/api/projects/{p}/materials/{id}/versions/{revision}/text",
+            get(version_text),
         )
         .layer(DefaultBodyLimit::max(SMALL_JSON))
 }
@@ -101,6 +113,34 @@ async fn version(
     )
     .await
 }
+
+async fn version_preview(
+    State(app): State<App>,
+    Path((project, id, revision, page)): Path<(String, String, i64, u16)>,
+) -> Result<Response> {
+    if page == 0 {
+        return Err(Problem::missing("未找到该预览页。"));
+    }
+    let permit = preview_permit(app.previews)?;
+    let artifact = app
+        .store
+        .run(move |store, db| project_history::version(store, db, &project, &id, revision))
+        .await?;
+    if !previews::is_pdf(&artifact) {
+        return Err(Problem::missing("该版本没有 PDF 预览。可下载原件查看。"));
+    }
+    render_preview(artifact, page, false, permit).await
+}
+
+async fn version_text(
+    State(app): State<App>,
+    Path((project, id, revision)): Path<(String, String, i64)>,
+) -> Result<String> {
+    app.store
+        .run(move |_, db| project_history::version_text(db, &project, &id, revision))
+        .await
+}
+
 async fn sources(State(app): State<App>, Path(p): Path<String>) -> Result<Json<Value>> {
     app.store
         .run(move |_, db| discovery::sources(db, &p))
