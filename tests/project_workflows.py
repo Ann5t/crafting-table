@@ -141,14 +141,20 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             id=uid()
             call(f"/api/projects/{project}/materials",{"action":"upload","id":id,"name":name,"data":base64.b64encode(data).decode()})
             return id
-        def outputs(j,p):
-            mats=[m for m in call("/api/state")["materials"] if m["project"]==p]
-            matches=[]
-            for m in mats:
-                history=call(f"/api/projects/{p}/materials/{m['id']}/history")
-                if any(ref["job"]==j["id"] for ref in history["produced_by"]):matches.append(m)
-            assert len(matches)==1,matches
-            return matches[0]
+        def save_output(job, project):
+            output, = job["outputs"]
+            materials = f"/api/projects/{project}/materials"
+            assert all(item["id"] != output["id"] for item in call("/api/state")["materials"])
+
+            request = {"job": job["id"], "part": output["id"]}
+            saved = call(f"{materials}/from-chat", request)
+            assert call(f"{materials}/from-chat", request) == saved
+
+            material = next(item for item in call("/api/state")["materials"] if item["id"] == saved["id"])
+            assert material["project"] == project and material["sha"] == output["sha"]
+            history = call(f"{materials}/{material['id']}/history")
+            assert any(source["job"] == job["id"] for source in history["produced_by"])
+            return material
         try:
             start(center,"--data",state,"serve","--port",str(port))
             until(lambda: healthy(root_url))
@@ -174,17 +180,17 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             else:raise AssertionError("cross-project read")
             base={"kind":"research","project":p,"target":"desktop","prompt":"核对项目输入"}
             job=launch_job(dict(base,operation="storage-store",material=m,revision=1))
-            receipt=outputs(job,p)
+            receipt=save_output(job,p)
             restored=launch_job(dict(base,operation="storage-fetch",material=receipt["id"],revision=1))
-            artifact=outputs(restored,p)
+            artifact=save_output(restored,p)
             assert call(f"/api/projects/{p}/materials/{artifact['id']}",raw=True)==b"original 1"
             if large_files:
                 stored_large = launch_job(dict(base, operation="storage-store", material=source_id, revision=1), 190)
-                receipt_large = outputs(stored_large, p)
+                receipt_large = save_output(stored_large, p)
                 fetched_large = launch_job(
                     dict(base, operation="storage-fetch", material=receipt_large["id"], revision=1), 190
                 )
-                large_result = outputs(fetched_large, p)
+                large_result = save_output(fetched_large, p)
                 result_path = f"/api/projects/{p}/materials/{large_result['id']}"
                 assert streamed_digest(port, result_path, owner_key) == (source_size, source_digest)
                 prior = call(f"/api/projects/{p}/materials/{source_id}/history")
@@ -241,13 +247,13 @@ def check(center,worker,matlab=False,codex=False,large_files=False,gpu=False):
             assert any(i["archived"] for i in call("/api/search?q=%E6%98%9F%E7%82%B9")["results"] if i["kind"]=="notice")
             if matlab:
                 sim=launch_job(dict(base,operation="thermal-sim"),200)
-                result=outputs(sim,p)
+                result=save_output(sim,p)
                 data=json.loads(call(f"/api/projects/{p}/materials/{result['id']}",raw=True))
                 assert len(data["ratios"])==4 and data["solver"]=="MATLAB ode45"
                 print("MATLAB",data["matlab_release"],"numeric solver verified",flush=True)
             if gpu:
                 job = launch_job(dict(base, operation="gpu-compute"), 180)
-                result = outputs(job, p)
+                result = save_output(job, p)
                 data = json.loads(call(f"/api/projects/{p}/materials/{result['id']}", raw=True))
                 assert data["format"] == "gpu-fft-v1" and data["peak_bin"] == 17
                 print("MATLAB GPU FFT verified", data["device"], flush=True)
