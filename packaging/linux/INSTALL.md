@@ -6,22 +6,22 @@
 
 ## 首次部署
 
-在云安全组和系统防火墙放行公网 TCP 443。选择域名时，把 DNS 指向这台云机。也可以直接用自己的固定公网 IPv4 或 IPv6。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
+在云安全组和系统防火墙放行公网 TCP 443。选择域名时，把 DNS 指向这台云机。也可以直接用自己的固定公网 IPv4 或 IPv6。选择独立 HTTPS 安装时，云机的 TCP 443 需要空闲。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
 
-在电脑下载与云机架构对应的 Linux 包，然后上传并登录服务器。把示例中的 SSH 用户、公网 IP 与包名换成你自己的。[工作台发行包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.0)
+在电脑上登录 GitHub，从发布页下载适合云机的服务包。打开终端，进入安装包所在目录。下面以 x64 为例，换成自己的 SSH 用户和公网 IP。ARM64 机器把命令里的 `x86_64` 换成 `aarch64`。 [工作台 0.3.4 安装包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.4)
 
 ```sh
-scp ./crafting-table-版本-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+scp ./crafting-table-0.3.4-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
 ssh ubuntu@203.0.113.10
 ```
 
-在云机上解压后运行安装器。把示例包名换成下载的包名。
+以下命令在已登录的云机执行。Ubuntu 或 Debian 可用前两行安装 Python、证书和 PDF 工具。
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y ca-certificates python3
-tar -xzf ~/crafting-table-版本-x86_64-unknown-linux-gnu.tar.gz
-cd ~/crafting-table-版本-x86_64-unknown-linux-gnu
+sudo apt-get install -y ca-certificates python3 poppler-utils
+tar -xzf ~/crafting-table-0.3.4-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-0.3.4-x86_64-unknown-linux-gnu
 sudo ./install-server.sh --guided
 ```
 
@@ -119,17 +119,22 @@ sudo chown -R crafting-table:crafting-table /var/lib/crafting-table-restored
 
 ## 独立执行端
 
-首次接入独立设备时，在中心机器上为它生成专属配对文件。将示例中的 HTTPS 地址换成实际的公网中心地址。只把这份设备文件交给对应设备。
+1. 在云服务器为树莓派生成配对文件。换成客户端连接时使用的 HTTPS 地址。第二行将文件复制到 SSH 登录用户的主目录，方便通过 SFTP 取走。
 
-```sh
-sudo -u crafting-table /usr/local/bin/crafting-table-center --data /var/lib/crafting-table pair pi4 --server https://worktable.example.com --out /var/lib/crafting-table/pi4.device.json
-```
+   ```sh
+   sudo -u crafting-table /usr/local/bin/crafting-table-center --data /var/lib/crafting-table pair pi4 --server https://worktable.example.com --out /var/lib/crafting-table/pi4.device.json
+   sudo install -m 600 -o "$(id -un)" -g "$(id -gn)" /var/lib/crafting-table/pi4.device.json "$HOME/pi4.device.json"
+   ```
 
-在板上解压 Linux 服务包，再用收到的设备文件安装独立执行端。
+2. 把 `pi4.device.json` 和 Linux ARM64 安装包传到树莓派的主目录。SSH 登录树莓派，运行以下命令。
 
-```sh
-sudo ./install-server.sh --worker-only --device-config ./pi4.device.json
-```
+   ```sh
+   tar -xzf ~/crafting-table-0.3.4-aarch64-unknown-linux-gnu.tar.gz
+   cd ~/crafting-table-0.3.4-aarch64-unknown-linux-gnu
+   sudo ./install-server.sh --worker-only --device-config ~/pi4.device.json
+   ```
+
+3. 在工作台的「设置 → 设备」看到 `pi4` 在线后，可在聊天的对话选项里选择它。
 
 升级已使用 systemd 的独立执行端时，只需在新版解压目录运行 `sudo ./install-server.sh --worker-only`。需要同时切换公网入口时加上 `--server`，安装器更新配对地址并保留设备 ID 和凭据。此前通过终端手动启动的旧执行端，先退出旧进程，再以原先使用的配对文件执行首次安装命令。
 
