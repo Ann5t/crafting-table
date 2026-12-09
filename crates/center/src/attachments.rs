@@ -13,6 +13,7 @@ use crate::{
     validate::{MAX_INPUT, decode, identifier},
 };
 
+mod audio;
 pub(crate) mod batch;
 pub(crate) mod reader;
 

@@ -35,6 +35,17 @@ sudo ./install-server.sh --connection-code
 
 公网引导安装使用独立的 `crafting-table-https` 服务，按需下载并校验 Caddy。云机无法下载时，可在电脑下载该架构的官方 `.tar.gz` 包并上传，安装时加上 `--caddy-archive 文件路径`。已有反向代理或使用 0.2.4 时，沿用下文的[公网 HTTPS 入口](#公网-https-入口)。[Caddy v2.11.9 发行包](https://github.com/caddyserver/caddy/releases/tag/v2.11.9) · [Let's Encrypt TCP 443 证书验证](https://letsencrypt.org/docs/challenge-types/#tls-alpn-01)
 
+## 扫描 PDF 和语音附件
+
+在运行中枢的 Debian 或 Ubuntu 机器上安装中文 OCR 和音频解码器。语音模型单独下载，约 240 MB。转写在中枢本机完成。
+
+```sh
+sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-chi-sim ffmpeg
+sudo python3 install-media.py
+```
+
+现有中枢也可运行这两步。已有可执行文件时，可以通过中枢服务环境配置 `CRAFTING_TABLE_TESSERACT_BIN` 或 `CRAFTING_TABLE_FFMPEG_BIN`。中枢默认识别简体中文和英文，可用 `CRAFTING_TABLE_OCR_LANG` 指定已安装的识别语言。语音资产默认保存在 `/usr/local/lib/crafting-table/sensevoice`，也可将 `CRAFTING_TABLE_SENSEVOICE_DIR` 指向另一个已安装目录。云机无法直接下载时，安装脚本可用 `--assets` 读取电脑上预先下载并传到云机的固定版本文件。 [SenseVoice 模型](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07) · [离线运行时](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3)
+
 ## 升级中心
 
 先让执行端完成正在运行的任务。在新版服务包的解压目录运行安装器。已配置的同机执行端会一起更新。

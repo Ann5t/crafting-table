@@ -48,33 +48,137 @@ fn mobile_swipes_open_and_close_navigation_without_stealing_vertical_scroll() {
         let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 680];
         renderer.render(&mut pixels, 360);
     });
-    let swipe = |a: (f32, f32), b: (f32, f32)| {
-        let button = PointerEventButton::Left;
+    let press = |x, y| {
         ui.window().dispatch_event(WindowEvent::PointerPressed {
-            position: LogicalPosition::new(a.0, a.1),
-            button,
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
         });
-        for step in [0.25, 0.6, 1.] {
-            clock.set(clock.get() + Duration::from_millis(12));
-            ui.window().dispatch_event(WindowEvent::PointerMoved {
-                position: LogicalPosition::new(a.0 + (b.0 - a.0) * step, a.1 + (b.1 - a.1) * step),
-            });
-        }
+    };
+    let move_to = |x, y| {
+        clock.set(clock.get() + Duration::from_millis(16));
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+    };
+    let release = |x, y| {
         ui.window().dispatch_event(WindowEvent::PointerReleased {
-            position: LogicalPosition::new(b.0, b.1),
-            button,
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
         });
-        clock.set(clock.get() + Duration::from_millis(150));
+        clock.set(clock.get() + Duration::from_millis(220));
         slint::platform::update_timers_and_animations();
     };
-    swipe((68., 170.), (90., 370.));
+
+    press(65., 160.);
+    move_to(101., 163.);
+    assert_eq!(ui.get_navigation_reveal(), 36.);
     assert!(!ui.get_nav_open());
-    swipe((68., 170.), (265., 175.));
+    release(101., 163.);
+    assert!(!ui.get_nav_open());
+    assert_eq!(ui.get_navigation_reveal(), 0.);
+
+    press(65., 160.);
+    move_to(103., 165.);
+    assert_eq!(ui.get_navigation_reveal(), 38.);
+    move_to(224., 166.);
+    assert_eq!(ui.get_navigation_reveal(), 159.);
+    release(224., 166.);
     assert!(ui.get_nav_open());
-    swipe((270., 170.), (71., 178.));
+    assert_eq!(ui.get_navigation_reveal(), 360.);
+
+    press(285., 200.);
+    move_to(215., 205.);
+    assert_eq!(ui.get_navigation_reveal(), 290.);
+    move_to(115., 203.);
+    release(115., 203.);
     assert!(!ui.get_nav_open());
+    assert_eq!(ui.get_navigation_reveal(), 0.);
+
     ui.set_settings_open(true);
-    swipe((68., 170.), (265., 175.));
+    press(65., 160.);
+    move_to(224., 166.);
+    release(224., 166.);
+    assert!(!ui.get_nav_open());
+}
+
+#[test]
+fn long_mobile_chat_keeps_scrolling_during_reply_layout_updates() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::from_millis(5)));
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), clock.clone()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_follow_latest(false);
+    ui.set_conversation_offset(-700.);
+    let content = "A long reply. The next paragraph gives more details.\n".repeat(22);
+    let turns = Rc::new(VecModel::from(
+        (0..24)
+            .map(|index| TimelineItem {
+                id: index.to_string().into(),
+                prompt: "Read this answer".into(),
+                result: content.as_str().into(),
+                status: "已完成".into(),
+                ..TimelineItem::default()
+            })
+            .collect::<Vec<_>>(),
+    ));
+    ui.set_turns(turns.clone().into());
+    window.set_size(PhysicalSize::new(360, 680));
+    ui.show().unwrap();
+    let draw = || {
+        clock.set(clock.get() + Duration::from_millis(16));
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|renderer| {
+            let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 680];
+            renderer.render(&mut pixels, 360);
+        });
+    };
+    let press = |x, y| {
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+    };
+    let move_to = |x, y| {
+        ui.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+        draw();
+    };
+    let release = |x, y| {
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(x, y),
+            button: PointerEventButton::Left,
+        });
+    };
+    draw();
+    assert_eq!(ui.get_conversation_offset(), -700.);
+
+    press(150., 180.);
+    move_to(205., 274.);
+    let moving_up = ui.get_conversation_offset();
+    assert!(
+        moving_up > -700.,
+        "a fast diagonal vertical drag reaches the chat"
+    );
+    turns.push(TimelineItem {
+        id: "streaming".into(),
+        live_reply: content.as_str().into(),
+        ..TimelineItem::default()
+    });
+    draw();
+    assert_eq!(ui.get_conversation_offset(), moving_up);
+    move_to(220., 410.);
+    assert!(ui.get_conversation_offset() > moving_up);
+    release(220., 410.);
+
+    press(185., 440.);
+    move_to(210., 220.);
+    assert!(ui.get_conversation_offset() < moving_up);
+    release(210., 220.);
+    assert!(!ui.get_follow_latest());
     assert!(!ui.get_nav_open());
 }
 

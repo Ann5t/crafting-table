@@ -28,7 +28,7 @@ const TEXT_EXTENSIONS: [&str; 12] = [
 ];
 
 pub(crate) mod chat_materials;
-mod ocr;
+pub(crate) mod ocr;
 mod office;
 
 pub(crate) fn filename(value: &Value) -> Result<&str> {
@@ -116,14 +116,7 @@ pub(crate) fn extract_pdf_page(data: &[u8], page: u32) -> Result<String> {
     if !document.get_pages().contains_key(&page) {
         return Err(Problem::missing("未找到这页 PDF。"));
     }
-    let text = document.extract_text(&[page]).unwrap_or_default();
-    if text.trim().is_empty() {
-        Ok(ocr::Scanner::new(data)
-            .and_then(|mut scanner| scanner.recognize(page))
-            .unwrap_or_default())
-    } else {
-        Ok(text)
-    }
+    Ok(document.extract_text(&[page]).unwrap_or_default())
 }
 
 #[derive(Serialize)]

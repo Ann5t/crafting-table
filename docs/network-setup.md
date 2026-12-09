@@ -8,7 +8,11 @@
 
 ## 接入独立执行端
 
-仅使用云端时，安装器登记的设备 `center` 已可接单。如果需要调用树莓派上的工具或 Windows 本机软件，可为设备单独配对。客户端登录用的管理凭据和执行端配对文件分别由中心生成。
+仅使用云端时，安装器登记的设备 `center` 已可接单。
+
+**Windows 本机执行。** Windows 客户端和中枢升级后，打开「设置 → 设备 → 启用本机执行端」。上线后，同一中枢的其他客户端也能在对话选项里选它。关闭窗口会收进托盘，执行端继续接单。
+
+树莓派、其他 Linux 设备和独立运行的 Windows 执行进程可用下列命令配对。客户端管理凭据和执行端配对文件各自保存。
 
 1. 在云服务器上为每台设备运行一次配对命令。将 `pi4` 换成这台执行设备的唯一 ID，将域名换成自己的中心地址。
 
@@ -23,7 +27,7 @@
    systemctl is-active crafting-table-worker
    ```
 
-   Windows 可使用应用安装目录中的执行端。用 `windows` 等独立 ID 的配对文件替换下面的路径。要让它执行需要当前 Windows 用户的任务，用该用户启动并保持执行端运行。
+   需要独立启动 Windows 执行进程时，使用应用安装目录中的执行端。用 `windows` 等独立 ID 的配对文件替换下面的路径。要让它执行需要当前 Windows 用户的任务，用该用户启动并保持执行端运行。
 
    ```powershell
    & "$env:LOCALAPPDATA\Programs\Crafting Table\crafting-table-worker.exe" "$env:USERPROFILE\windows.device.json"

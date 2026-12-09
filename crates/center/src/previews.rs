@@ -38,20 +38,10 @@ pub(crate) async fn render(
             task::spawn_blocking(move || pdf_input(artifact.blob).map(|file| (file, permit)))
                 .await
                 .map_err(Problem::internal)??;
-        // Poppler buffers stdin for "-" but seeks directly when given a file.
-        // The descriptor names the already opened original, even if the library
-        // entry is concurrently purged.
-        let input = if cfg!(target_os = "linux") && Path::new("/proc/self/fd").is_dir() {
-            "/proc/self/fd/0"
-        } else {
-            "-"
-        };
+        let input = pdf_source();
         let info = poppler("pdfinfo", &[input], file.try_clone()?).await?;
-        let count = String::from_utf8_lossy(&info)
-            .lines()
-            .find_map(|line| line.strip_prefix("Pages:")?.trim().parse::<u16>().ok())
-            .ok_or_else(invalid_pdf)?;
-        if page > count {
+        let count = pdf_page_count(&info).ok_or_else(invalid_pdf)?;
+        if u32::from(page) > count {
             return Err(Problem::missing("未找到该 PDF 页。"));
         }
         file.rewind()?;
@@ -59,17 +49,7 @@ pub(crate) async fn render(
         let size = size.to_string();
         let image = poppler(
             "pdftoppm",
-            &[
-                "-f",
-                &page,
-                "-l",
-                &page,
-                "-singlefile",
-                "-scale-to",
-                &size,
-                "-png",
-                input,
-            ],
+            &pdf_page_args(&page, &size, "-png", input),
             file,
         )
         .await?;
@@ -87,7 +67,7 @@ pub(crate) async fn render(
     }
 }
 
-fn pdf_input(blob: Blob) -> io::Result<File> {
+pub(crate) fn pdf_input(blob: Blob) -> io::Result<File> {
     match blob {
         Blob::Disk(file) => Ok(file),
         Blob::Legacy(bytes) => {
@@ -99,13 +79,50 @@ fn pdf_input(blob: Blob) -> io::Result<File> {
     }
 }
 
-async fn poppler(tool: &str, args: &[&str], input: File) -> Result<Vec<u8>> {
+/// Poppler can seek directly through the opened descriptor on Linux.
+pub(crate) fn pdf_source() -> &'static str {
+    if cfg!(target_os = "linux") && Path::new("/proc/self/fd").is_dir() {
+        "/proc/self/fd/0"
+    } else {
+        "-"
+    }
+}
+
+pub(crate) fn pdf_page_count(info: &[u8]) -> Option<u32> {
+    String::from_utf8_lossy(info)
+        .lines()
+        .find_map(|line| line.strip_prefix("Pages:")?.trim().parse().ok())
+}
+
+pub(crate) fn pdf_page_args<'a>(
+    page: &'a str,
+    size: &'a str,
+    format: &'a str,
+    input: &'a str,
+) -> [&'a str; 9] {
+    [
+        "-f",
+        page,
+        "-l",
+        page,
+        "-singlefile",
+        "-scale-to",
+        size,
+        format,
+        input,
+    ]
+}
+
+pub(crate) fn poppler_path(tool: &str) -> PathBuf {
     let name = format!("{tool}{}", std::env::consts::EXE_SUFFIX);
-    let path = std::env::var_os("CRAFTING_TABLE_POPPLER_BIN").map_or_else(
+    std::env::var_os("CRAFTING_TABLE_POPPLER_BIN").map_or_else(
         || PathBuf::from(&name),
         |folder| PathBuf::from(folder).join(&name),
-    );
-    let child = Command::new(path)
+    )
+}
+
+async fn poppler(tool: &str, args: &[&str], input: File) -> Result<Vec<u8>> {
+    let child = Command::new(poppler_path(tool))
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::from(input))

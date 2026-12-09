@@ -1,25 +1,30 @@
 use std::{
     env,
     fs::File,
-    io::{Read, Seek, Write},
-    path::PathBuf,
-    process::{Command, Stdio},
-    thread,
+    io::{self, Read, Seek, Write},
+    path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
+use axum::http::StatusCode;
 use tokio::sync::{Semaphore, SemaphorePermit};
+
+use crate::{
+    error::{Problem, Result},
+    media_process, previews,
+};
 
 const MAX_SCAN_PAGES: u8 = 6;
 const OCR_BUDGET: Duration = Duration::from_secs(12);
-const MAX_OUTPUT_BYTES: u64 = 128 * 1024;
+const MAX_PAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TEXT_BYTES: u64 = 128 * 1024;
 static SLOTS: Semaphore = Semaphore::const_new(2);
 
-/// Local OCR runs before the user upload starts its SQLite write transaction.
+/// Existing opt-in indexing uses the same raster and OCR path as a requested page.
 pub(super) struct Scanner {
     input: File,
     tesseract: PathBuf,
-    language: String,
     deadline: Instant,
     pages_left: u8,
     _permit: SemaphorePermit<'static>,
@@ -31,22 +36,12 @@ impl Scanner {
         if !tesseract.is_absolute() || !tesseract.is_file() {
             return None;
         }
-        let language = env::var("CRAFTING_TABLE_OCR_LANG").unwrap_or_else(|_| "eng".to_owned());
-        if language.is_empty()
-            || language.len() > 64
-            || !language
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'+'))
-        {
-            return None;
-        }
         let permit = SLOTS.try_acquire().ok()?;
         let mut input = tempfile::tempfile().ok()?;
         input.write_all(pdf).ok()?;
         Some(Self {
             input,
             tesseract,
-            language,
             deadline: Instant::now() + OCR_BUDGET,
             pages_left: MAX_SCAN_PAGES,
             _permit: permit,
@@ -59,74 +54,152 @@ impl Scanner {
         }
         self.pages_left -= 1;
         self.input.rewind().ok()?;
-        let page = page.to_string();
-        let renderer = format!("pdftoppm{}", env::consts::EXE_SUFFIX);
-        let renderer = env::var_os("CRAFTING_TABLE_POPPLER_BIN").map_or_else(
-            || PathBuf::from(&renderer),
-            |directory| PathBuf::from(directory).join(&renderer),
-        );
-        let mut render = Command::new(renderer);
-        render
-            .args([
-                "-f",
-                &page,
-                "-l",
-                &page,
-                "-singlefile",
-                "-scale-to",
-                "2200",
-                "-gray",
-                "-",
-            ])
-            .env("LC_ALL", "C");
-        let pixels = run(&mut render, self.input.try_clone().ok()?, self.deadline)?;
-        let mut ocr = Command::new(&self.tesseract);
-        ocr.args(["stdin", "stdout", "-l", &self.language])
-            .env("OMP_THREAD_LIMIT", "1");
-        let text = run(&mut ocr, pixels, self.deadline)?;
-        if text.metadata().ok()?.len() > MAX_OUTPUT_BYTES {
-            return None;
-        }
-        let mut value = String::new();
-        text.take(MAX_OUTPUT_BYTES)
-            .read_to_string(&mut value)
-            .ok()?;
-        let value = value.trim();
-        (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())
+        let pixels = raster(self.input.try_clone().ok()?, page, self.deadline).ok()?;
+        recognize(pixels, &self.tesseract, self.deadline).ok()
     }
 }
 
-fn run(command: &mut Command, input: File, deadline: Instant) -> Option<File> {
-    if Instant::now() >= deadline {
-        return None;
+pub(crate) struct Scan {
+    pub(crate) text: String,
+    pub(crate) jpeg: Option<Vec<u8>>,
+    pub(crate) status: &'static str,
+}
+
+/// Render one page even when Chinese OCR is unavailable, so a vision route can still see it.
+pub(crate) fn page(mut input: File, page: u32, image: bool, visual_only: bool) -> Result<Scan> {
+    let _slot = SLOTS.try_acquire().map_err(|_| {
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "正在识别其他扫描件，请稍后重试。",
+        )
+    })?;
+    let deadline = Instant::now() + OCR_BUDGET;
+    input.rewind()?;
+    let pdf_error = |error: io::Error| match error.kind() {
+        io::ErrorKind::NotFound => Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "中枢缺少 Poppler。安装中枢的 PDF 工具后可读取扫描页。",
+        ),
+        io::ErrorKind::TimedOut => {
+            Problem::new(StatusCode::REQUEST_TIMEOUT, "扫描页渲染超时，请稍后重试。")
+        }
+        _ => Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "无法渲染指定的 PDF 页。"),
+    };
+    let mut probe = Command::new(previews::poppler_path("pdfinfo"));
+    probe.arg(previews::pdf_source()).env("LC_ALL", "C");
+    let mut info = Vec::new();
+    media_process::run(
+        &mut probe,
+        Some(input.try_clone()?),
+        deadline,
+        MAX_TEXT_BYTES,
+    )
+    .map_err(pdf_error)?
+    .read_to_end(&mut info)?;
+    let count =
+        previews::pdf_page_count(&info).ok_or_else(|| Problem::bad("无法读取这份 PDF 的页数。"))?;
+    if page > count {
+        return Err(Problem::missing("未找到这页 PDF。"));
     }
-    let mut output = tempfile::tempfile().ok()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .stdin(Stdio::from(input))
-        .stdout(Stdio::from(output.try_clone().ok()?))
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                output.rewind().ok()?;
-                return Some(output);
-            }
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(12)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+    if !visual_only {
+        input.rewind()?;
+        let page_id = page.to_string();
+        let mut native = Command::new(previews::poppler_path("pdftotext"));
+        native.args([
+            "-f",
+            &page_id,
+            "-l",
+            &page_id,
+            "-enc",
+            "UTF-8",
+            previews::pdf_source(),
+            "-",
+        ]);
+        if let Ok(mut output) = media_process::run(
+            &mut native,
+            Some(input.try_clone()?),
+            deadline,
+            MAX_TEXT_BYTES,
+        ) {
+            let mut text = String::new();
+            output.read_to_string(&mut text)?;
+            let text = text.trim();
+            if !text.is_empty() {
+                return Ok(Scan {
+                    text: text.to_owned(),
+                    jpeg: None,
+                    status: "已读取指定页的正文。",
+                });
             }
         }
     }
+    input.rewind()?;
+    let mut pixels = raster(input, page, deadline).map_err(pdf_error)?;
+    let tesseract = env::var_os("CRAFTING_TABLE_TESSERACT_BIN").map_or_else(
+        || PathBuf::from(format!("tesseract{}", env::consts::EXE_SUFFIX)),
+        PathBuf::from,
+    );
+    let (text, status) = if visual_only {
+        (String::new(), "已渲染指定的 PDF 页。")
+    } else {
+        match recognize(pixels.try_clone()?, &tesseract, deadline) {
+            Ok(text) if !text.is_empty() => (text, "已识别指定页的扫描文字。"),
+            Ok(_) => (String::new(), "扫描页没有识别出文字。"),
+            Err(error) => (
+                String::new(),
+                match error.kind() {
+                    io::ErrorKind::NotFound => "中枢缺少 Tesseract OCR。",
+                    io::ErrorKind::TimedOut => "扫描页文字识别超时。",
+                    _ => "扫描页识别失败。请检查中枢的中英文识别包。",
+                },
+            ),
+        }
+    };
+    let jpeg = if image && (visual_only || text.is_empty()) {
+        pixels.rewind()?;
+        let mut jpeg = Vec::new();
+        pixels.read_to_end(&mut jpeg)?;
+        Some(jpeg)
+    } else {
+        None
+    };
+    Ok(Scan { text, jpeg, status })
+}
+
+fn raster(input: File, page: u32, deadline: Instant) -> io::Result<File> {
+    let page = page.to_string();
+    let mut command = Command::new(previews::poppler_path("pdftoppm"));
+    command
+        .args(previews::pdf_page_args(
+            &page,
+            "2200",
+            "-jpeg",
+            previews::pdf_source(),
+        ))
+        .env("LC_ALL", "C");
+    let output = media_process::run(&mut command, Some(input), deadline, MAX_PAGE_BYTES)?;
+    if output.metadata()?.len() == 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(output)
+}
+
+fn recognize(pixels: File, tesseract: &Path, deadline: Instant) -> io::Result<String> {
+    let language = env::var("CRAFTING_TABLE_OCR_LANG").unwrap_or_else(|_| "chi_sim+eng".to_owned());
+    if language.is_empty()
+        || language.len() > 64
+        || !language
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'+'))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut command = Command::new(tesseract);
+    command
+        .args(["stdin", "stdout", "-l", &language])
+        .env("OMP_THREAD_LIMIT", "1");
+    let mut text = String::new();
+    media_process::run(&mut command, Some(pixels), deadline, MAX_TEXT_BYTES)?
+        .read_to_string(&mut text)?;
+    Ok(text.trim().chars().filter(|ch| *ch != '\0').collect())
 }

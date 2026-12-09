@@ -69,6 +69,10 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
         .merge(project_routes::routes())
         .route("/api/state", get(get_state))
         .route(
+            "/api/devices/windows-pair",
+            post(pair_windows).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/devices/{id}/capabilities",
             get(device_capabilities)
                 .post(edit_device_capabilities)
@@ -349,6 +353,14 @@ async fn rename_device(
     let body = payload(input)?;
     app.store
         .run(move |_, db| crate::devices::rename(db, &kind, &id, &body))
+        .await
+        .map(Json)
+}
+
+async fn pair_windows(State(app): State<App>, input: JsonInput) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| crate::devices::pair_windows(db, &body))
         .await
         .map(Json)
 }
@@ -888,14 +900,13 @@ async fn material_tool(
     input: JsonInput,
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
+    if body["tool"] == "read_attachment" {
+        return attachments::reader::tool(&app.store, device, body)
+            .await
+            .map(Json);
+    }
     app.store
-        .run(move |store, db| {
-            if body["tool"] == "read_attachment" {
-                attachments::reader::tool(store, db, &device, &body)
-            } else {
-                library::tool(store, db, &device, &body)
-            }
-        })
+        .run(move |store, db| library::tool(store, db, &device, &body))
         .await
         .map(Json)
 }

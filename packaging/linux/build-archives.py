@@ -64,7 +64,8 @@ def package(target, machine, version, target_dir, output, codex, notices):
     binaries = [target_dir / target / "release" / binary
                 for binary in ("crafting-table-center", "crafting-table-worker")]
     installer = HERE / "install-server.sh"
-    files = [installer, HERE / "install_server.py", HERE / "public_https.py", HERE / "INSTALL.md",
+    files = [installer, HERE / "install_server.py", HERE / "public_https.py",
+             HERE / "install-media.py", HERE / "INSTALL.md",
              HERE / "crafting-table-center.service", HERE / "crafting-table-worker.service",
              HERE / "crafting-table-https.service", HERE.parent / "backup_center.py", *notices]
     output.mkdir(parents=True, exist_ok=True)

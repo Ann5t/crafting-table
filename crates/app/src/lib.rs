@@ -7,6 +7,8 @@ mod desktop;
 mod dictation;
 mod drafts;
 mod image_upload;
+#[cfg(windows)]
+mod local_executor;
 mod media;
 #[path = "../../../shared/model_providers.rs"]
 mod model_providers;

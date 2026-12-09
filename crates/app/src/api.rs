@@ -738,6 +738,11 @@ impl Connection {
         format!("{:x}", hash.finalize())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn executor_server(&self) -> &str {
+        self.url.as_str().trim_end_matches('/')
+    }
+
     pub fn verify(&self, client_id: Option<&str>, qa: bool) -> Result<State, Error> {
         #[derive(Deserialize)]
         struct Health {

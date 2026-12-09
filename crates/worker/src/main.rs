@@ -67,6 +67,10 @@ struct NodeClient {
 impl NodeClient {
     fn connect(path: &Path) -> Result<Self> {
         let pair: Pairing = serde_json::from_reader(File::open(path).context("无法读取配对文件")?)?;
+        Self::from_pair(pair)
+    }
+
+    fn from_pair(pair: Pairing) -> Result<Self> {
         ensure!(
             !pair.id.is_empty() && !pair.token.is_empty(),
             "配对文件缺少设备身份或凭据"
@@ -479,6 +483,10 @@ const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
+        #[cfg(windows)]
+        [op, profile] if op == "--desktop-worker" => {
+            return attached_desktop(Path::new(profile));
+        }
         [op, ticket] if op == "attachment-mcp" => return attachment_tool::serve(Path::new(ticket)),
         [op, pair, name, root] if op == "workspace-add" => {
             workspace::register(
@@ -537,6 +545,29 @@ fn main() -> Result<()> {
             .spawn(move || research::cloud_codex(&remote))?;
     }
     work(&remote, &config, &dir, once)
+}
+
+#[cfg(windows)]
+fn attached_desktop(profile: &Path) -> Result<()> {
+    use std::io::{BufRead, Read};
+
+    let profile = profile.canonicalize().context("无法读取本机执行设置")?;
+    let mut payload = Zeroizing::new(String::new());
+    std::io::stdin().lock().take(8192).read_line(&mut payload)?;
+    ensure!(payload.ends_with('\n'), "未收到完整的本机执行配对");
+    let pair = serde_json::from_str(&payload)?;
+    drop(payload);
+    // The application keeps the pipe open while it is in the tray. Its exit
+    // closes the pipe even if the session or process was terminated externally.
+    thread::Builder::new()
+        .name("crafting-table-desktop-lifetime".into())
+        .spawn(|| {
+            let _ = std::io::stdin().read(&mut [0]);
+            std::process::exit(0);
+        })?;
+    let (dir, _lock) = private_spool(&profile)?;
+    let remote = NodeClient::from_pair(pair)?;
+    work(&remote, &profile, &dir, false)
 }
 
 #[cfg(test)]

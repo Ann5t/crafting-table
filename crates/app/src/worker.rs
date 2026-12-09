@@ -170,6 +170,8 @@ pub(crate) enum Command {
     Connect(Settings),
     SignOut(String),
     Refresh(Option<String>, Option<String>),
+    #[cfg(windows)]
+    EnableLocalExecutor,
     Attach {
         input: AttachmentInput,
         limit: usize,
@@ -301,11 +303,14 @@ pub(crate) enum Event {
         url: String,
         saved: bool,
         local_client: Option<String>,
+        local_executor: Option<String>,
         snapshot: Option<(State, String)>,
         replies: Option<Arc<Connection>>,
         notice: Option<Error>,
     },
     SignedOut(Option<String>),
+    #[cfg(windows)]
+    LocalExecutorPaired(String),
     Snapshot(StateUpdate),
     Attached(Vec<DraftAttachment>),
     MaterialsUploaded {
@@ -386,6 +391,8 @@ pub(crate) struct Worker<'a> {
     originals: Option<Originals>,
     client_id: Option<String>,
     last_presence: Instant,
+    #[cfg(windows)]
+    executor: crate::local_executor::LocalExecutor,
 }
 
 fn client_identity(platform: &dyn Platform) -> Option<String> {
@@ -407,6 +414,8 @@ impl<'a> Worker<'a> {
             originals: None,
             client_id: client_identity(platform),
             last_presence: Instant::now(),
+            #[cfg(windows)]
+            executor: crate::local_executor::LocalExecutor::default(),
         }
     }
 
@@ -434,6 +443,8 @@ impl<'a> Worker<'a> {
             Command::SignOut(url) => {
                 self.connection = None;
                 self.originals = None;
+                #[cfg(windows)]
+                self.executor.stop();
                 let saved = Settings {
                     url,
                     token: String::new(),
@@ -445,6 +456,8 @@ impl<'a> Worker<'a> {
                 if result.as_ref().is_err_and(Error::unauthorized) {
                     self.connection = None;
                     self.originals = None;
+                    #[cfg(windows)]
+                    self.executor.stop();
                 }
                 result
             }
@@ -461,6 +474,7 @@ impl<'a> Worker<'a> {
                     url: String::new(),
                     saved: false,
                     local_client: None,
+                    local_executor: None,
                     snapshot: None,
                     replies: None,
                     notice: None,
@@ -482,6 +496,7 @@ impl<'a> Worker<'a> {
                 url,
                 saved,
                 local_client: None,
+                local_executor: None,
                 snapshot: None,
                 replies: None,
                 notice: None,
@@ -496,6 +511,7 @@ impl<'a> Worker<'a> {
                 url,
                 saved,
                 local_client: None,
+                local_executor: None,
                 snapshot: None,
                 replies: None,
                 notice: Some(error),
@@ -512,6 +528,17 @@ impl<'a> Worker<'a> {
         notice: Option<Error>,
     ) -> Event {
         let scope = connection.draft_scope();
+        #[cfg(windows)]
+        let (local_executor, executor_notice) =
+            match self
+                .executor
+                .restore(&connection, &state, self.platform.is_qa())
+            {
+                Ok(id) => (id, None),
+                Err(error) => (None, Some(error)),
+            };
+        #[cfg(not(windows))]
+        let (local_executor, executor_notice) = (None, None);
         let connection = Arc::new(connection);
         let replies = state.supports("live_replies").then(|| connection.clone());
         self.originals = if state.supports("background_image_upload") {
@@ -527,9 +554,10 @@ impl<'a> Worker<'a> {
             url,
             saved,
             local_client: self.client_id.clone(),
+            local_executor,
             snapshot: Some((state, scope)),
             replies,
-            notice,
+            notice: notice.or(executor_notice),
         }
     }
 
@@ -540,6 +568,10 @@ impl<'a> Worker<'a> {
     ) -> Result<Event, Error> {
         let connection = self.connection.as_deref().ok_or("请先连接工作台中心。")?;
         match command {
+            #[cfg(windows)]
+            Command::EnableLocalExecutor => Ok(Event::LocalExecutorPaired(
+                self.executor.enable(connection, self.platform.is_qa())?,
+            )),
             Command::Refresh(cursor, read_dot) => {
                 if let Some(message) = read_dot {
                     connection.post(&["api", "dot", "read"], &json!({"message":message}))?;

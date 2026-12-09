@@ -27,7 +27,7 @@ class TestModel(ModelFixture):
 
 
 @contextmanager
-def instance(center, worker, folder, qa, model_handler=None, *, device_id="center"):
+def instance(center, worker, folder, qa, model_handler=None, *, device_id="center", center_settings=None):
     data = folder / "state"
     pair = folder / f"{device_id}.json"
     port = free_port()
@@ -42,7 +42,7 @@ def instance(center, worker, folder, qa, model_handler=None, *, device_id="cente
         try:
             processes.append(subprocess.Popen(
                 [*arguments, "serve", "--port", str(port)],
-                env=env, stdout=log, stderr=log, creationflags=HIDDEN,
+                env={**env, **(center_settings or {})}, stdout=log, stderr=log, creationflags=HIDDEN,
             ))
             until(lambda: api(url, "/api/health").get("ok"))
             owner = (data / "owner.key").read_text().strip()

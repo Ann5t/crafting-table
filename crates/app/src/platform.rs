@@ -106,8 +106,8 @@ pub trait Platform: Send + Sync + 'static {
         Err("请在执行设备上登录官方 Codex。".to_owned())
     }
 
-    /// Open a browser from platforms whose UI backend lacks a URL launcher.
-    fn open_browser(&self, _url: &str) -> Result<(), String> {
+    /// Open a browser. A chat link can use a local preview if no browser is available.
+    fn open_browser(&self, _url: &str, _preview_allowed: bool) -> Result<(), String> {
         Err("无法打开系统浏览器。".into())
     }
 

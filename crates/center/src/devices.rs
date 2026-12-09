@@ -1,8 +1,8 @@
 use crate::{
     auth::device_id,
     error::{Problem, Result},
-    storage::{now, select},
-    validate::uuid,
+    storage::{now, select, write_transaction},
+    validate::{bounded, uuid},
 };
 use rusqlite::{Connection, params};
 use serde::Serialize;
@@ -48,6 +48,44 @@ pub(crate) fn clients(db: &Connection, clock: f64) -> Result<Vec<ClientStatus>> 
             })
         },
     )
+}
+
+pub(crate) fn pair_windows(db: &mut Connection, body: &Value) -> Result<Value> {
+    let id = format!("windows-{}", uuid(&body["installation"])?);
+    let hash = body["credential_hash"]
+        .as_str()
+        .filter(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .ok_or_else(|| Problem::bad("执行设备凭据校验值无效。"))?;
+    let machine = bounded(&body["computer_name"], 36, true)?;
+    if machine.chars().any(char::is_control) {
+        return Err(Problem::bad("Windows 设备名称无效。"));
+    }
+    let name = if machine.is_empty() {
+        "Windows 执行端".to_owned()
+    } else {
+        format!("Windows · {machine}")
+    };
+    let transaction = write_transaction(db)?;
+    // Retrying after a lost response can only confirm the same credential.
+    let changed = transaction.execute(
+        "INSERT INTO devices(id,hash) VALUES(?1,?2)
+         ON CONFLICT(id) DO UPDATE SET hash=excluded.hash WHERE devices.hash=excluded.hash",
+        params![id, hash],
+    )?;
+    if changed == 0 {
+        return Err(Problem::conflict("此执行设备已有不同的配对凭据。"));
+    }
+    transaction.execute(
+        "INSERT OR IGNORE INTO executor_names(id,name) VALUES(?1,?2)",
+        params![id, name],
+    )?;
+    transaction.commit()?;
+    Ok(json!({"id":id}))
 }
 
 pub(crate) fn rename(db: &Connection, kind: &str, id: &str, body: &Value) -> Result<Value> {

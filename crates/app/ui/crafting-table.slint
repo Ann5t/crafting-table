@@ -25,7 +25,7 @@ export enum Action {
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
     choose-request-target, choose-workspace,
     set-followup, enable-assistant-notifications, retry-elsewhere,
-    open-device-capabilities, toggle-device-capability, rename-device-capability
+    open-device-capabilities, toggle-device-capability, rename-device-capability, enable-local-executor
 }
 
 export enum Pane { conversation, materials, source, search, versions, timeline, sources, research, assign }
@@ -1935,18 +1935,40 @@ component PageHeader inherits GridLayout {
 }
 
 component WorkspaceSwipe inherits SwipeGestureHandler {
+    in property <length> workspace-width;
+    in property <bool> compact;
     in-out property <bool> nav-open;
+    out property <length> revealed: root.compact && root.nav-open ? root.workspace-width : 0px;
+    property <length> delta-x: self.current-position.x - self.pressed-position.x;
+    property <length> delta-y: self.current-position.y - self.pressed-position.y;
+
+    // Keep the recognizer away from most of the timeline so vertical flicks can
+    // reach its ScrollView without waiting for the outer gesture.
+    width: root.enabled && !root.nav-open && !self.swiping ? min(108px, root.workspace-width / 3) : root.workspace-width;
     handle-swipe-right: !root.nav-open;
     handle-swipe-left: root.nav-open;
+
+    states [
+        dragging when self.swiping : {
+            revealed: clamp((root.nav-open ? root.workspace-width : 0px) + root.delta-x, 0px, root.workspace-width);
+            out { animate revealed { duration: 165ms; easing: ease-out; } }
+        }
+    ]
+
     swiped => {
-        let dx = self.current-position.x - self.pressed-position.x;
-        let dy = self.current-position.y - self.pressed-position.y;
-        if abs(dx) >= 52px && abs(dx) > 1.4 * abs(dy) {
-            root.nav-open = dx > 0px;
+        if abs(root.delta-x) >= min(96px, root.workspace-width * 0.28) &&
+            abs(root.delta-x) > 1.4 * abs(root.delta-y) {
+            root.nav-open = root.delta-x > 0px;
         }
     }
 
-    HorizontalLayout { @children }
+    HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.workspace-width;
+        height: root.height;
+        @children
+    }
 }
 
 export component MainWindow inherits Window {
@@ -1990,6 +2012,10 @@ export component MainWindow inherits Window {
     in property <bool> followup-paused;
     in property <bool> device-overview-available;
     in property <bool> device-names-available;
+    in property <bool> local-executor-control;
+    in property <bool> local-executor-pairing-available;
+    in property <string> local-executor-id;
+    in property <bool> local-executor-online;
     in property <bool> assistant-notification-control;
     in property <[DeviceItem]> execution-devices;
     in property <[DeviceItem]> client-devices;
@@ -2156,6 +2182,7 @@ export component MainWindow inherits Window {
     in-out property <length> conversation-offset;
     property <bool> compact: root.use-window-insets || root.content-width < 770px;
     property <bool> showing-navigation: root.compact && root.nav-open;
+    out property <length> navigation-reveal: workspace-swipe.revealed;
     property <length> expanded-sidebar-width: min(Theme.sidebar-width, max(236px, root.content-width * 0.24));
     property <length> desktop-sidebar-width: root.sidebar-collapsed ? Theme.sidebar-rail-width : root.expanded-sidebar-width;
     animate desktop-sidebar-width { duration: 160ms; easing: ease-out; }
@@ -2182,7 +2209,7 @@ export component MainWindow inherits Window {
     property <bool> has-conversation-actions: !root.dot-open && root.focused-job == "" &&
         (root.history-available || root.can-assign-conversation);
     property <bool> phone-chat: root.use-window-insets && root.connected && !root.settings-open &&
-        !root.showing-navigation && root.pane == Pane.conversation;
+        root.pane == Pane.conversation;
     property <bool> show-model-setup: root.turns.length == 0 && !root.history-archived &&
         root.request-model-groups.length == 0 && !root.request-default-available;
     property <bool> can-followup: root.followup-status != "" && !root.history-archived && root.focused-job == "";
@@ -2350,11 +2377,12 @@ export component MainWindow inherits Window {
         }
     }
 
-    WorkspaceSwipe {
+    workspace-swipe := WorkspaceSwipe {
         x: root.content-insets.left;
         y: root.content-insets.top;
-        width: root.content-width - root.reference-panel-width;
+        workspace-width: root.content-width - root.reference-panel-width;
         height: root.content-height;
+        compact: root.compact;
         enabled: root.use-window-insets && root.compact && root.connected &&
             !root.keyboard-open && !root.ime-composing && !root.file-hovered && !root.busy &&
             !ConversationTransfer.touch-held &&
@@ -2427,7 +2455,7 @@ export component MainWindow inherits Window {
                     side-padding: root.compact ? 6px : 12px;
                     pressed => { root.pane = Pane.conversation; }
                 }
-                if root.phone-chat && ((root.turns.length > 0 && root.has-conversation-actions) ||
+                if root.phone-chat && !root.showing-navigation && ((root.turns.length > 0 && root.has-conversation-actions) ||
                     root.showing-project || root.can-followup) : ConversationMenu {
                     touch-target: true;
                     busy: root.busy;
@@ -2631,6 +2659,27 @@ export component MainWindow inherits Window {
                         if root.connected && root.settings-tab == SettingsTab.devices : VerticalLayout {
                             spacing: Theme.gap;
                             SectionTitle { text: "执行设备"; }
+                            if root.local-executor-control && !root.local-executor-online : Surface {
+                                VerticalLayout {
+                                    padding: Theme.inset;
+                                    spacing: Theme.tight-gap;
+                                    Label { text: "本机执行端"; }
+                                    Detail {
+                                        text: !root.local-executor-pairing-available ? "更新中枢后可以接入这台电脑。" :
+                                            root.local-executor-id != "" ? "已配对，等待这台电脑上线。" :
+                                            "启用后，这台电脑可接收中枢派发的任务。关窗收进托盘后仍可接单。";
+                                        wrap: word-wrap;
+                                    }
+                                    if root.local-executor-pairing-available : HorizontalLayout {
+                                        alignment: start;
+                                        ActionButton {
+                                            label: root.local-executor-id == "" ? "启用本机执行端" : "重试启动";
+                                            enabled: !root.busy && !root.reconnecting;
+                                            pressed => { root.action(Action.enable-local-executor, "", 0); }
+                                        }
+                                    }
+                                }
+                            }
                             for device in root.execution-devices : VerticalLayout {
                                 spacing: Theme.tight-gap;
                                 DeviceRow {
@@ -2916,731 +2965,759 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if root.connected && !root.settings-open && root.showing-navigation : Sidebar {
-                projects: root.projects;
-                threads: root.threads;
-                independent-threads: root.independent-threads;
-                desktop: !root.use-window-insets;
-                move-available: root.move-available;
-                assign-independent: root.assign-independent;
-                selected-project: root.selected-project;
-                selected-thread: root.selected-thread;
-                connection-label: root.connection-label;
-                connected: root.connected;
-                busy: root.busy;
-                history-available: root.history-available;
-                history-archived: root.history-archived;
-                search-open: root.pane == Pane.search;
-                dot-available: root.dot-conversation != "";
-                dot-unread: root.dot-unread;
-                dot-selected: root.dot-open && root.pane == Pane.conversation;
-                action(op, id, arg) => { root.action(op, id, arg); }
-                new-project => { root.request-new-project(); }
-                open-settings => { root.settings-open = true; }
-                open-search => { root.open-search(); }
-                toggle-history => { root.toggle-history(); }
-            }
-            if root.connected && !root.settings-open && !root.showing-navigation : VerticalLayout {
-                if root.show-assistant-update : HorizontalLayout {
-                    alignment: center;
-                    padding-left: root.chat-inset;
-                    padding-right: root.chat-inset;
-                    padding-top: Theme.gap;
-                    ActionButton {
-                        width: root.chat-page-width;
-                        label: root.assistant-unread-conversation == root.dot-conversation
-                            ? "助手有新消息" : "新消息 · " + root.assistant-unread-title;
-                        leading-icon: Icons.dot;
-                        align-left: true;
-                        tonal: true;
-                        enabled: !root.busy;
-                        pressed => { root.action(Action.open-assistant-update, "", 0); }
-                    }
+            if root.connected && !root.settings-open : Rectangle {
+                clip: root.compact;
+                vertical-stretch: 1;
+                if root.compact : Sidebar {
+                    x: root.navigation-reveal - parent.width;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    visible: root.navigation-reveal > 0px;
+                    projects: root.projects;
+                    threads: root.threads;
+                    independent-threads: root.independent-threads;
+                    desktop: !root.use-window-insets;
+                    move-available: root.move-available;
+                    assign-independent: root.assign-independent;
+                    selected-project: root.selected-project;
+                    selected-thread: root.selected-thread;
+                    connection-label: root.connection-label;
+                    connected: root.connected;
+                    busy: root.busy;
+                    history-available: root.history-available;
+                    history-archived: root.history-archived;
+                    search-open: root.pane == Pane.search;
+                    dot-available: root.dot-conversation != "";
+                    dot-unread: root.dot-unread;
+                    dot-selected: root.dot-open && root.pane == Pane.conversation;
+                    action(op, id, arg) => { root.action(op, id, arg); }
+                    new-project => { root.request-new-project(); }
+                    open-settings => { root.settings-open = true; }
+                    open-search => { root.open-search(); }
+                    toggle-history => { root.toggle-history(); }
                 }
-                if root.pane == Pane.conversation : HorizontalLayout {
-                    VerticalLayout {
-                        if root.turns.length > 0 && !root.keyboard-open &&
-                            (root.focused-job != "" || (!root.phone-chat && !root.dot-open)) : HorizontalLayout {
-                            alignment: center;
-                            padding-left: root.chat-inset;
-                            padding-right: root.chat-inset;
-                            padding-top: Theme.gap;
-                            padding-bottom: Theme.tight-gap;
-                            HorizontalLayout {
-                                width: root.chat-page-width;
-                                spacing: Theme.gap;
-                                cross-axis-alignment: center;
-                                SectionTitle {
-                                    text: root.conversation-name;
-                                    visible: !root.phone-chat;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                }
-                                if root.focused-job != "" : ActionButton {
-                                    label: "完整对话";
-                                    accessible-label: "查看完整对话";
-                                    pressed => { root.action(Action.show-full-chat, "", 0); }
-                                }
-                                if root.has-conversation-actions : ConversationMenu {
-                                    busy: root.busy;
-                                    menu-open <=> root.chat-actions-open;
-                                    archive-available: root.history-available;
-                                    archived: root.selected-thread-archived;
-                                    move-available: root.can-assign-conversation;
-                                    archive => { root.action(Action.archive-conversation, root.selected-thread, root.selected-thread-archived ? 0 : 1); }
-                                    move-chat => { root.move-current-conversation(); }
-                                }
-                            }
+                VerticalLayout {
+                    x: root.navigation-reveal;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    visible: !root.compact || root.navigation-reveal < parent.width;
+                    if root.show-assistant-update : HorizontalLayout {
+                        alignment: center;
+                        padding-left: root.chat-inset;
+                        padding-right: root.chat-inset;
+                        padding-top: Theme.gap;
+                        ActionButton {
+                            width: root.chat-page-width;
+                            label: root.assistant-unread-conversation == root.dot-conversation
+                                ? "助手有新消息" : "新消息 · " + root.assistant-unread-title;
+                            leading-icon: Icons.dot;
+                            align-left: true;
+                            tonal: true;
+                            enabled: !root.busy;
+                            pressed => { root.action(Action.open-assistant-update, "", 0); }
                         }
-                        Rectangle {
-                            vertical-stretch: 1;
-                            min-height: root.keyboard-open ? 0px : 50px;
-                            timeline := ScrollView {
-                                horizontal-scrollbar-policy: always-off;
-                                width: parent.width;
-                                height: parent.height;
-                                property <length> bottom: min(0px, self.visible-height - self.content-height);
-                                property <bool> following: root.follow-latest;
-                                function restore-position() {
-                                    self.content-y = self.following ? self.bottom : max(self.bottom, min(0px, root.conversation-offset));
-                                }
-                                init => { self.restore-position(); }
-                                changed bottom => { self.restore-position(); }
-                                changed following => { if self.following { self.restore-position(); } }
-                                changed content-y => {
-                                    // Keep the stored position when this viewport is being created without a layout.
-                                    if !self.following && self.bottom < 0px {
-                                        root.conversation-offset = self.content-y;
+                    }
+                    if root.pane == Pane.conversation : HorizontalLayout {
+                        VerticalLayout {
+                            if root.turns.length > 0 && !root.keyboard-open &&
+                                (root.focused-job != "" || (!root.phone-chat && !root.dot-open)) : HorizontalLayout {
+                                alignment: center;
+                                padding-left: root.chat-inset;
+                                padding-right: root.chat-inset;
+                                padding-top: Theme.gap;
+                                padding-bottom: Theme.tight-gap;
+                                HorizontalLayout {
+                                    width: root.chat-page-width;
+                                    spacing: Theme.gap;
+                                    cross-axis-alignment: center;
+                                    SectionTitle {
+                                        text: root.conversation-name;
+                                        visible: !root.phone-chat;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    if root.focused-job != "" : ActionButton {
+                                        label: "完整对话";
+                                        accessible-label: "查看完整对话";
+                                        pressed => { root.action(Action.show-full-chat, "", 0); }
+                                    }
+                                    if root.has-conversation-actions : ConversationMenu {
+                                        busy: root.busy;
+                                        menu-open <=> root.chat-actions-open;
+                                        archive-available: root.history-available;
+                                        archived: root.selected-thread-archived;
+                                        move-available: root.can-assign-conversation;
+                                        archive => { root.action(Action.archive-conversation, root.selected-thread, root.selected-thread-archived ? 0 : 1); }
+                                        move-chat => { root.move-current-conversation(); }
                                     }
                                 }
-                                scrolled => {
-                                    root.conversation-offset = self.content-y;
-                                    root.follow-latest = self.content-y <= self.bottom + 2px;
-                                }
-                                HorizontalLayout {
-                                    alignment: center;
-                                    padding-left: root.chat-inset;
-                                    padding-right: root.chat-inset;
-                                    padding-top: Theme.inset;
-                                    padding-bottom: Theme.gap;
-                                    VerticalLayout {
-                                        alignment: start;
-                                        width: min(root.chat-page-width, max(0px, timeline.visible-width - 2 * root.chat-inset));
-                                        spacing: root.turn-gap;
-                                        if root.turns.length == 0 &&
-                                            (root.show-model-setup || !root.phone-chat ||
-                                                (root.history-archived && root.selected-thread == "")) : VerticalLayout {
-                                            spacing: Theme.gap;
-                                            if root.show-model-setup : VerticalLayout {
+                            }
+                            Rectangle {
+                                vertical-stretch: 1;
+                                min-height: root.keyboard-open ? 0px : 50px;
+                                timeline := ScrollView {
+                                    horizontal-scrollbar-policy: always-off;
+                                    mouse-drag-pan-enabled: root.use-window-insets;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    property <length> bottom: min(0px, self.visible-height - self.content-height);
+                                    property <bool> following: root.follow-latest;
+                                    property <bool> restore-pending: true;
+                                    property <string> focused-turn: root.focused-job;
+                                    function update-position() {
+                                        if self.following {
+                                            if self.content-y > self.bottom + 1px {
+                                                self.content-y = self.bottom;
+                                            }
+                                        } else if self.restore-pending && self.bottom < 0px {
+                                            self.restore-pending = false;
+                                            self.content-y = clamp(root.conversation-offset, self.bottom, 0px);
+                                        }
+                                    }
+                                    init => { self.update-position(); }
+                                    changed bottom => { self.update-position(); }
+                                    changed following => { if self.following { self.update-position(); } }
+                                    changed focused-turn => {
+                                        if self.focused-turn != "" { self.content-y = 0px; }
+                                    }
+                                    changed content-y => {
+                                        // Store the reading position without interrupting the native fling.
+                                        if !self.following && !self.restore-pending && self.bottom < 0px {
+                                            root.conversation-offset = clamp(self.content-y, self.bottom, 0px);
+                                        }
+                                    }
+                                    scrolled => {
+                                        self.restore-pending = false;
+                                        root.conversation-offset = clamp(self.content-y, self.bottom, 0px);
+                                        root.follow-latest = self.content-y <= self.bottom + 2px;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        padding-left: root.chat-inset;
+                                        padding-right: root.chat-inset;
+                                        padding-top: Theme.inset;
+                                        padding-bottom: Theme.gap;
+                                        VerticalLayout {
+                                            alignment: start;
+                                            width: min(root.chat-page-width, max(0px, timeline.visible-width - 2 * root.chat-inset));
+                                            spacing: root.turn-gap;
+                                            if root.turns.length == 0 &&
+                                                (root.show-model-setup || !root.phone-chat ||
+                                                    (root.history-archived && root.selected-thread == "")) : VerticalLayout {
                                                 spacing: Theme.gap;
-                                                Title { text: "接入模型后就能开始聊天"; wrap: word-wrap; }
-                                                HorizontalLayout {
-                                                    alignment: start;
-                                                    ActionButton {
-                                                        label: "设置模型";
-                                                        leading-icon: Icons.settings;
-                                                        enabled: !root.busy;
-                                                        pressed => {
-                                                            root.settings-tab = SettingsTab.models;
-                                                            root.settings-open = true;
+                                                if root.show-model-setup : VerticalLayout {
+                                                    spacing: Theme.gap;
+                                                    Title { text: "接入模型后就能开始聊天"; wrap: word-wrap; }
+                                                    HorizontalLayout {
+                                                        alignment: start;
+                                                        ActionButton {
+                                                            label: "设置模型";
+                                                            leading-icon: Icons.settings;
+                                                            enabled: !root.busy;
+                                                            pressed => {
+                                                                root.settings-tab = SettingsTab.models;
+                                                                root.settings-open = true;
+                                                            }
                                                         }
                                                     }
                                                 }
+                                                if !root.show-model-setup && !root.dot-open : Title {
+                                                    text: root.history-archived && root.selected-thread == "" ? "暂无归档对话" :
+                                                        root.conversation-name != "" ? root.conversation-name :
+                                                        root.selected-project != "" ? "项目内新对话" : "新对话";
+                                                    wrap: word-wrap;
+                                                }
                                             }
-                                            if !root.show-model-setup && !root.dot-open : Title {
-                                                text: root.history-archived && root.selected-thread == "" ? "暂无归档对话" :
-                                                    root.conversation-name != "" ? root.conversation-name :
-                                                    root.selected-project != "" ? "项目内新对话" : "新对话";
-                                                wrap: word-wrap;
+                                            for record in root.turns : TurnCard {
+                                                turn: record;
+                                                busy: root.busy;
+                                                compact: root.compact;
+                                                action(op, id, arg) => { root.action(op, id, arg); }
+                                                open-link(url) => { root.open-message-link(url); }
                                             }
-                                        }
-                                        for record in root.turns : TurnCard {
-                                            turn: record;
-                                            busy: root.busy;
-                                            compact: root.compact;
-                                            action(op, id, arg) => { root.action(op, id, arg); }
-                                            open-link(url) => { root.open-message-link(url); }
                                         }
                                     }
                                 }
+                                if root.can-jump-to-latest && timeline.content-y > timeline.bottom + 2px &&
+                                    parent.height >= Theme.touch-height : ActionButton {
+                                    x: root.phone-chat ? parent.width - self.width - root.chat-inset :
+                                        (parent.width - self.width) / 2;
+                                    y: parent.height - self.height - Theme.tight-gap;
+                                    width: root.phone-chat ? Theme.touch-height : self.preferred-width;
+                                    label: "回到最新";
+                                    icon-path: root.phone-chat ? Icons.chevron-down : "";
+                                    icon-disc: root.phone-chat ? 36px : 0px;
+                                    framed: true;
+                                    touch-target: root.phone-chat;
+                                    pressed => { root.follow-latest = true; }
+                                }
                             }
-                            if root.can-jump-to-latest && timeline.content-y > timeline.bottom + 2px &&
-                                parent.height >= Theme.touch-height : ActionButton {
-                                x: root.phone-chat ? parent.width - self.width - root.chat-inset :
-                                    (parent.width - self.width) / 2;
-                                y: parent.height - self.height - Theme.tight-gap;
-                                width: root.phone-chat ? Theme.touch-height : self.preferred-width;
-                                label: "回到最新";
-                                icon-path: root.phone-chat ? Icons.chevron-down : "";
-                                icon-disc: root.phone-chat ? 36px : 0px;
-                                framed: true;
-                                touch-target: root.phone-chat;
-                                pressed => { root.follow-latest = true; }
+                            if !root.phone-chat && root.can-followup && !root.keyboard-open : HorizontalLayout {
+                                alignment: center;
+                                padding-left: root.chat-inset;
+                                padding-right: root.chat-inset;
+                                HorizontalLayout {
+                                    width: root.chat-page-width;
+                                    spacing: Theme.gap;
+                                    cross-axis-alignment: center;
+                                    Detail {
+                                        text: root.followup-status;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    ActionButton {
+                                        label: root.followup-paused ? "恢复跟进" : "暂停跟进";
+                                        framed: false;
+                                        enabled: !root.busy;
+                                        pressed => { root.action(Action.set-followup, root.selected-thread, root.followup-paused ? 0 : 1); }
+                                    }
+                                }
+                            }
+                            if !root.history-archived || root.selected-thread != "" : HorizontalLayout {
+                                alignment: center;
+                                vertical-stretch: 0;
+                                padding-left: root.chat-inset;
+                                padding-right: root.chat-inset;
+                                padding-top: root.use-window-insets ? Theme.tight-gap : Theme.gap;
+                                padding-bottom: Theme.gap;
+                                Composer {
+                                    // Long draft lines must fit the chat column.
+                                    width: root.chat-page-width;
+                                    compact: root.compact;
+                                    mobile: root.use-window-insets;
+                                    page-width: root.chat-page-width;
+                                    available-height: root.content-height;
+                                    keyboard-open: root.keyboard-open;
+                                    desktop-shortcuts: !root.use-window-insets;
+                                    options <=> root.composer-options-open;
+                                    ime-composing: root.ime-composing;
+                                    draft-status: root.draft-status;
+                                    draft-edited(text) => { root.draft-edited(text); }
+                                    dictation-available: root.dictation-available;
+                                    dictation-stage: root.dictation-stage;
+                                    dictation-status: root.dictation-status;
+                                    dictation-error: root.dictation-error;
+                                    dictation-toggle => { root.dictation-toggle(); }
+                                    dictation-download => { root.dictation-download(); }
+                                    dictation-cancel => { root.dictation-cancel(); }
+                                    options-height-limit: root.keyboard-open ? 122px : max(142px, root.content-height * 0.41);
+                                    draft <=> root.draft;
+                                    placeholder: "写消息";
+                                    target <=> root.target-choice;
+                                    provider-choice: root.provider-choice;
+                                    model-groups: root.request-model-groups;
+                                    default-model-available: root.request-default-available;
+                                    default-model: root.request-default-model;
+                                    file-messages: root.file-messages;
+                                    custom-effort: root.request-effort != "";
+                                    effort-labels: root.request-effort-labels;
+                                    effort-status: root.request-effort-status;
+                                    effort-choice: root.request-effort-choice;
+                                    manage <=> root.manage-files;
+                                    allow-manage: root.allow-manage && root.selected-project != "";
+                                    draft-attachments: root.draft-attachments;
+                                    camera-available: root.camera-available;
+                                    attachments-available: root.attachments-available;
+                                    file-hovered: root.file-hovered && root.can-drop-attachment;
+                                    references: root.draft-references;
+                                    targets: root.target-labels;
+                                    workspace-labels: root.workspace-labels;
+                                    workspace-choice <=> root.workspace-choice;
+                                    workspace-terminal: root.workspace-terminal;
+                                    model-status: root.request-model-status;
+                                    busy: root.busy;
+                                    action(op, id, arg) => { root.action(op, id, arg); }
+                                }
                             }
                         }
-                        if !root.phone-chat && root.can-followup && !root.keyboard-open : HorizontalLayout {
-                            alignment: center;
-                            padding-left: root.chat-inset;
-                            padding-right: root.chat-inset;
+                    }
+                    if root.pane == Pane.materials : WorkspacePanel {
+                        compact: root.compact;
+                        PageHeader {
+                            title: root.file-hovered && root.can-drop-material ? "放开上传资料" :
+                                root.trash-open ? "回收站" : "项目资料";
+                            ActionButton {
+                                label: root.trash-open ? "返回资料" : "回收站";
+                                icon-path: root.compact ? (root.trash-open ? Icons.back : Icons.trash) : "";
+                                leading-icon: root.compact ? "" : (root.trash-open ? Icons.back : Icons.trash);
+                                framed: true;
+                                pressed => { root.toggle-trash(); }
+                                Tooltip { text: root.trash-open ? @markdown("返回资料") : @markdown("回收站"); }
+                            }
+                            if !root.trash-open : ActionButton {
+                                label: "上传";
+                                leading-icon: Icons.upload;
+                                primary: true;
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.upload, "", 0); }
+                            }
+                        }
+                        if !root.trash-open : HorizontalLayout {
+                            spacing: Theme.gap;
+                            CheckBox {
+                                horizontal-stretch: 1;
+                                text: "允许项目任务整理资料";
+                                checked: root.allow-manage;
+                                enabled: !root.busy;
+                                toggled => {
+                                    root.action(Action.set-access, "", self.checked ? 1 : 0);
+                                    self.checked = root.allow-manage;
+                                }
+                            }
+                            if root.sources-available && root.selected-project != "" : ActionButton {
+                                label: "外部来源";
+                                leading-icon: Icons.file;
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.browse-external-sources, "", 0); }
+                            }
+                        }
+                        Rule {}
+                        if root.materials.length == 0 : Detail {
+                            text: root.trash-open ? "回收站为空。" : "这个项目还没有资料。";
+                            wrap: word-wrap;
+                        }
+                        for document in root.materials : VerticalLayout {
+                            alignment: start;
+                            spacing: 3px;
                             HorizontalLayout {
-                                width: root.chat-page-width;
-                                spacing: Theme.gap;
-                                cross-axis-alignment: center;
-                                Detail {
-                                    text: root.followup-status;
+                                spacing: 5px;
+                                if root.trash-open : Label {
+                                    text: document.label;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
                                     horizontal-stretch: 1;
-                                    overflow: elide;
+                                }
+                                if !root.trash-open : ActionButton {
+                                    label: document.label;
+                                    accessible-label: "打开资料 " + document.label;
+                                    leading-icon: Icons.file;
+                                    trailing-icon: Icons.next;
+                                    align-left: true;
+                                    framed: true;
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.open-material, document.id, 0); }
+                                }
+                                if root.version-history-available : ActionButton {
+                                    label: root.compact ? "版本" : "版本与来源";
+                                    accessible-label: "版本与来源";
+                                    leading-icon: Icons.list;
+                                    framed: true;
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.material-history, document.id, 0); }
+                                }
+                            }
+                            Detail { text: document.detail; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                if root.trash-open : ActionButton {
+                                    label: "恢复";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.restore-material, document.id, 0); }
+                                }
+                                if !root.trash-open : ActionButton {
+                                    label: "引用";
+                                    leading-icon: Icons.paperclip;
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.cite-material, document.id, 0); }
+                                }
+                                if !root.trash-open : ActionButton {
+                                    label: root.compact ? "保存" : "保存原件";
+                                    accessible-label: "保存原件";
+                                    leading-icon: Icons.download;
+                                    framed: true;
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.download-material, document.id, 0); }
+                                }
+                                if !root.trash-open : ActionButton {
+                                    label: "重命名";
+                                    leading-icon: Icons.edit;
+                                    icon-path: root.compact ? Icons.edit : "";
+                                    enabled: !root.busy;
+                                    pressed => {
+                                        root.rename-id = document.id;
+                                        root.item-name = document.label;
+                                        root.name-dialog = NameDialog.material;
+                                    }
+                                    Tooltip { text: @markdown("重命名"); }
+                                }
+                                if !root.trash-open : ActionButton {
+                                    label: "移到回收站";
+                                    leading-icon: Icons.trash;
+                                    icon-path: root.compact ? Icons.trash : "";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.trash-material, document.id, 0); }
+                                    Tooltip { text: @markdown("移到回收站"); }
+                                }
+                            }
+                            Rule {}
+                        }
+                    }
+                    if root.pane == Pane.source : WorkspacePanel {
+                        compact: root.compact;
+                        PageHeader { title: root.notice-source.name == "" ? "出处" : root.notice-source.name; }
+                        Body {
+                            text: root.notice-source.id == "" ? "原始出处已不可用。" : root.notice-source.excerpt;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            if root.notice-source.source-url != "" : ActionButton {
+                                label: "打开原文";
+                                pressed => { Platform.open-url(root.notice-source.source-url); }
+                            }
+                            if root.notice-source.job-id != "" : ActionButton {
+                                label: "查看原对话";
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.open-job, root.notice-source.job-id, 0); }
+                            }
+                            if root.notice-source.material != "" : ActionButton {
+                                label: "查看资料原文";
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.open-lead-material, root.notice-source.id, 0); }
+                            }
+                        }
+                    }
+                    if root.pane == Pane.search : WorkspacePanel {
+                        compact: root.compact;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            search-entry := LineEdit {
+                                init => { if !root.use-window-insets { self.focus(); } }
+                                text <=> root.search-text;
+                                placeholder-text: "多个关键词用空格隔开";
+                                accessible-label: "搜索关键词";
+                                enabled: !root.busy;
+                                horizontal-stretch: 1;
+                                edited => { root.search-done = false; }
+                                accepted => { if !root.busy { root.action(Action.search, "", 0); } }
+                            }
+                            ActionButton {
+                                label: "查找";
+                                primary: true;
+                                enabled: !root.busy && (root.search-text != "" ||
+                                    (root.use-window-insets && search-entry.has-preedit));
+                                pressed => {
+                                    if root.use-window-insets { self.focus(); }
+                                    root.action(Action.search, "", 0);
+                                }
+                            }
+                        }
+                        if root.selected-project != "" : HorizontalLayout {
+                            alignment: start;
+                            ChoiceStrip {
+                                ActionButton {
+                                    label: "全部记录";
+                                    accessible-label: "搜索全部记录";
+                                    framed: false;
+                                    selected: !root.search-in-project;
+                                    enabled: !root.busy;
+                                    pressed => { root.choose-search-scope(false); }
                                 }
                                 ActionButton {
-                                    label: root.followup-paused ? "恢复跟进" : "暂停跟进";
+                                    label: "当前项目";
+                                    accessible-label: "仅搜索当前项目";
                                     framed: false;
+                                    selected: root.search-in-project;
                                     enabled: !root.busy;
-                                    pressed => { root.action(Action.set-followup, root.selected-thread, root.followup-paused ? 0 : 1); }
+                                    pressed => { root.choose-search-scope(true); }
                                 }
                             }
                         }
-                        if !root.history-archived || root.selected-thread != "" : HorizontalLayout {
-                            alignment: center;
-                            vertical-stretch: 0;
-                            padding-left: root.chat-inset;
-                            padding-right: root.chat-inset;
-                            padding-top: root.use-window-insets ? Theme.tight-gap : Theme.gap;
-                            padding-bottom: Theme.gap;
-                            Composer {
-                                // Long draft lines must fit the chat column.
-                                width: root.chat-page-width;
-                                compact: root.compact;
-                                mobile: root.use-window-insets;
-                                page-width: root.chat-page-width;
-                                available-height: root.content-height;
-                                keyboard-open: root.keyboard-open;
-                                desktop-shortcuts: !root.use-window-insets;
-                                options <=> root.composer-options-open;
-                                ime-composing: root.ime-composing;
-                                draft-status: root.draft-status;
-                                draft-edited(text) => { root.draft-edited(text); }
-                                dictation-available: root.dictation-available;
-                                dictation-stage: root.dictation-stage;
-                                dictation-status: root.dictation-status;
-                                dictation-error: root.dictation-error;
-                                dictation-toggle => { root.dictation-toggle(); }
-                                dictation-download => { root.dictation-download(); }
-                                dictation-cancel => { root.dictation-cancel(); }
-                                options-height-limit: root.keyboard-open ? 122px : max(142px, root.content-height * 0.41);
-                                draft <=> root.draft;
-                                placeholder: "写消息";
-                                target <=> root.target-choice;
-                                provider-choice: root.provider-choice;
-                                model-groups: root.request-model-groups;
-                                default-model-available: root.request-default-available;
-                                default-model: root.request-default-model;
-                                file-messages: root.file-messages;
-                                custom-effort: root.request-effort != "";
-                                effort-labels: root.request-effort-labels;
-                                effort-status: root.request-effort-status;
-                                effort-choice: root.request-effort-choice;
-                                manage <=> root.manage-files;
-                                allow-manage: root.allow-manage && root.selected-project != "";
-                                draft-attachments: root.draft-attachments;
-                                camera-available: root.camera-available;
-                                attachments-available: root.attachments-available;
-                                file-hovered: root.file-hovered && root.can-drop-attachment;
-                                references: root.draft-references;
-                                targets: root.target-labels;
-                                workspace-labels: root.workspace-labels;
-                                workspace-choice <=> root.workspace-choice;
-                                workspace-terminal: root.workspace-terminal;
-                                model-status: root.request-model-status;
-                                busy: root.busy;
-                                action(op, id, arg) => { root.action(op, id, arg); }
-                            }
+                        Rule {}
+                        if root.search-done && root.search-results.length == 0 : Detail {
+                            text: "没有找到匹配的记录。";
                         }
-                    }
-                }
-                if root.pane == Pane.materials : WorkspacePanel {
-                    compact: root.compact;
-                    PageHeader {
-                        title: root.file-hovered && root.can-drop-material ? "放开上传资料" :
-                            root.trash-open ? "回收站" : "项目资料";
-                        ActionButton {
-                            label: root.trash-open ? "返回资料" : "回收站";
-                            icon-path: root.compact ? (root.trash-open ? Icons.back : Icons.trash) : "";
-                            leading-icon: root.compact ? "" : (root.trash-open ? Icons.back : Icons.trash);
+                        for item in (root.search-done ? root.search-results : []) : VerticalLayout {
+                            alignment: start;
+                            spacing: Theme.tight-gap;
+                            Rectangle {
+                                min-height: max(search-copy.min-height, Theme.mobile ? Theme.touch-height : Theme.control-height);
+                                preferred-height: max(search-copy.preferred-height, self.min-height);
+                                vertical-stretch: 0;
+                                ActionButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    button-height: search-copy.preferred-height;
+                                    accessible-label: "打开 " + item.title + "，" + item.category;
+                                    trailing-icon: Icons.next;
+                                    align-left: true;
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.open-search-result, item.key, 0); }
+                                }
+                                search-copy := VerticalLayout {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    padding: Theme.inset;
+                                    padding-right: Theme.inset + Theme.icon-size + Theme.gap;
+                                    spacing: Theme.tight-gap;
+                                    Detail { text: item.category; wrap: word-wrap; }
+                                    Label { text: item.title; font-weight: 650; wrap: word-wrap; }
+                                    if item.excerpt != "" : Body {
+                                        text: item.excerpt;
+                                        max-lines: 3;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                            if item.can-cite : HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    label: "引用到对话";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.cite-search-result, item.key, 0); }
+                                }
+                            }
+                            Rule {}
+                        }
+                        if root.search-done && root.search-has-more : ActionButton {
+                            label: "更多结果";
                             framed: true;
-                            pressed => { root.toggle-trash(); }
-                            Tooltip { text: root.trash-open ? @markdown("返回资料") : @markdown("回收站"); }
-                        }
-                        if !root.trash-open : ActionButton {
-                            label: "上传";
-                            leading-icon: Icons.upload;
-                            primary: true;
                             enabled: !root.busy;
-                            pressed => { root.action(Action.upload, "", 0); }
+                            pressed => { root.action(Action.search-more, "", 0); }
                         }
                     }
-                    if !root.trash-open : HorizontalLayout {
-                        spacing: Theme.gap;
-                        CheckBox {
-                            horizontal-stretch: 1;
-                            text: "允许项目任务整理资料";
-                            checked: root.allow-manage;
-                            enabled: !root.busy;
-                            toggled => {
-                                root.action(Action.set-access, "", self.checked ? 1 : 0);
-                                self.checked = root.allow-manage;
+                    if root.pane == Pane.versions : WorkspacePanel {
+                        compact: root.compact;
+                        PageHeader {
+                            title: "版本与来源";
+                            stacked: root.compact && root.content-width < 400px;
+                            ActionButton {
+                                label: "返回资料";
+                                leading-icon: Icons.back;
+                                pressed => { root.pane = Pane.materials; }
+                            }
+                            if root.material-active : ActionButton {
+                                label: "上传新版本";
+                                leading-icon: Icons.upload;
+                                primary: true;
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.replace-material, "", 0); }
                             }
                         }
-                        if root.sources-available && root.selected-project != "" : ActionButton {
-                            label: "外部来源";
-                            leading-icon: Icons.file;
-                            enabled: !root.busy;
-                            pressed => { root.action(Action.browse-external-sources, "", 0); }
+                        Label { text: root.material-name; wrap: word-wrap; font-weight: 650; }
+                        if root.versions.length == 0 : Detail { text: "没有可读的资料版本。"; }
+                        for version in root.versions : version-row := VerticalLayout {
+                            alignment: start;
+                            spacing: 5px;
+                            property <bool> checksum-open;
+                            Label { text: version.label; font-weight: 600; wrap: word-wrap; }
+                            Detail { text: version.detail; wrap: char-wrap; }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: 5px;
+                                if version.previewable : ActionButton {
+                                    label: "预览此版本";
+                                    leading-icon: Icons.file;
+                                    enabled: !root.busy && root.material-active;
+                                    pressed => { root.action(Action.preview-version, version.id, 0); }
+                                }
+                                ActionButton {
+                                    label: "保存该版本";
+                                    enabled: !root.busy && root.material-active;
+                                    pressed => { root.action(Action.download-version, version.id, 0); }
+                                }
+                            }
+                            if version.checksum != "" : HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    label: "校验值";
+                                    selected: version-row.checksum-open;
+                                    accessible-expandable: true;
+                                    accessible-expanded: version-row.checksum-open;
+                                    pressed => { version-row.checksum-open = !version-row.checksum-open; }
+                                }
+                            }
+                            if version-row.checksum-open : Detail {
+                                text: "SHA-256 " + version.checksum;
+                                wrap: char-wrap;
+                            }
+                            Rule {}
+                        }
+                        Label { text: "来源与去向"; font-weight: 650; }
+                        if root.material-activities.length == 0 : Detail { text: "没有回存的生成或查阅记录。"; }
+                        for record in root.material-activities : VerticalLayout {
+                            spacing: 4px;
+                            alignment: start;
+                            Detail { text: record.label; wrap: word-wrap; }
+                            Label { text: record.title; wrap: word-wrap; }
+                            if record.detail != "" : Detail { text: record.detail; wrap: char-wrap; }
+                            if record.conversation != "" : HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    label: "打开对话";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.open-job, record.id, 0); }
+                                }
+                            }
+                            Rule {}
                         }
                     }
-                    Rule {}
-                    if root.materials.length == 0 : Detail {
-                        text: root.trash-open ? "回收站为空。" : "这个项目还没有资料。";
-                        wrap: word-wrap;
+                    if root.pane == Pane.timeline : WorkspacePanel {
+                        compact: root.compact;
+                        PageHeader {
+                            title: "项目记录";
+                            stacked: root.compact && root.content-width < 400px;
+                        }
+                        if root.project-events.length == 0 : Detail { text: "这个项目还没有动态。"; }
+                        for record in root.project-events : VerticalLayout {
+                            alignment: start;
+                            spacing: 5px;
+                            Detail { text: record.label; }
+                            Label { text: record.title; font-weight: 600; wrap: word-wrap; }
+                            if record.detail != "" : Body { text: record.detail; }
+                            if record.conversation != "" : HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    label: "打开对话";
+                                    enabled: !root.busy;
+                                        pressed => { root.action(Action.open-job, record.id, 0); }
+                                }
+                            }
+                            Rule {}
+                        }
+                        if root.focused-timeline-event != "" : ActionButton {
+                            label: "全部记录";
+                            framed: true;
+                            enabled: !root.busy;
+                            pressed => { root.action(Action.project-timeline, "", 0); }
+                        }
+                        if root.timeline-has-more : ActionButton {
+                            label: "更早的记录";
+                            framed: true;
+                            enabled: !root.busy;
+                            pressed => { root.action(Action.more-project-timeline, "", 0); }
+                        }
                     }
-                    for document in root.materials : VerticalLayout {
-                        alignment: start;
-                        spacing: 3px;
+                    if root.pane == Pane.sources : WorkspacePanel {
+                        compact: root.compact;
+                        PageHeader {
+                            title: "外部来源";
+                            ActionButton {
+                                label: "返回资料";
+                                leading-icon: Icons.back;
+                                pressed => { root.pane = Pane.materials; }
+                            }
+                        }
+                        Detail { text: "中心使用这些获准的网址查找项目的新线索。"; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 5px;
-                            if root.trash-open : Label {
-                                text: document.label;
-                                font-weight: 600;
-                                wrap: word-wrap;
+                            LineEdit {
+                                text <=> root.external-source-url;
+                                placeholder-text: "https://资料网址";
+                                accessible-label: "资料网址";
+                                enabled: !root.busy;
                                 horizontal-stretch: 1;
                             }
-                            if !root.trash-open : ActionButton {
-                                label: document.label;
-                                accessible-label: "打开资料 " + document.label;
-                                leading-icon: Icons.file;
-                                trailing-icon: Icons.next;
-                                align-left: true;
-                                framed: true;
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.open-material, document.id, 0); }
-                            }
-                            if root.version-history-available : ActionButton {
-                                label: root.compact ? "版本" : "版本与来源";
-                                accessible-label: "版本与来源";
-                                leading-icon: Icons.list;
-                                framed: true;
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.material-history, document.id, 0); }
-                            }
-                        }
-                        Detail { text: document.detail; wrap: word-wrap; }
-                        HorizontalLayout {
-                            alignment: start;
-                            spacing: 4px;
-                            if root.trash-open : ActionButton {
-                                label: "恢复";
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.restore-material, document.id, 0); }
-                            }
-                            if !root.trash-open : ActionButton {
-                                label: "引用";
-                                leading-icon: Icons.paperclip;
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.cite-material, document.id, 0); }
-                            }
-                            if !root.trash-open : ActionButton {
-                                label: root.compact ? "保存" : "保存原件";
-                                accessible-label: "保存原件";
-                                leading-icon: Icons.download;
-                                framed: true;
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.download-material, document.id, 0); }
-                            }
-                            if !root.trash-open : ActionButton {
-                                label: "重命名";
-                                leading-icon: Icons.edit;
-                                icon-path: root.compact ? Icons.edit : "";
-                                enabled: !root.busy;
-                                pressed => {
-                                    root.rename-id = document.id;
-                                    root.item-name = document.label;
-                                    root.name-dialog = NameDialog.material;
-                                }
-                                Tooltip { text: @markdown("重命名"); }
-                            }
-                            if !root.trash-open : ActionButton {
-                                label: "移到回收站";
-                                leading-icon: Icons.trash;
-                                icon-path: root.compact ? Icons.trash : "";
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.trash-material, document.id, 0); }
-                                Tooltip { text: @markdown("移到回收站"); }
-                            }
-                        }
-                        Rule {}
-                    }
-                }
-                if root.pane == Pane.source : WorkspacePanel {
-                    compact: root.compact;
-                    PageHeader { title: root.notice-source.name == "" ? "出处" : root.notice-source.name; }
-                    Body {
-                        text: root.notice-source.id == "" ? "原始出处已不可用。" : root.notice-source.excerpt;
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        if root.notice-source.source-url != "" : ActionButton {
-                            label: "打开原文";
-                            pressed => { Platform.open-url(root.notice-source.source-url); }
-                        }
-                        if root.notice-source.job-id != "" : ActionButton {
-                            label: "查看原对话";
-                            enabled: !root.busy;
-                            pressed => { root.action(Action.open-job, root.notice-source.job-id, 0); }
-                        }
-                        if root.notice-source.material != "" : ActionButton {
-                            label: "查看资料原文";
-                            enabled: !root.busy;
-                            pressed => { root.action(Action.open-lead-material, root.notice-source.id, 0); }
-                        }
-                    }
-                }
-                if root.pane == Pane.search : WorkspacePanel {
-                    compact: root.compact;
-                    HorizontalLayout {
-                        spacing: 6px;
-                        search-entry := LineEdit {
-                            init => { if !root.use-window-insets { self.focus(); } }
-                            text <=> root.search-text;
-                            placeholder-text: "多个关键词用空格隔开";
-                            accessible-label: "搜索关键词";
-                            enabled: !root.busy;
-                            horizontal-stretch: 1;
-                            edited => { root.search-done = false; }
-                            accepted => { if !root.busy { root.action(Action.search, "", 0); } }
-                        }
-                        ActionButton {
-                            label: "查找";
-                            primary: true;
-                            enabled: !root.busy && (root.search-text != "" ||
-                                (root.use-window-insets && search-entry.has-preedit));
-                            pressed => {
-                                if root.use-window-insets { self.focus(); }
-                                root.action(Action.search, "", 0);
-                            }
-                        }
-                    }
-                    if root.selected-project != "" : HorizontalLayout {
-                        alignment: start;
-                        ChoiceStrip {
                             ActionButton {
-                                label: "全部记录";
-                                accessible-label: "搜索全部记录";
-                                framed: false;
-                                selected: !root.search-in-project;
-                                enabled: !root.busy;
-                                pressed => { root.choose-search-scope(false); }
-                            }
-                            ActionButton {
-                                label: "当前项目";
-                                accessible-label: "仅搜索当前项目";
-                                framed: false;
-                                selected: root.search-in-project;
-                                enabled: !root.busy;
-                                pressed => { root.choose-search-scope(true); }
+                                label: "添加";
+                                primary: true;
+                                enabled: !root.busy && root.external-source-url != "";
+                                pressed => { root.action(Action.add-external-source, "", 0); }
                             }
                         }
-                    }
-                    Rule {}
-                    if root.search-done && root.search-results.length == 0 : Detail {
-                        text: "没有找到匹配的记录。";
-                    }
-                    for item in (root.search-done ? root.search-results : []) : VerticalLayout {
-                        alignment: start;
-                        spacing: Theme.tight-gap;
-                        Rectangle {
-                            min-height: max(search-copy.min-height, Theme.mobile ? Theme.touch-height : Theme.control-height);
-                            preferred-height: max(search-copy.preferred-height, self.min-height);
-                            vertical-stretch: 0;
-                            ActionButton {
-                                width: parent.width;
-                                height: parent.height;
-                                button-height: search-copy.preferred-height;
-                                accessible-label: "打开 " + item.title + "，" + item.category;
-                                trailing-icon: Icons.next;
-                                align-left: true;
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.open-search-result, item.key, 0); }
-                            }
-                            search-copy := VerticalLayout {
-                                width: parent.width;
-                                height: parent.height;
-                                padding: Theme.inset;
-                                padding-right: Theme.inset + Theme.icon-size + Theme.gap;
-                                spacing: Theme.tight-gap;
-                                Detail { text: item.category; wrap: word-wrap; }
-                                Label { text: item.title; font-weight: 650; wrap: word-wrap; }
-                                if item.excerpt != "" : Body {
-                                    text: item.excerpt;
-                                    max-lines: 3;
-                                    overflow: elide;
-                                }
-                            }
-                        }
-                        if item.can-cite : HorizontalLayout {
-                            alignment: start;
-                            ActionButton {
-                                label: "引用到对话";
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.cite-search-result, item.key, 0); }
-                            }
-                        }
-                        Rule {}
-                    }
-                    if root.search-done && root.search-has-more : ActionButton {
-                        label: "更多结果";
-                        framed: true;
-                        enabled: !root.busy;
-                        pressed => { root.action(Action.search-more, "", 0); }
-                    }
-                }
-                if root.pane == Pane.versions : WorkspacePanel {
-                    compact: root.compact;
-                    PageHeader {
-                        title: "版本与来源";
-                        stacked: root.compact && root.content-width < 400px;
-                        ActionButton {
-                            label: "返回资料";
-                            leading-icon: Icons.back;
-                            pressed => { root.pane = Pane.materials; }
-                        }
-                        if root.material-active : ActionButton {
-                            label: "上传新版本";
-                            leading-icon: Icons.upload;
-                            primary: true;
-                            enabled: !root.busy;
-                            pressed => { root.action(Action.replace-material, "", 0); }
-                        }
-                    }
-                    Label { text: root.material-name; wrap: word-wrap; font-weight: 650; }
-                    if root.versions.length == 0 : Detail { text: "没有可读的资料版本。"; }
-                    for version in root.versions : version-row := VerticalLayout {
-                        alignment: start;
-                        spacing: 5px;
-                        property <bool> checksum-open;
-                        Label { text: version.label; font-weight: 600; wrap: word-wrap; }
-                        Detail { text: version.detail; wrap: char-wrap; }
-                        HorizontalLayout {
+                        if root.external-sources.length == 0 : Detail { text: "还没有获准的外部来源。"; }
+                        for source in root.external-sources : VerticalLayout {
                             alignment: start;
                             spacing: 5px;
-                            if version.previewable : ActionButton {
-                                label: "预览此版本";
-                                leading-icon: Icons.file;
-                                enabled: !root.busy && root.material-active;
-                                pressed => { root.action(Action.preview-version, version.id, 0); }
+                            Label { text: source.label; wrap: char-wrap; }
+                            Detail { text: source.detail; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    label: "移除来源";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.remove-external-source, source.id, 0); }
+                                }
                             }
+                            Rule {}
+                        }
+                    }
+                    if root.pane == Pane.research : WorkspacePanel {
+                        compact: root.compact;
+                        PageHeader {
+                            title: "交办科研任务";
                             ActionButton {
-                                label: "保存该版本";
-                                enabled: !root.busy && root.material-active;
-                                pressed => { root.action(Action.download-version, version.id, 0); }
+                                label: "返回资料";
+                                leading-icon: Icons.back;
+                                icon-path: root.compact ? Icons.back : "";
+                                pressed => { root.pane = Pane.materials; }
+                                Tooltip { text: @markdown("返回资料"); }
                             }
                         }
-                        if version.checksum != "" : HorizontalLayout {
-                            alignment: start;
-                            ActionButton {
-                                label: "校验值";
-                                selected: version-row.checksum-open;
-                                accessible-expandable: true;
-                                accessible-expanded: version-row.checksum-open;
-                                pressed => { version-row.checksum-open = !version-row.checksum-open; }
-                            }
-                        }
-                        if version-row.checksum-open : Detail {
-                            text: "SHA-256 " + version.checksum;
-                            wrap: char-wrap;
-                        }
-                        Rule {}
-                    }
-                    Label { text: "来源与去向"; font-weight: 650; }
-                    if root.material-activities.length == 0 : Detail { text: "没有回存的生成或查阅记录。"; }
-                    for record in root.material-activities : VerticalLayout {
-                        spacing: 4px;
-                        alignment: start;
-                        Detail { text: record.label; wrap: word-wrap; }
-                        Label { text: record.title; wrap: word-wrap; }
-                        if record.detail != "" : Detail { text: record.detail; wrap: char-wrap; }
-                        if record.conversation != "" : HorizontalLayout {
-                            alignment: start;
-                            ActionButton {
-                                label: "打开对话";
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.open-job, record.id, 0); }
-                            }
-                        }
-                        Rule {}
-                    }
-                }
-                if root.pane == Pane.timeline : WorkspacePanel {
-                    compact: root.compact;
-                    PageHeader {
-                        title: "项目记录";
-                        stacked: root.compact && root.content-width < 400px;
-                    }
-                    if root.project-events.length == 0 : Detail { text: "这个项目还没有动态。"; }
-                    for record in root.project-events : VerticalLayout {
-                        alignment: start;
-                        spacing: 5px;
-                        Detail { text: record.label; }
-                        Label { text: record.title; font-weight: 600; wrap: word-wrap; }
-                        if record.detail != "" : Body { text: record.detail; }
-                        if record.conversation != "" : HorizontalLayout {
-                            alignment: start;
-                            ActionButton {
-                                label: "打开对话";
-                                enabled: !root.busy;
-                                    pressed => { root.action(Action.open-job, record.id, 0); }
-                            }
-                        }
-                        Rule {}
-                    }
-                    if root.focused-timeline-event != "" : ActionButton {
-                        label: "全部记录";
-                        framed: true;
-                        enabled: !root.busy;
-                        pressed => { root.action(Action.project-timeline, "", 0); }
-                    }
-                    if root.timeline-has-more : ActionButton {
-                        label: "更早的记录";
-                        framed: true;
-                        enabled: !root.busy;
-                        pressed => { root.action(Action.more-project-timeline, "", 0); }
-                    }
-                }
-                if root.pane == Pane.sources : WorkspacePanel {
-                    compact: root.compact;
-                    PageHeader {
-                        title: "外部来源";
-                        ActionButton {
-                            label: "返回资料";
-                            leading-icon: Icons.back;
-                            pressed => { root.pane = Pane.materials; }
-                        }
-                    }
-                    Detail { text: "中心使用这些获准的网址查找项目的新线索。"; wrap: word-wrap; }
-                    HorizontalLayout {
-                        spacing: 5px;
-                        LineEdit {
-                            text <=> root.external-source-url;
-                            placeholder-text: "https://资料网址";
-                            accessible-label: "资料网址";
+                        ComboBox {
+                            model: root.operation-labels;
+                            current-index <=> root.operation-choice;
+                            accessible-label: "科研任务类型";
                             enabled: !root.busy;
-                            horizontal-stretch: 1;
+                            selected(value) => { root.action(Action.choose-research-operation, value, self.current-index); }
                         }
-                        ActionButton {
-                            label: "添加";
-                            primary: true;
-                            enabled: !root.busy && root.external-source-url != "";
-                            pressed => { root.action(Action.add-external-source, "", 0); }
+                        Detail { text: root.research-description; wrap: word-wrap; }
+                        Label { text: "执行设备"; font-weight: 600; }
+                        ComboBox {
+                            model: root.research-target-labels;
+                            current-index <=> root.research-target-choice;
+                            accessible-label: "科研执行设备";
+                            enabled: !root.busy;
                         }
-                    }
-                    if root.external-sources.length == 0 : Detail { text: "还没有获准的外部来源。"; }
-                    for source in root.external-sources : VerticalLayout {
-                        alignment: start;
-                        spacing: 5px;
-                        Label { text: source.label; wrap: char-wrap; }
-                        Detail { text: source.detail; wrap: word-wrap; }
+                        if !root.research-can-run : Detail { text: "请等待具有这项能力的执行设备上线。"; wrap: word-wrap; }
+                        if root.research-needs-input : Label { text: "项目资料版本"; font-weight: 600; }
+                        if root.research-needs-input : ComboBox {
+                            model: root.research-material-labels;
+                            current-index <=> root.research-material-choice;
+                            accessible-label: "科研输入资料版本";
+                            enabled: !root.busy;
+                        }
+                        TextEdit {
+                            text <=> root.research-note;
+                            placeholder-text: "补充任务说明（可选）";
+                            accessible-label: "科研任务说明";
+                            wrap: word-wrap;
+                            enabled: !root.busy;
+                        }
                         HorizontalLayout {
                             alignment: start;
                             ActionButton {
-                                label: "移除来源";
-                                enabled: !root.busy;
-                                pressed => { root.action(Action.remove-external-source, source.id, 0); }
+                                label: "提交科研任务";
+                                primary: true;
+                                enabled: !root.busy && root.research-can-run && (!root.research-needs-input || root.research-material-choice > 0);
+                                pressed => { root.action(Action.submit-research, "", 0); }
                             }
                         }
-                        Rule {}
                     }
-                }
-                if root.pane == Pane.research : WorkspacePanel {
-                    compact: root.compact;
-                    PageHeader {
-                        title: "交办科研任务";
-                        ActionButton {
-                            label: "返回资料";
-                            leading-icon: Icons.back;
-                            icon-path: root.compact ? Icons.back : "";
-                            pressed => { root.pane = Pane.materials; }
-                            Tooltip { text: @markdown("返回资料"); }
+                    if root.pane == Pane.assign : assign-panel := WorkspacePanel {
+                        compact: root.compact;
+                        property <bool> other-projects: root.projects.length > (root.selected-project == "" ? 0 : 1);
+                        PageHeader {
+                            title: "移动对话";
+                            ActionButton {
+                                label: "返回对话";
+                                leading-icon: Icons.back;
+                                pressed => { root.pane = Pane.conversation; }
+                            }
                         }
-                    }
-                    ComboBox {
-                        model: root.operation-labels;
-                        current-index <=> root.operation-choice;
-                        accessible-label: "科研任务类型";
-                        enabled: !root.busy;
-                        selected(value) => { root.action(Action.choose-research-operation, value, self.current-index); }
-                    }
-                    Detail { text: root.research-description; wrap: word-wrap; }
-                    Label { text: "执行设备"; font-weight: 600; }
-                    ComboBox {
-                        model: root.research-target-labels;
-                        current-index <=> root.research-target-choice;
-                        accessible-label: "科研执行设备";
-                        enabled: !root.busy;
-                    }
-                    if !root.research-can-run : Detail { text: "请等待具有这项能力的执行设备上线。"; wrap: word-wrap; }
-                    if root.research-needs-input : Label { text: "项目资料版本"; font-weight: 600; }
-                    if root.research-needs-input : ComboBox {
-                        model: root.research-material-labels;
-                        current-index <=> root.research-material-choice;
-                        accessible-label: "科研输入资料版本";
-                        enabled: !root.busy;
-                    }
-                    TextEdit {
-                        text <=> root.research-note;
-                        placeholder-text: "补充任务说明（可选）";
-                        accessible-label: "科研任务说明";
-                        wrap: word-wrap;
-                        enabled: !root.busy;
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        ActionButton {
-                            label: "提交科研任务";
-                            primary: true;
-                            enabled: !root.busy && root.research-can-run && (!root.research-needs-input || root.research-material-choice > 0);
-                            pressed => { root.action(Action.submit-research, "", 0); }
-                        }
-                    }
-                }
-                if root.pane == Pane.assign : assign-panel := WorkspacePanel {
-                    compact: root.compact;
-                    property <bool> other-projects: root.projects.length > (root.selected-project == "" ? 0 : 1);
-                    PageHeader {
-                        title: "移动对话";
-                        ActionButton {
-                            label: "返回对话";
-                            leading-icon: Icons.back;
-                            pressed => { root.pane = Pane.conversation; }
-                        }
-                    }
-                    if assign-panel.other-projects : Label { text: "目标项目"; }
-                    if assign-panel.other-projects : ComboBox {
-                        model: root.project-labels;
-                        current-index <=> root.assign-choice;
-                        accessible-label: "目标项目";
-                        enabled: !root.busy;
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: 6px;
-                        if assign-panel.other-projects : ActionButton {
-                            label: "移到所选项目";
-                            primary: true;
-                            enabled: !root.busy && root.projects[root.assign-choice].id != root.selected-project;
-                            pressed => { root.action(Action.assign-conversation, "", 0); }
-                        }
-                        if root.selected-project != "" : ActionButton {
-                            label: "移回独立对话";
+                        if assign-panel.other-projects : Label { text: "目标项目"; }
+                        if assign-panel.other-projects : ComboBox {
+                            model: root.project-labels;
+                            current-index <=> root.assign-choice;
+                            accessible-label: "目标项目";
                             enabled: !root.busy;
-                            pressed => { root.action(Action.assign-conversation, "", 1); }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            if assign-panel.other-projects : ActionButton {
+                                label: "移到所选项目";
+                                primary: true;
+                                enabled: !root.busy && root.projects[root.assign-choice].id != root.selected-project;
+                                pressed => { root.action(Action.assign-conversation, "", 0); }
+                            }
+                            if root.selected-project != "" : ActionButton {
+                                label: "移回独立对话";
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.assign-conversation, "", 1); }
+                            }
                         }
                     }
                 }

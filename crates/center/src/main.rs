@@ -10,6 +10,7 @@ mod dot;
 mod error;
 mod jobs;
 mod library;
+mod media_process;
 mod model_catalog;
 #[path = "../../../shared/model_providers.rs"]
 mod model_providers;

@@ -16,6 +16,8 @@ impl DesktopPlatform {
 
 #[cfg(windows)]
 pub(crate) use windows::data_dir;
+#[cfg(windows)]
+pub(crate) use windows::{create_protected_record, read_protected_record};
 
 #[cfg(windows)]
 mod windows {
@@ -184,6 +186,22 @@ mod windows {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(_) => Err("无法读取本机保存的数据。".to_owned()),
+        }
+    }
+
+    pub(crate) fn read_protected_record(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+        read_record(path)?
+            .map(|mut bytes| protect(&mut bytes, false))
+            .transpose()
+    }
+
+    pub(crate) fn create_protected_record(path: &Path, payload: &[u8]) -> Result<(), String> {
+        let mut plain = Zeroizing::new(payload.to_vec());
+        let protected = protect(&mut plain, true)?;
+        match stage_record(path, &protected)?.persist_noclobber(path) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err("无法保存本机执行配对。".to_owned()),
         }
     }
 

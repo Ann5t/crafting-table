@@ -195,6 +195,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     ui.set_camera_available(platform.supports_camera());
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_assistant_notification_control(cfg!(target_os = "android"));
+    ui.set_local_executor_control(cfg!(windows));
     ui.set_codex_local_login(platform.supports_local_codex());
     if ui.get_codex_local_login() {
         ui.set_codex_status_text("检查本机的 ChatGPT 登录状态。".into());
@@ -329,7 +330,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         move |url| {
             if let (Some(ui), Some(url)) = (weak.upgrade(), safe_source_url(url.as_str())) {
                 if cfg!(target_os = "android") {
-                    if let Err(error) = platform.open_browser(url) {
+                    if let Err(error) = platform.open_browser(url, true) {
                         notice(&ui, &error, true);
                     }
                 } else {
@@ -346,7 +347,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             if action == Action::CloudCodexOpen {
                 if !ui.get_cloud_codex_code().is_empty()
                     && let Err(error) =
-                        codex_platform.open_browser("https://auth.openai.com/codex/device")
+                        codex_platform.open_browser("https://auth.openai.com/codex/device", false)
                 {
                     notice(&ui, &error, true);
                 }
@@ -924,6 +925,13 @@ impl Session {
             Action::SignOut => Command::SignOut(self.last_url.clone()),
             Action::Refresh => Command::Refresh(None, None),
             Action::StopReply => Command::StopReply(id.to_owned()),
+            Action::EnableLocalExecutor => {
+                #[cfg(windows)]
+                if self.state.supports(crate::local_executor::CAPABILITY) {
+                    self.dispatch(ui, Command::EnableLocalExecutor, Flight::User);
+                }
+                return;
+            }
             Action::RenameDevice => {
                 let name = ui.get_item_name();
                 let name = name.trim();
@@ -3076,6 +3084,8 @@ impl Session {
             ui.set_busy(true);
             let label = match &command {
                 Command::Connect(_) | Command::Restore { .. } => "正在检查中心连接…",
+                #[cfg(windows)]
+                Command::EnableLocalExecutor => "正在配对本机执行端…",
                 Command::Refresh(..) => "正在同步…",
                 Command::Submit(_) => "正在提交任务…",
                 Command::Upload { .. } => "请选择要上传的资料。",
@@ -3131,11 +3141,13 @@ impl Session {
                 url,
                 saved,
                 local_client,
+                local_executor,
                 snapshot,
                 replies,
                 notice: warning,
             }) => {
                 self.local_client = local_client;
+                ui.set_local_executor_id(local_executor.unwrap_or_default().into());
                 ui.set_saved_login(saved);
                 ui.set_center_url(url.as_str().into());
                 ui.set_center_token("".into());
@@ -3220,6 +3232,13 @@ impl Session {
                     warning.as_deref().unwrap_or("已退出登录。"),
                     warning.is_some(),
                 );
+            }
+            #[cfg(windows)]
+            Ok(Event::LocalExecutorPaired(id)) => {
+                ui.set_local_executor_id(id.into());
+                self.next_poll = Instant::now();
+                self.render(ui);
+                notice(ui, "本机执行端已配对。", false);
             }
             Ok(Event::Snapshot(update)) => {
                 ui.set_reconnecting(false);
@@ -3815,6 +3834,7 @@ impl Session {
         ui.set_reconnecting(false);
         ui.set_capability_device("".into());
         ui.set_capability_rows(rows(Vec::new()));
+        ui.set_local_executor_id("".into());
         ui.set_settings_open(true);
         ui.set_settings_tab(SettingsTab::Center);
         ui.set_nav_open(false);

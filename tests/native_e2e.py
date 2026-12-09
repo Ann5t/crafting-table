@@ -314,7 +314,9 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if body["messages"][-1]["role"] == "user" and "验证 Dot 读取资料 " in prompt:
             material_id = prompt.rsplit("验证 Dot 读取资料 ", 1)[1]
-            assert {tool["function"]["name"] for tool in body["tools"]} == {"find_materials", "read_material", "get_device_info"}
+            assert {tool["function"]["name"] for tool in body["tools"]} == {
+                "find_materials", "read_material", "read_attachment", "get_device_info"
+            }
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "dot-project-read", "type": "function",
                 "function": {"name": "read_material", "arguments": json.dumps({"id": material_id})},

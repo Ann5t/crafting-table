@@ -199,14 +199,17 @@ impl Platform for AndroidPlatform {
         .unwrap_or(false)
     }
 
-    fn open_browser(&self, url: &str) -> Result<(), String> {
+    fn open_browser(&self, url: &str, preview_allowed: bool) -> Result<(), String> {
         let opened = self.call("无法打开系统浏览器。", |env| {
             let url = JString::from_str(env, url)?;
             env.call_method(
                 &self.activity,
                 jni_str!("openBrowser"),
-                jni_sig!((java.lang.String) -> boolean),
-                &[JValue::Object(&url)],
+                jni_sig!((java.lang.String, boolean) -> boolean),
+                &[
+                    JValue::Object(&url),
+                    JValue::Bool(jboolean::from(preview_allowed)),
+                ],
             )?
             .z()
         })?;

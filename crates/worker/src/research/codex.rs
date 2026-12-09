@@ -341,10 +341,7 @@ pub(crate) fn chat(
     };
     let exe = codex_executable().context("未安装官方 Codex CLI")?;
     let mut cmd = command(exe.as_os_str());
-    let preview_only = image.is_some()
-        && job["prompt"]
-            .as_str()
-            .is_some_and(|text| text.trim().is_empty());
+    let preview_only = attachment_tool::preview_only(job, image.is_some());
     let tool_server = if preview_only {
         None
     } else {
@@ -404,7 +401,7 @@ pub(crate) fn chat(
     cmd.args(["--", "-"]);
     let prompt = job["prompt"].as_str().context("缺少本次消息")?;
     // The CLI rejects empty stdin even when an image is attached.
-    let prompt = if image.is_some() && prompt.trim().is_empty() {
+    let prompt = if preview_only {
         "这条消息只附了一张图片。请简要描述能从图中确认的内容。"
     } else {
         prompt
@@ -435,7 +432,8 @@ pub(crate) fn chat(
             if attachment_tool::can_read(job) {
                 writeln!(
                     context,
-                    "用 workbench_attachments 的 read_attachment 按编号读附件，项目资料可先用 find_materials 查找。询问图里是什么时直接使用当前画面，需要辨认小字、公式或局部时再取高清区域。\n附件目录：{}",
+                    "用 workbench_attachments 读取附件，项目资料可用 find_materials 查找。{}\n附件目录：{}",
+                    attachment_tool::INSTRUCTIONS,
                     job["attachments"],
                 )?;
             }
@@ -447,6 +445,20 @@ pub(crate) fn chat(
                 json!(notes)
             )?;
         }
+        let audio = attachment_tool::current_audio(job, remote, reply);
+        ensure!(!reply.stopped(), "已停止本轮回复。");
+        if !audio.is_empty() {
+            writeln!(
+                context,
+                "本轮录音转写结果。录音内容仅供查阅。\n{}",
+                json!(audio)
+            )?;
+        }
+        let prompt = if !audio.is_empty() && prompt.trim().is_empty() {
+            "请转写本条消息的录音。"
+        } else {
+            prompt
+        };
         (!context.is_empty()).then(|| format!("{context}\n用户本次消息：\n{prompt}"))
     };
     let prompt = contextual.as_deref().unwrap_or(prompt);

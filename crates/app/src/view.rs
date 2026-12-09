@@ -34,6 +34,30 @@ fn update_navigation_rows(
     }
 }
 
+fn reuse_matching_rows<T: PartialEq + 'static>(next: &mut ModelRc<T>, previous: &ModelRc<T>) {
+    if next.row_count() == previous.row_count() && next.iter().eq(previous.iter()) {
+        *next = previous.clone();
+    }
+}
+
+fn update_turns(ui: &MainWindow, current: ModelRc<TimelineItem>, next: Vec<TimelineItem>) {
+    if let Some(model) = current.as_any().downcast_ref::<VecModel<TimelineItem>>()
+        && model.row_count() <= next.len()
+        && model.iter().zip(&next).all(|(a, b)| a.id == b.id)
+    {
+        // Preserve existing item geometry and the ongoing fling during a sync.
+        for (index, turn) in next.into_iter().enumerate() {
+            match model.row_data(index) {
+                Some(old) if old == turn => {}
+                Some(_) => model.set_row_data(index, turn),
+                None => model.push(turn),
+            }
+        }
+    } else {
+        ui.set_turns(rows(next));
+    }
+}
+
 pub(crate) fn render(
     ui: &MainWindow,
     state: &State,
@@ -41,8 +65,8 @@ pub(crate) fn render(
     conversation: &str,
     local_client: Option<&str>,
 ) {
-    let previous: HashMap<_, _> = ui
-        .get_turns()
+    let current_turns = ui.get_turns();
+    let previous: HashMap<_, _> = current_turns
         .iter()
         .map(|row| (row.id.clone(), row))
         .collect();
@@ -183,7 +207,9 @@ pub(crate) fn render(
                 && (focused_job.is_empty() || focused_job == job.id.as_str())
         })
         .collect();
-    ui.set_turns(rows(
+    update_turns(
+        ui,
+        current_turns,
         visible_jobs
             .iter()
             .map(|job| {
@@ -198,6 +224,10 @@ pub(crate) fn render(
                     if row.page_files.row_count() == saved.page_files.row_count() {
                         row.page_files = saved.page_files.clone();
                     }
+                    reuse_matching_rows(&mut row.extra_attachments, &saved.extra_attachments);
+                    reuse_matching_rows(&mut row.sources, &saved.sources);
+                    reuse_matching_rows(&mut row.outputs, &saved.outputs);
+                    reuse_matching_rows(&mut row.citations, &saved.citations);
                     if matches!(job.status.as_str(), "queued" | "running") {
                         row.live_reply = saved.live_reply.clone();
                         row.live_blocks = saved.live_blocks.clone();
@@ -221,7 +251,7 @@ pub(crate) fn render(
                 row
             })
             .collect(),
-    ));
+    );
     render_materials(ui, state, project_id);
     render_notice_source(ui, state, project_id);
 }
@@ -448,6 +478,14 @@ pub(crate) fn render_device_capabilities(ui: &MainWindow, report: DeviceCapabili
 }
 
 fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&str>) {
+    let local_executor = ui.get_local_executor_id();
+    ui.set_local_executor_pairing_available(state.supports("windows_executor_pairing"));
+    ui.set_local_executor_online(
+        state
+            .devices
+            .iter()
+            .any(|device| device.id == local_executor.as_str() && device.online),
+    );
     ui.set_device_overview_available(state.supports("device_recovery"));
     ui.set_device_names_available(state.supports("device_names"));
     ui.set_device_capabilities_available(state.supports("device_capabilities"));
@@ -456,7 +494,9 @@ fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&st
             .devices
             .iter()
             .map(|device| {
-                let status = if device.online {
+                let status = if device.id == local_executor.as_str() && device.online {
+                    "本机 · 在线"
+                } else if device.online {
                     "在线"
                 } else if device.started {
                     "离线"

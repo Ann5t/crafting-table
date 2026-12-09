@@ -335,13 +335,8 @@ public final class CraftingTableActivity extends NativeActivity {
         return getFilesDir().getAbsolutePath();
     }
 
-    public boolean openBrowser(String address) {
-        try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address)));
-            return true;
-        } catch (ActivityNotFoundException | SecurityException error) {
-            return false;
-        }
+    public boolean openBrowser(String address, boolean previewAllowed) {
+        return Browser.open(this, address, previewAllowed);
     }
 
     public boolean hasCameraCapture() {

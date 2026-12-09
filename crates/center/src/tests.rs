@@ -654,8 +654,8 @@ fn center_concurrent_conversations_keep_separate_leases_and_preserve_turn_order(
     );
 }
 
-#[test]
-fn one_chat_keeps_order_and_reads_each_attachment_in_its_own_conversation() {
+#[tokio::test]
+async fn one_chat_keeps_order_and_reads_each_attachment_in_its_own_conversation() {
     use crate::attachments::reader;
     use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -709,7 +709,10 @@ fn one_chat_keeps_order_and_reads_each_attachment_in_its_own_conversation() {
     assert_eq!(order, [&id, &extra, &photo]);
     assert_eq!(lease["image"]["mime"], "image/png");
     let request = json!({"id":id,"lease":lease["lease"],"arguments":{"id":extra}});
-    let details = reader::tool(&store, &mut db, &worker, &request).unwrap();
+    assert_eq!(lease["attachments"][0]["scope"], "current");
+    let details = reader::tool(&store, worker.clone(), request.clone())
+        .await
+        .unwrap();
     assert_eq!(details["text"], "SECOND-569");
     let image = jobs::leased_input(&store, &mut db, &worker, &request).unwrap();
     assert_eq!(image.name, "照片.png");
@@ -732,12 +735,12 @@ fn one_chat_keeps_order_and_reads_each_attachment_in_its_own_conversation() {
     let other_lease = jobs::claim(&store, &mut db, &worker, &json!({"caps":["minimax"]})).unwrap();
     let rejected = reader::tool(
         &store,
-        &mut db,
-        &worker,
-        &json!({
+        worker,
+        json!({
             "id":other,"lease":other_lease["lease"],"arguments":{"id":extra}
         }),
     )
+    .await
     .unwrap();
     assert!(rejected["error"].is_string());
 }

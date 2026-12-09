@@ -386,6 +386,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "conversation_followup",
                 "device_recovery",
                 "device_capabilities",
+                "windows_executor_pairing",
                 "thermal_handoff",
                 "device_names",
                 "research",
