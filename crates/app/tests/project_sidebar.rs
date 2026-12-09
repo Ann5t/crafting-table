@@ -2,7 +2,8 @@
 
 use crafting_table_app::{
     Action, CapabilityItem, CitationItem, ConversationTransfer, DeviceItem, Entry, MainWindow,
-    MediaKind, NameDialog, Pane, ReferencePreview, SearchItem, SettingsTab, TimelineItem,
+    MediaKind, NameDialog, Pane, ProviderSection, ReferencePreview, SearchItem, SettingsTab,
+    TimelineItem,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -173,14 +174,20 @@ fn long_model_settings_choices_use_the_available_row_width() {
     ui.set_use_window_insets(true);
     ui.set_connected(true);
     ui.set_settings_tab(SettingsTab::Models);
-    ui.set_model_settings_labels(
-        Rc::new(VecModel::from(vec![
-            SharedString::from("OpenRouter compatible model gateway"),
-            SharedString::from("MiniMax API and speech"),
-        ]))
+    ui.set_chat_default_summary("聊天默认 · MiniMax".into());
+    ui.set_model_provider_sections(
+        Rc::new(VecModel::from(vec![ProviderSection {
+            label: "自定义连接".into(),
+            choices: Rc::new(VecModel::from(vec![
+                SharedString::from("OpenRouter compatible model gateway"),
+                SharedString::from("MiniMax API and speech"),
+            ]))
+            .into(),
+            configured: Rc::new(VecModel::from(vec![true, false])).into(),
+            indices: Rc::new(VecModel::from(vec![4, 1])).into(),
+        }]))
         .into(),
     );
-    ui.set_model_settings_configured(Rc::new(VecModel::from(vec![true, false])).into());
     let events = Rc::new(RefCell::new(Vec::new()));
     ui.on_action({
         let events = events.clone();
@@ -205,9 +212,9 @@ fn long_model_settings_choices_use_the_available_row_width() {
             .dispatch_event(WindowEvent::PointerReleased { position, button });
         events.take()
     };
-    let first_row = (120..285)
+    let first_row = (120..340)
         .step_by(4)
-        .find(|&y| click(225., y as f32) == [0])
+        .find(|&y| click(225., y as f32) == [4])
         .expect("the long provider choice extends beyond a fixed column");
     assert!(
         (first_row + 40..first_row + 100)

@@ -368,7 +368,7 @@ fn work(remote: &NodeClient, config: &Path, dir: &Path, once: bool) -> Result<()
                 // Active tasks post their own result, so this only retries abandoned receipts.
                 flush(remote, dir, &running)?;
                 let mut request = json!({"caps":caps,"capability_report":capability_report,
-                    "managed_connections":true,"streamed_inputs":true,
+                    "managed_connections":true,"streamed_inputs":true,"anthropic_messages":true,
                     "live_replies":true,"chat_images":true,"conversation_followup":true,"model_effort":true,
                     "literal_chat":true,"attachment_reads":true,"stop_reply":true,"wait_for_job":!once,
                     "workspaces":directories.capabilities(),(workspaces::WINDOWS_TERMINAL):cfg!(windows)});

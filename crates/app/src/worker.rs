@@ -203,7 +203,7 @@ pub(crate) enum Command {
     },
     SaveModels {
         provider: &'static str,
-        default: String,
+        default: Option<String>,
         model: String,
         effort: Option<String>,
         legacy: Option<Models>,
@@ -793,7 +793,10 @@ impl<'a> Worker<'a> {
                     |models| json!({"deepseek":models.deepseek,"minimax":models.minimax}),
                 );
                 models[provider] = json!(model);
-                let mut body = json!({"default":default,"models":models});
+                let mut body = json!({"models":models});
+                if let Some(default) = default {
+                    body["default"] = json!(default);
+                }
                 if let Some(effort) = effort {
                     body["model_efforts"][provider] = json!(effort);
                 }

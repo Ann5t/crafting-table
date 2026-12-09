@@ -62,6 +62,7 @@ pub(crate) async fn list(store: &Store, provider: String) -> Result<Catalog> {
             "https://api.minimax.cn/v1/models",
             &["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
         ),
+        "anthropic" => ("https://api.anthropic.com/v1/models", &[]),
         "codex" => {
             return Ok(Catalog::new("codex", Vec::new(), "subscription", &[]));
         }
@@ -81,15 +82,19 @@ pub(crate) async fn list(store: &Store, provider: String) -> Result<Catalog> {
         })
         .await?;
     let fallback_source = if let (Some(url), Some(key)) = (url, key) {
-        match tokio::task::spawn_blocking(move || fetch(&url, &key))
+        match tokio::task::spawn_blocking(move || fetch(&url, &key, definition.route))
             .await
             .map_err(Problem::internal)?
         {
             Ok(Some(ids)) => return Ok(Catalog::new(&provider, ids, "provider", documented)),
-            Err(401 | 403) if matches!(definition.route, Route::Compatible(_)) => "rejected",
+            Err(401 | 403)
+                if matches!(definition.route, Route::Anthropic | Route::Compatible(_)) =>
+            {
+                "rejected"
+            }
             _ => "fallback",
         }
-    } else if matches!(definition.route, Route::Compatible(_)) {
+    } else if matches!(definition.route, Route::Anthropic | Route::Compatible(_)) {
         "unconfigured"
     } else {
         "official"
@@ -102,7 +107,7 @@ pub(crate) async fn list(store: &Store, provider: String) -> Result<Catalog> {
     ))
 }
 
-fn fetch(url: &str, key: &str) -> std::result::Result<Option<Vec<String>>, u16> {
+fn fetch(url: &str, key: &str, route: Route) -> std::result::Result<Option<Vec<String>>, u16> {
     let mut builder = ureq::AgentBuilder::new()
         .redirects(0)
         .try_proxy_from_env(false)
@@ -120,14 +125,16 @@ fn fetch(url: &str, key: &str) -> std::result::Result<Option<Vec<String>>, u16> 
         };
         builder = builder.proxy(proxy);
     }
-    let bearer = zeroize::Zeroizing::new(format!("Bearer {key}"));
-    let reply = match builder
-        .build()
-        .get(url)
-        .set("Accept", "application/json")
-        .set("Authorization", &bearer)
-        .call()
-    {
+    let request = builder.build().get(url).set("Accept", "application/json");
+    let reply = match if route == Route::Anthropic {
+        request
+            .set("x-api-key", key)
+            .set("anthropic-version", "2023-06-01")
+            .call()
+    } else {
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {key}"));
+        request.set("Authorization", &bearer).call()
+    } {
         Ok(reply) if reply.status() == 200 => reply,
         Err(ureq::Error::Status(status, _)) => return Err(status),
         _ => return Ok(None),
@@ -191,7 +198,8 @@ mod tests {
         let storage = tempfile::tempdir().unwrap();
         let store = Store::open(storage.path()).unwrap();
         let mut db = store.connect().unwrap();
-        crate::jobs::configure(
+        crate::model_settings::configure(
+            &store,
             &mut db,
             &json!({
                 "default":"deepseek",
@@ -199,7 +207,8 @@ mod tests {
             }),
         )
         .unwrap();
-        crate::jobs::configure(
+        crate::model_settings::configure(
+            &store,
             &mut db,
             &json!({
                 "default":"minimax","models":{"minimax":"MiniMax-M4"}

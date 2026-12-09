@@ -27,9 +27,9 @@ class TestModel(ModelFixture):
 
 
 @contextmanager
-def instance(center, worker, folder, qa, model_handler=None):
+def instance(center, worker, folder, qa, model_handler=None, *, device_id="center"):
     data = folder / "state"
-    pair = folder / "center.json"
+    pair = folder / f"{device_id}.json"
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     arguments = [center, "--data", data] + (["--qa"] if qa else [])
@@ -47,10 +47,10 @@ def instance(center, worker, folder, qa, model_handler=None):
             until(lambda: api(url, "/api/health").get("ok"))
             owner = (data / "owner.key").read_text().strip()
             api(url, "/api/config", owner, {"default": "deepseek", "models": {"deepseek": "deepseek-flash"}})
-            subprocess.run([*arguments, "pair", "center", "--out", pair, "--server", url],
+            subprocess.run([*arguments, "pair", device_id, "--out", pair, "--server", url],
                            env=env, stdout=log, stderr=log, check=True, creationflags=HIDDEN)
             processes.append(subprocess.Popen([worker, pair], env=env, stdout=log, stderr=log, creationflags=HIDDEN))
-            until(lambda: any(device["id"] == "center" and device["online"]
+            until(lambda: any(device["id"] == device_id and device["online"]
                               for device in api(url, "/api/state", owner)["devices"]))
             yield url, owner, data, pair
         finally:
@@ -68,10 +68,10 @@ def assert_refused(url, owner):
         raise AssertionError("A management token worked on the other instance")
 
 
-def complete_chat(url, owner, prompt):
+def complete_chat(url, owner, prompt, *, target="center"):
     job = str(uuid4())
     api(url, "/api/jobs", owner, {
-        "id": job, "kind": "chat", "provider": "deepseek", "target": "center", "prompt": prompt,
+        "id": job, "kind": "chat", "provider": "deepseek", "target": target, "prompt": prompt,
     })
     result = until(lambda: next((row for row in api(url, "/api/state", owner)["jobs"]
                                  if row["id"] == job and row["status"] in ("done", "error")), None))

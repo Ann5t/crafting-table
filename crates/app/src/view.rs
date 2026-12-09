@@ -3,11 +3,11 @@ use crate::api::{
     Device, DeviceCapabilities, ExternalSources, Job, JobReference, Material, MaterialHistory,
     ProjectEvent, SearchHit, Source, State,
 };
-use crate::model_providers::{self, COMPATIBLE_API, PROVIDERS, Route};
+use crate::model_providers::{self, ANTHROPIC_MESSAGES, COMPATIBLE_API, PROVIDERS, Route};
 use crate::rich_chat;
 use crate::{
     ActivityItem, CapabilityItem, CitationItem, DeviceItem, DocumentItem, Entry, MainWindow,
-    PageFile, SearchItem, SourceItem, TimelineItem, VersionItem,
+    PageFile, ProviderSection, SearchItem, SourceItem, TimelineItem, VersionItem,
 };
 use reqwest::Url;
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -557,21 +557,67 @@ fn device_label(state: &State, device: &Device) -> String {
     }
 }
 
+const PROVIDER_SECTIONS: &[(&str, &[&str])] = &[
+    ("订阅", &["codex"]),
+    ("海外 API", &["gemini", "anthropic"]),
+    ("国内 API", &["deepseek", "minimax", "kimi", "glm", "qwen"]),
+    ("自定义连接", &["custom", "openai", "openrouter", "xai"]),
+];
+
+fn has_saved_key(state: &State, provider: &str) -> bool {
+    state
+        .connections
+        .as_ref()
+        .and_then(|connections| connections.get(provider))
+        .is_some_and(|status| status.configured)
+}
+
+pub(crate) fn model_provider_visible(state: &State, provider: &str) -> bool {
+    if matches!(provider, "openai" | "openrouter" | "xai") && !has_saved_key(state, provider) {
+        return false;
+    }
+    let route = model_providers::get(provider).map(|definition| definition.route);
+    match route {
+        Some(Route::Compatible(_)) => state.supports(COMPATIBLE_API),
+        Some(Route::Anthropic) => state.supports(ANTHROPIC_MESSAGES),
+        _ => true,
+    }
+}
+
+pub(crate) fn model_providers_in_order(state: &State) -> impl Iterator<Item = &'static str> {
+    PROVIDER_SECTIONS
+        .iter()
+        .flat_map(|(_, ids)| ids.iter().copied())
+        .filter(|provider| model_provider_visible(state, provider))
+}
+
 pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: &str) {
-    let visible = || {
-        PROVIDERS.iter().filter(|definition| {
-            state.supports(COMPATIBLE_API) || !matches!(definition.route, Route::Compatible(_))
-        })
-    };
-    ui.set_model_settings_labels(rows(visible().map(|item| item.name.into()).collect()));
-    ui.set_model_settings_configured(rows(
-        visible()
-            .map(|item| {
-                state
-                    .connections
-                    .as_ref()
-                    .and_then(|connections| connections.get(item.id))
-                    .is_some_and(|status| status.configured)
+    ui.set_model_provider_sections(rows(
+        PROVIDER_SECTIONS
+            .iter()
+            .filter_map(|(label, ids)| {
+                let mut choices = Vec::new();
+                let mut configured = Vec::new();
+                let mut indices = Vec::new();
+                for &id in *ids {
+                    if model_provider_visible(state, id)
+                        && let Some(index) = PROVIDERS.iter().position(|provider| provider.id == id)
+                    {
+                        choices.push(PROVIDERS[index].name.into());
+                        indices.push(index as i32);
+                        configured.push(if id == "codex" {
+                            state.devices.iter().any(|device| device.supports("codex"))
+                        } else {
+                            has_saved_key(state, id)
+                        });
+                    }
+                }
+                (!choices.is_empty()).then(|| ProviderSection {
+                    label: (*label).into(),
+                    choices: rows(choices),
+                    configured: rows(configured),
+                    indices: rows(indices),
+                })
             })
             .collect(),
     ));
@@ -582,11 +628,11 @@ pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: 
     let configured = connection.is_some_and(|connection| connection.configured);
     ui.set_model_configured(configured);
     let route = model_providers::get(provider).map(|definition| definition.route);
-    let managed = connection.is_some()
-        || state.supports(COMPATIBLE_API) && matches!(route, Some(Route::Compatible(_)));
+    let managed_route = matches!(route, Some(Route::Compatible(_) | Route::Anthropic));
+    let managed = connection.is_some() || managed_route && model_provider_visible(state, provider);
     ui.set_model_managed(managed);
     ui.set_model_custom_endpoint(route == Some(Route::Compatible(None)));
-    ui.set_model_can_save(!matches!(route, Some(Route::Compatible(_))) || configured);
+    ui.set_model_can_save(!managed_route || configured);
     ui.set_model_saved_base_url(
         connection
             .and_then(|connection| connection.base_url.as_deref())
@@ -1155,7 +1201,44 @@ fn failure(job: &Job) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::visible_search_excerpt;
+    use super::*;
+
+    #[test]
+    fn only_the_requested_presets_are_listed_until_a_legacy_connection_is_present() {
+        let mut state = State {
+            features: vec![COMPATIBLE_API.into(), ANTHROPIC_MESSAGES.into()],
+            ..Default::default()
+        };
+        let presets = [
+            "codex",
+            "gemini",
+            "anthropic",
+            "deepseek",
+            "minimax",
+            "kimi",
+            "glm",
+            "qwen",
+            "custom",
+        ];
+        assert_eq!(
+            model_providers_in_order(&state).collect::<Vec<_>>(),
+            presets
+        );
+        state.connections = Some(std::collections::BTreeMap::from([(
+            "openrouter".into(),
+            crate::api::ModelConnection {
+                configured: true,
+                base_url: None,
+            },
+        )]));
+        assert_eq!(
+            model_providers_in_order(&state).collect::<Vec<_>>(),
+            presets
+                .into_iter()
+                .chain(["openrouter"])
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn search_excerpt_skips_a_repeated_title_but_keeps_the_rest() {

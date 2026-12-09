@@ -15,7 +15,13 @@ use crate::{
 fn fixture() -> (TempDir, Store, Connection) {
     let folder = tempfile::tempdir().unwrap();
     let store = Store::open(folder.path()).unwrap();
-    let db = store.connect().unwrap();
+    let mut db = store.connect().unwrap();
+    crate::model_settings::configure(
+        &store,
+        &mut db,
+        &json!({"default":"minimax","models":{"minimax":"MiniMax-M4"}}),
+    )
+    .unwrap();
     (folder, store, db)
 }
 

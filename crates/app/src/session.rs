@@ -4,12 +4,13 @@ use crate::api::{
 };
 use crate::drafts::{Attempt, ComposerDraft, DraftReference, Drafts, Location};
 use crate::media::{self, Gallery, MediaItem};
-use crate::model_providers::{self, COMPATIBLE_API, PROVIDERS, Route};
+use crate::model_providers::{self, PROVIDERS, Route};
 use crate::replies::Replies;
 use crate::view::{
-    device_options, effort_name, model_name, page_name, provider_name, render,
-    render_device_capabilities, render_external_sources, render_history, render_materials,
-    render_model_connection, render_search, render_timeline, rows, safe_source_url,
+    device_options, effort_name, model_name, model_provider_visible, model_providers_in_order,
+    page_name, provider_name, render, render_device_capabilities, render_external_sources,
+    render_history, render_materials, render_model_connection, render_search, render_timeline,
+    rows, safe_source_url,
 };
 use crate::worker::{
     AttachmentInput, Command, Draft, DraftAttachment, Event, ExternalSourceChange,
@@ -440,11 +441,39 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     });
 
     ui.set_busy(true);
+    #[cfg(windows)]
+    let tray = desktop_tray(&ui, qa)?;
     let result = ui.run();
+    #[cfg(windows)]
+    drop(tray);
     #[cfg(all(windows, target_arch = "x86_64"))]
     drop(dictation);
     session.borrow_mut().drafts.finish();
     result
+}
+
+#[cfg(windows)]
+fn desktop_tray(ui: &MainWindow, qa: bool) -> Result<crate::WorkbenchTray, slint::PlatformError> {
+    use slint::winit_030::WinitWindowAccessor;
+
+    let tray = crate::WorkbenchTray::new()?;
+    tray.set_qa(qa);
+    let weak = ui.as_weak();
+    tray.on_open_workbench(move || {
+        if let Some(ui) = weak.upgrade()
+            && ui.show().is_ok()
+        {
+            ui.window().with_winit_window(|window| {
+                window.set_minimized(false);
+                window.focus_window();
+            });
+        }
+    });
+    tray.on_exit_workbench(|| {
+        let _ = slint::quit_event_loop();
+    });
+    tray.show()?;
+    Ok(tray)
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1300,10 +1329,12 @@ impl Session {
                 }
                 Command::SaveModels {
                     provider,
-                    default: if arg == 1 || self.state.default.is_empty() {
-                        provider.to_owned()
+                    default: if arg == 1 {
+                        Some(provider.to_owned())
+                    } else if self.state.supports("auto_model_default") {
+                        None
                     } else {
-                        self.state.default.clone()
+                        Some(nonempty(&self.state.default).unwrap_or_else(|| provider.to_owned()))
                     },
                     model,
                     effort: ui
@@ -1318,7 +1349,7 @@ impl Session {
                 ui.set_model_key("".into());
                 ui.set_model_base_url("".into());
                 let provider = setting_provider(arg);
-                if compatible(provider) {
+                if uses_api_model_field(provider) {
                     set_selected_model(ui, provider, self.state.models.get(provider));
                 }
                 ui.set_custom_model(false);
@@ -1939,7 +1970,9 @@ impl Session {
             .connections
             .as_ref()
             .and_then(|items| items.get(provider));
-        if current.is_none() && !(compatible(provider) && self.state.supports(COMPATIBLE_API)) {
+        if current.is_none()
+            && !(uses_api_model_field(provider) && model_provider_visible(&self.state, provider))
+        {
             return None;
         }
         match action {
@@ -2004,6 +2037,20 @@ impl Session {
             return &model.name;
         }
         model_name(provider, id)
+    }
+
+    fn configured_model_label<'a>(&'a self, provider: &str, model: &'a str) -> &'a str {
+        if !model.is_empty() {
+            self.model_label(provider, model)
+        } else if provider == "codex" {
+            self.cloud_codex
+                .models
+                .iter()
+                .find(|model| model.default)
+                .map_or("跟随 Codex 默认", |model| model.name.as_str())
+        } else {
+            "未选择模型"
+        }
     }
 
     fn provider_ready(&self, provider: &str) -> bool {
@@ -2102,11 +2149,7 @@ impl Session {
         let chosen = composer_provider(ui.get_provider_choice());
         let override_model = ui.get_override_model();
         let (connection, model) = self.request_connection(ui);
-        let model_label = if model.is_empty() {
-            "默认模型"
-        } else {
-            self.model_label(connection, &model)
-        };
+        let model_label = self.configured_model_label(connection, &model);
         let usable =
             self.provider_ready(connection) && (!model.is_empty() || connection == "codex");
         ui.set_request_default_available(
@@ -2114,14 +2157,14 @@ impl Session {
                 && (!self.state.models.get(&self.state.default).is_empty()
                     || self.state.default == "codex"),
         );
-        ui.set_request_default_model(if usable {
-            format!("{} · {model_label}", provider_name(connection)).into()
-        } else {
+        ui.set_request_default_model(if connection.is_empty() {
             "选择可用模型".into()
+        } else if chosen.is_empty() {
+            format!("默认 · {} · {model_label}", provider_name(connection)).into()
+        } else {
+            format!("{} · {model_label}", provider_name(connection)).into()
         });
-        let groups: Vec<_> = PROVIDERS
-            .iter()
-            .map(|entry| entry.id)
+        let groups: Vec<_> = model_providers_in_order(&self.state)
             .filter(|provider| self.provider_ready(provider))
             .filter_map(|provider| {
                 let overridden = chosen == provider;
@@ -2193,6 +2236,8 @@ impl Session {
         });
         let status = if matches!(self.active, Some(Flight::ModelCatalog(_))) {
             "正在获取可选模型…"
+        } else if !usable && chosen.is_empty() && !connection.is_empty() {
+            "默认模型暂不可用。可检查连接或选择其他可用模型。"
         } else if groups.is_empty() {
             "请在「设置 → 模型连接」接入服务并选择模型。"
         } else if !usable {
@@ -2213,8 +2258,24 @@ impl Session {
     }
 
     fn render_connection(&self, ui: &MainWindow) {
-        let provider = setting_provider(ui.get_default_provider());
-        ui.set_model_is_default(provider == self.state.default);
+        let mut provider = setting_provider(ui.get_default_provider());
+        if !model_provider_visible(&self.state, provider) {
+            provider = if model_provider_visible(&self.state, "custom") {
+                "custom"
+            } else {
+                "codex"
+            };
+            ui.set_default_provider(setting_provider_index(provider));
+            set_selected_model(ui, provider, self.state.models.get(provider));
+        }
+        let default = self.state.default.as_str();
+        ui.set_model_is_default(provider == default);
+        ui.set_chat_default_summary(if default.is_empty() {
+            "聊天默认 · 尚未设置".into()
+        } else {
+            let model = self.configured_model_label(default, self.state.models.get(default));
+            format!("聊天默认 · {} · {model}", provider_name(default)).into()
+        });
         render_model_connection(ui, &self.state, provider);
         let ids = self.setting_models(provider);
         let value = selected_model(ui, provider);
@@ -2278,7 +2339,7 @@ impl Session {
                 Some(Some(catalog)) => match catalog.source.as_str() {
                     "provider" => "",
                     "official" => "保存密钥后可读取服务商的模型列表。",
-                    "fallback" if compatible(provider) => {
+                    "fallback" if uses_api_model_field(provider) => {
                         "服务商暂未返回模型列表，可手动填写模型 ID。"
                     }
                     "fallback" => "暂时无法读取服务商列表，已显示官方文档中的模型。",
@@ -2312,10 +2373,10 @@ impl Session {
                 }
                 "expired" => "设备码已过期，请重新登录。",
                 _ => match cloud.worker.as_str() {
-                    "ready" => "云端已登录 ChatGPT。",
-                    "signed_out" => "在浏览器授权后，云端就能用你的 ChatGPT 订阅执行任务。",
-                    "missing_cli" => "请在云端执行端安装官方 Codex CLI。",
-                    "missing_workspace" => "请为云端 Codex 执行端设置工作目录。",
+                    "ready" => "中枢已授权。连接此中枢的电脑和手机可直接使用。",
+                    "signed_out" => "在浏览器授权一次，电脑和手机即可通过此中枢使用 Codex。",
+                    "missing_cli" => "中枢缺少 Codex CLI。请用内含 Codex 的 Linux 包升级。",
+                    "missing_workspace" => "中枢的 Codex 工作目录不可用。",
                     "other_auth" => "云端 Codex 正在使用其他登录方式。",
                     "offline" => "云端执行端尚未连接。",
                     "unavailable" => "暂时无法读取云端 Codex 状态。",
@@ -3693,15 +3754,11 @@ impl Session {
     fn set_models(&self, ui: &MainWindow, provider: &str, models: &Models, force: bool) {
         let preserve_edits =
             !force && ui.get_settings_open() && ui.get_settings_tab() == SettingsTab::Models;
-        let provider_index = |provider: &str| {
-            PROVIDERS
-                .iter()
-                .position(|definition| definition.id == provider)
-                .unwrap_or(0) as i32
-        };
         let active_before = setting_provider(ui.get_default_provider());
-        if !preserve_edits || ui.get_default_provider() == provider_index(&self.state.default) {
-            let index = provider_index(provider);
+        if !preserve_edits
+            || ui.get_default_provider() == setting_provider_index(&self.state.default)
+        {
+            let index = setting_provider_index(provider);
             if ui.get_default_provider() != index || force {
                 ui.set_model_key("".into());
                 ui.set_model_base_url("".into());
@@ -3720,7 +3777,7 @@ impl Session {
             ui.set_default_codex(models.codex.as_str().into());
         }
         let active = setting_provider(ui.get_default_provider());
-        if compatible(active)
+        if uses_api_model_field(active)
             && (!preserve_edits
                 || active != active_before
                 || ui.get_default_compatible_model() == self.state.models.get(active))
@@ -3810,12 +3867,20 @@ fn combo_index(index: Option<usize>) -> i32 {
 }
 
 fn setting_provider(index: i32) -> &'static str {
-    selected(PROVIDERS, index).map_or("deepseek", |definition| definition.id)
+    selected(PROVIDERS, index).map_or("codex", |definition| definition.id)
 }
 
-fn compatible(provider: &str) -> bool {
-    model_providers::get(provider)
-        .is_some_and(|definition| matches!(definition.route, Route::Compatible(_)))
+fn setting_provider_index(provider: &str) -> i32 {
+    PROVIDERS
+        .iter()
+        .position(|definition| definition.id == provider)
+        .unwrap_or(2) as i32
+}
+
+fn uses_api_model_field(provider: &str) -> bool {
+    model_providers::get(provider).is_some_and(|definition| {
+        matches!(definition.route, Route::Compatible(_) | Route::Anthropic)
+    })
 }
 
 fn selected_model(ui: &MainWindow, provider: &str) -> slint::SharedString {

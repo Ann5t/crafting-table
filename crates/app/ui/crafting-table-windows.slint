@@ -1,0 +1,24 @@
+export * from "crafting-table.slint";
+
+export component WorkbenchTray inherits SystemTrayIcon {
+    in property <bool> qa;
+    callback open-workbench;
+    callback exit-workbench;
+
+    visible: false;
+    icon: @image-url("mark.png");
+    tooltip: root.qa ? "工作台验收" : "工作台";
+    clicked => { root.open-workbench(); }
+
+    Menu {
+        MenuItem {
+            title: "打开工作台";
+            activated => { root.open-workbench(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "退出工作台";
+            activated => { root.exit-workbench(); }
+        }
+    }
+}

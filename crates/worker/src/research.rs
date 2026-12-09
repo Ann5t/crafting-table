@@ -272,11 +272,12 @@ fn output(name: &str, message: &str, bytes: &[u8]) -> Value {
     json!({"message":message,"output":{"name":name,"data":STANDARD.encode(bytes)}})
 }
 pub(super) fn node_info() -> Value {
-    let mut info = json!({
-        "os":env::consts::OS,
-        "arch":env::consts::ARCH,
-        "logical_cpus":thread::available_parallelism().ok().map(|count| count.get()),
-    });
+    let mut info = crate::device_tool::system_facts();
+    info["logical_cpus"] = json!(
+        thread::available_parallelism()
+            .ok()
+            .map(|count| count.get())
+    );
     #[cfg(target_os = "linux")]
     {
         fn read_text(path: &str) -> Option<String> {

@@ -734,7 +734,7 @@ async fn render_preview(
 async fn configure(State(app): State<App>, input: JsonInput) -> Result<Json<Value>> {
     let body = payload(input)?;
     app.store
-        .run(move |_, db| jobs::configure(db, &body))
+        .run(move |store, db| crate::model_settings::configure(store, db, &body))
         .await
         .map(Json)
 }

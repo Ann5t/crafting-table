@@ -16,6 +16,7 @@ use crate::{
     auth,
     error::{Problem, Result},
     model_providers::{self, PROVIDERS, Provider, Route},
+    model_settings,
     storage::{Store, select, write_transaction},
 };
 
@@ -158,9 +159,12 @@ impl Vault {
 
     pub(crate) fn dispatch(self, provider: String) -> Option<Dispatch> {
         let definition = model_providers::get(&provider)?;
-        let endpoint = self
-            .base_url(definition)
-            .map(|base| format!("{base}/chat/completions"));
+        let endpoint = if definition.route == Route::Anthropic {
+            Some("https://api.anthropic.com/v1/messages".into())
+        } else {
+            self.base_url(definition)
+                .map(|base| format!("{base}/chat/completions"))
+        };
         let key = self.key(&provider)?;
         Some(Dispatch {
             provider,
@@ -175,8 +179,7 @@ impl Vault {
             .iter()
             .filter(|provider| {
                 provider.route == Route::NativeKey
-                    || matches!(provider.route, Route::Compatible(_))
-                        && self.configured(provider.id)
+                    || provider.route != Route::Subscription && self.configured(provider.id)
             })
             .map(|provider| (provider.id, self.status_for(provider, &paired)))
             .collect())
@@ -196,7 +199,8 @@ impl Vault {
         Status {
             configured,
             devices,
-            name: matches!(provider.route, Route::Compatible(_)).then_some(provider.name),
+            name: matches!(provider.route, Route::Anthropic | Route::Compatible(_))
+                .then_some(provider.name),
             base_url: self
                 .entries
                 .get(provider.id)
@@ -278,8 +282,10 @@ pub(crate) fn edit(
                 base_url,
             },
         );
+        model_settings::connection_changed(&tx, &vault, provider, false)?;
         vault.write(path)?;
     } else if vault.entries.remove(provider).is_some() {
+        model_settings::connection_changed(&tx, &vault, provider, true)?;
         vault.write(path)?;
     }
     let result = vault.status_for(definition, &registered_devices(&tx)?);

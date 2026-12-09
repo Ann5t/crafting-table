@@ -1,9 +1,11 @@
 pub(crate) const COMPATIBLE_API: &str = "compatible_api";
+pub(crate) const ANTHROPIC_MESSAGES: &str = "anthropic_messages";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
     NativeKey,
     Subscription,
+    Anthropic,
     Compatible(Option<&'static str>),
 }
 
@@ -41,7 +43,7 @@ pub(crate) const PROVIDERS: &[Provider] = &[
     },
     Provider {
         id: "gemini",
-        name: "Google Gemini",
+        name: "Gemini",
         route: Route::Compatible(Some(
             "https://generativelanguage.googleapis.com/v1beta/openai",
         )),
@@ -53,12 +55,12 @@ pub(crate) const PROVIDERS: &[Provider] = &[
     },
     Provider {
         id: "kimi",
-        name: "Kimi API",
+        name: "Kimi",
         route: Route::Compatible(Some("https://api.moonshot.cn/v1")),
     },
     Provider {
         id: "glm",
-        name: "智谱 GLM",
+        name: "智谱",
         route: Route::Compatible(Some("https://open.bigmodel.cn/api/paas/v4")),
     },
     Provider {
@@ -68,8 +70,13 @@ pub(crate) const PROVIDERS: &[Provider] = &[
     },
     Provider {
         id: "custom",
-        name: "自定义兼容 API",
+        name: "自定义 API",
         route: Route::Compatible(None),
+    },
+    Provider {
+        id: "anthropic",
+        name: "Anthropic",
+        route: Route::Anthropic,
     },
 ];
 

@@ -1,6 +1,6 @@
 # Linux 上的工作台（Crafting Table）
 
-`crafting-table-<版本>-<目标>.tar.gz` 包含 `crafting-table-center` 和 `crafting-table-worker`、同名 systemd 服务以及备份和安装工具。服务使用 `crafting-table` 账号和组，数据存放在 `/var/lib/crafting-table`。
+`crafting-table-<版本>-<目标>.tar.gz` 包含 `crafting-table-center` 和 `crafting-table-worker`、同名 systemd 服务、官方 Codex CLI 及其许可文件，以及备份和安装工具。服务使用 `crafting-table` 账号和组，数据存放在 `/var/lib/crafting-table`。安装同机或独立执行端时会部署 `crafting-table-codex` 并创建默认 Codex 工作目录。
 
 运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。安装需要 systemd 和 Python 3.8 或更高版本。提供 PDF 预览的中心和执行 PDF 转图的机器都使用 `pdfinfo` 与 `pdftoppm`，Debian 和 Ubuntu 可用 `sudo apt install poppler-utils`。运行 `crafting-table-worker --capabilities` 可查看当前进程的执行能力。
 
@@ -8,10 +8,10 @@
 
 在云安全组和系统防火墙放行公网 TCP 443。选择域名时，把 DNS 指向这台云机。也可以直接用自己的固定公网 IPv4 或 IPv6。选择独立 HTTPS 安装时，云机的 TCP 443 需要空闲。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
 
-在电脑上登录 GitHub，从发布页下载适合云机的服务包。打开终端，进入安装包所在目录。下面以 x64 为例，换成自己的 SSH 用户和公网 IP。ARM64 机器把命令里的 `x86_64` 换成 `aarch64`。 [工作台 0.3.5 安装包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.5)
+在电脑上登录 GitHub，从发布页下载适合云机的服务包。打开终端，进入安装包所在目录。下面以 x64 为例，换成自己的 SSH 用户和公网 IP。ARM64 机器把命令里的 `x86_64` 换成 `aarch64`。 [工作台发布页](https://github.com/Ann5t/crafting-table/releases)
 
 ```sh
-scp ./crafting-table-0.3.5-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+scp ./crafting-table-0.3.6-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
 ssh ubuntu@203.0.113.10
 ```
 
@@ -20,8 +20,8 @@ ssh ubuntu@203.0.113.10
 ```sh
 sudo apt-get update
 sudo apt-get install -y ca-certificates python3 poppler-utils
-tar -xzf ~/crafting-table-0.3.5-x86_64-unknown-linux-gnu.tar.gz
-cd ~/crafting-table-0.3.5-x86_64-unknown-linux-gnu
+tar -xzf ~/crafting-table-0.3.6-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-0.3.6-x86_64-unknown-linux-gnu
 sudo ./install-server.sh --guided
 ```
 
@@ -131,8 +131,8 @@ sudo chown -R crafting-table:crafting-table /var/lib/crafting-table-restored
 2. 把 `pi4.device.json` 和 Linux ARM64 安装包传到树莓派的主目录。SSH 登录树莓派，运行以下命令。
 
    ```sh
-   tar -xzf ~/crafting-table-0.3.5-aarch64-unknown-linux-gnu.tar.gz
-   cd ~/crafting-table-0.3.5-aarch64-unknown-linux-gnu
+   tar -xzf ~/crafting-table-0.3.6-aarch64-unknown-linux-gnu.tar.gz
+   cd ~/crafting-table-0.3.6-aarch64-unknown-linux-gnu
    sudo ./install-server.sh --worker-only --device-config ~/pi4.device.json
    ```
 

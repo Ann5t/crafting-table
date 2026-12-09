@@ -13,6 +13,7 @@ mod library;
 mod model_catalog;
 #[path = "../../../shared/model_providers.rs"]
 mod model_providers;
+mod model_settings;
 mod previews;
 mod project_history;
 mod references;

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     io::{self, Cursor, Read, Seek},
 };
 
@@ -15,7 +15,8 @@ use crate::{
     capabilities, dispatch, dot,
     error::{Problem, Result},
     library, model_catalog,
-    model_providers::{self, COMPATIBLE_API, PROVIDERS, Route},
+    model_providers::{self, ANTHROPIC_MESSAGES, COMPATIBLE_API, PROVIDERS, Route},
+    model_settings::{self, Settings},
     references,
     research::handoff,
     search,
@@ -40,94 +41,6 @@ const FAILURE_CODES: [&str; 8] = [
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const ATTACHMENT_TEXT_LIMIT: usize = 12_000;
 const MODEL_EFFORT: &str = "model_effort";
-
-#[derive(Serialize)]
-struct Settings {
-    models: BTreeMap<String, String>,
-    default: String,
-    model_efforts: BTreeMap<String, String>,
-}
-
-fn settings(db: &Connection) -> Result<Settings> {
-    let models: String =
-        db.query_row("SELECT value FROM settings WHERE key='models'", [], |row| {
-            row.get(0)
-        })?;
-    let default = db.query_row(
-        "SELECT value FROM settings WHERE key='default'",
-        [],
-        |row| row.get(0),
-    )?;
-    let mut models: BTreeMap<String, String> = serde_json::from_str(&models)?;
-    models.entry("codex".into()).or_default();
-    let efforts: String = db.query_row(
-        "SELECT value FROM settings WHERE key='model_efforts'",
-        [],
-        |row| row.get(0),
-    )?;
-    Ok(Settings {
-        models,
-        default,
-        model_efforts: serde_json::from_str(&efforts)?,
-    })
-}
-
-pub(crate) fn configure(db: &mut Connection, body: &Value) -> Result<Value> {
-    let invalid = || Problem::bad("未知的 AI 连接。");
-    let default = body["default"]
-        .as_str()
-        .filter(|provider| model_providers::get(provider).is_some())
-        .ok_or_else(invalid)?;
-    let models = body["models"].as_object().ok_or_else(invalid)?;
-    if models.is_empty()
-        || models
-            .keys()
-            .any(|name| model_providers::get(name).is_none())
-    {
-        return Err(invalid());
-    }
-    let tx = write_transaction(db)?;
-    let Settings {
-        models: mut values,
-        mut model_efforts,
-        ..
-    } = settings(&tx)?;
-    for (provider, model) in models {
-        values.insert(provider.to_owned(), bounded(model, 120, true)?.to_owned());
-    }
-    if let Some(efforts) = body.get("model_efforts") {
-        for (provider, effort) in efforts.as_object().ok_or_else(invalid)? {
-            let model = values.get(provider).ok_or_else(invalid)?;
-            let effort = bounded(effort, 12, true)?;
-            if effort.is_empty() {
-                model_efforts.remove(provider);
-            } else if model_catalog::efforts(provider, model).contains(&effort) {
-                model_efforts.insert(provider.to_owned(), effort.to_owned());
-            } else {
-                return Err(Problem::bad("所选模型不支持这个思考强度。"));
-            }
-        }
-    }
-    model_efforts.retain(|provider, effort| {
-        values
-            .get(provider)
-            .is_some_and(|model| model_catalog::efforts(provider, model).contains(&effort.as_str()))
-    });
-    tx.execute(
-        "UPDATE settings SET value=?1 WHERE key='models'",
-        [serde_json::to_string(&values)?],
-    )?;
-    tx.execute(
-        "UPDATE settings SET value=?1 WHERE key='default'",
-        [default],
-    )?;
-    tx.execute(
-        "UPDATE settings SET value=?1 WHERE key='model_efforts'",
-        [serde_json::to_string(&model_efforts)?],
-    )?;
-    tx.commit()?;
-    Ok(json!({"ok": true}))
-}
 
 #[derive(Serialize)]
 struct Source {
@@ -265,9 +178,15 @@ impl DeviceRow {
 fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault, device: &str) {
     if managed {
         let compatible = caps.iter().any(|cap| cap == COMPATIBLE_API);
+        let anthropic = caps.iter().any(|cap| cap == ANTHROPIC_MESSAGES);
         for provider in PROVIDERS {
-            if provider.route != Route::Subscription
-                && (!matches!(provider.route, Route::Compatible(_)) || compatible)
+            let supported = match provider.route {
+                Route::NativeKey => true,
+                Route::Subscription => false,
+                Route::Anthropic => anthropic,
+                Route::Compatible(_) => compatible,
+            };
+            if supported
                 && vault.available_on(provider, device)
                 && !caps.iter().any(|cap| cap == provider.id)
             {
@@ -299,7 +218,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         models,
         default,
         model_efforts,
-    } = settings(&tx)?;
+    } = model_settings::load(&tx)?;
     let projects = library::projects(&tx)?;
     let materials = library::inventory(&tx)?;
     let mut saved_parts = library::chat_materials::by_job(&tx)?;
@@ -473,8 +392,10 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "conversation_project",
                 "conversation_move",
                 "model_connections",
+                "auto_model_default",
                 "model_catalog",
                 COMPATIBLE_API,
+                ANTHROPIC_MESSAGES,
                 "codex",
                 "cloud_codex",
                 "chat_attachments",
@@ -610,13 +531,18 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     let manage = allowed.is_some_and(|p| p.ai_write != 0) && body["manage_files"] == true;
     let store_only = kind == "chat" && prompt.trim().is_empty() && filename.is_some() && !has_image;
     let (provider, model, effort, history) = if kind == "chat" && !store_only {
-        let configuration = settings(&tx)?;
+        let configuration = model_settings::load(&tx)?;
         let provider = match &body["provider"] {
             Value::Null => configuration.default.as_str(),
             Value::String(name) if name.is_empty() => configuration.default.as_str(),
             Value::String(name) if model_providers::get(name).is_some() => name,
             _ => return Err(Problem::bad("未知的 AI 连接。")),
         };
+        if provider.is_empty() {
+            return Err(Problem::conflict(
+                "还没有聊天默认模型。请在「设置 → 模型连接」接入服务并保存模型。",
+            ));
+        }
         let preference = optional_text(&body, "model", 120)?;
         let model = if preference.is_empty() {
             configuration
@@ -1134,8 +1060,9 @@ pub(crate) fn claim(
             .as_str()
             .filter(|value| {
                 matches!(*value, "pdf" | COMPATIBLE_API)
-                    || model_providers::get(value)
-                        .is_some_and(|provider| !matches!(provider.route, Route::Compatible(_)))
+                    || model_providers::get(value).is_some_and(|provider| {
+                        matches!(provider.route, Route::NativeKey | Route::Subscription)
+                    })
                     || crate::research::OPS.contains(value)
             })
             .ok_or_else(invalid_caps)?;
@@ -1167,6 +1094,9 @@ pub(crate) fn claim(
     {
         capabilities.push(workspaces::WINDOWS_TERMINAL.to_owned());
     }
+    if body[ANTHROPIC_MESSAGES] == true {
+        capabilities.push(ANTHROPIC_MESSAGES.to_owned());
+    }
     let supports_effort = body[MODEL_EFFORT] == true;
     if supports_effort {
         capabilities.push(MODEL_EFFORT.to_owned());
@@ -1181,6 +1111,7 @@ pub(crate) fn claim(
         params![clock, caps, managed, device.id],
     )?;
     capabilities::record(&tx, &device.id, body.get("capability_report"), clock)?;
+    model_settings::device_ready(&tx, &capabilities)?;
     let parallel = device.id == "center" && body["parallel_chat"] == true;
     let exclusive_codex = parallel && body["workspace_write"] == true;
     let cutoff = clock - ONLINE_FOR;

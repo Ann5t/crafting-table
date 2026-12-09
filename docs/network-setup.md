@@ -33,24 +33,9 @@
 
 ## 云端 Codex 授权
 
-工作台可以从 Windows 或 Android 发起云端 ChatGPT 登录。浏览器确认后，官方 Codex 把授权保存在云端执行端。连到同一个中心的客户端都可以提交任务和接收结果。
+在 Windows 或 Android 上登录一次中枢的 ChatGPT 连接后，所有连到这个中枢的客户端都可提交 Codex 任务并接收结果。授权由中枢同机的 Codex 保存。Windows 直接执行本机 Codex 时使用独立的本机登录。
 
-在云机安装官方 Codex CLI，并让 `crafting-table` 服务账号能从 `PATH` 找到 `codex`。在 Ubuntu 或 Debian 可安装 `bubblewrap`，供 Codex 的 Linux 沙箱使用。ChatGPT 设备授权由你在浏览器完成。若账号需要开启设备登录，按官方指引启用。[Codex CLI 安装](https://learn.chatgpt.com/docs/codex/cli) · [OpenAI 设备授权](https://learn.chatgpt.com/docs/auth)
-
-```sh
-sudo apt-get install -y bubblewrap
-sudo install -d -m 700 -o crafting-table -g crafting-table /var/lib/crafting-table/codex /var/lib/crafting-table/codex-workspace
-sudo touch /etc/crafting-table/worker.env
-sudo chmod 600 /etc/crafting-table/worker.env
-sudoedit /etc/crafting-table/worker.env
-```
-
-在环境文件中加入以下两项。若设置已存在，更新对应行。
-
-```ini
-CODEX_HOME=/var/lib/crafting-table/codex
-CRAFTING_TABLE_CODEX_WORKSPACE=/var/lib/crafting-table/codex-workspace
-```
+使用内含 Codex CLI 的 Linux 安装包引导安装时，安装器会部署 CLI，并为同机执行端创建默认工作目录 `/var/lib/crafting-table/codex-workspace`。已有的 `/etc/crafting-table/worker.env` 继续生效。使用已发布的 0.3.5 包需要另外配置 CLI 和工作目录。[0.3.5 的云端配置](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.3.5/docs/network-setup.md#云端-codex-授权)
 
 ### 可选的云端代理
 
@@ -71,7 +56,7 @@ CRAFTING_TABLE_OUTBOUND_PROXY=http://127.0.0.1:17890
 
 ### 在客户端登录
 
-保存服务环境后，运行 `sudo systemctl restart crafting-table-worker` 应用配置。更新中心及云端执行端后，在「设置 → 模型连接」选「Codex 订阅」。在「云端 ChatGPT」点「登录 ChatGPT」，复制设备码并打开 OpenAI 授权页。用自己的 ChatGPT 账号登录，输入设备码。若页面提示设备码登录未开启，可在 ChatGPT 的安全设置启用。[OpenAI 设备授权](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
+如果编辑了服务环境文件，运行 `sudo systemctl restart crafting-table-worker` 应用配置。在「设置 → 模型连接 → Codex 订阅」的「中枢 ChatGPT 登录」点「登录 ChatGPT」。复制设备码，打开 OpenAI 授权页，用自己的 ChatGPT 账号登录并输入设备码。若页面提示设备码登录未开启，可在 ChatGPT 的安全设置启用。[OpenAI 设备授权](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
 
 返回工作台后，从云端 Codex 给出的列表里选择「默认模型」，也可以选「跟随 Codex 默认」。保存后新开对话，执行位置保留「自动选择」。发一条短消息后，回执应显示「中心」与「ChatGPT 订阅计费」。若已有对话关联到其他执行端上的 Codex 会话，该对话会继续使用原执行端。
 

@@ -59,9 +59,17 @@ fn login_state(exe: &Path) -> Login {
 
 fn codex_executable() -> Option<PathBuf> {
     let cli = executable("codex");
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     let cli = cli.or_else(packaged_codex);
     cli
+}
+
+#[cfg(target_os = "linux")]
+fn packaged_codex() -> Option<PathBuf> {
+    let path = env::current_exe()
+        .ok()?
+        .with_file_name("crafting-table-codex");
+    path.is_file().then_some(path)
 }
 
 #[cfg(windows)]
@@ -406,6 +414,13 @@ pub(crate) fn chat(
     } else {
         use std::fmt::Write as _;
         let mut context = String::new();
+        if !preview_only {
+            writeln!(
+                context,
+                "{}",
+                crate::device_tool::execution_context(&remote.pair.id)
+            )?;
+        }
         if tool_server.is_some() {
             writeln!(context, "{}", crate::device_tool::INSTRUCTIONS)?;
             if tools.is_some() {

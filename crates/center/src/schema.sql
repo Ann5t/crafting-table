@@ -73,5 +73,5 @@ CREATE TABLE IF NOT EXISTS dot_updates (
     question TEXT NOT NULL, evidence_key TEXT NOT NULL, UNIQUE(project,question,evidence_key)
 );
 INSERT OR IGNORE INTO settings VALUES ('models','{"deepseek":"deepseek-flash","minimax":"MiniMax-M4","codex":""}');
-INSERT OR IGNORE INTO settings VALUES ('default','minimax');
+INSERT OR IGNORE INTO settings VALUES ('default','');
 INSERT OR IGNORE INTO settings VALUES ('model_efforts','{}');

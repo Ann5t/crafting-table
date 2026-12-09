@@ -38,6 +38,7 @@ slint = { version = "=1.19.1", default-features = false, features = ["unstable-f
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(windows)'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["system-tray"] }
 windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
 

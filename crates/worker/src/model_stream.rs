@@ -32,19 +32,24 @@ fn invalid() -> Failure {
 }
 
 pub(super) fn completion(input: impl Read, secret: &str, reply: &Reply) -> Result<Value, Failure> {
-    let mut input = BufReader::new(input.take(MAX_RESPONSE + 1));
     let mut answer = Completion::default();
+    let mut redactor = Redactor::new(secret);
+    let mut reasoning_redactor = Redactor::new(secret);
+    read_events(input, |event| {
+        answer.add(event, reply, &mut redactor, &mut reasoning_redactor)
+    })?;
+    reply.append(&redactor.tail);
+    Ok(answer.body())
+}
+
+pub(super) fn read_events(
+    input: impl Read,
+    mut accept: impl FnMut(Value) -> Result<bool, Failure>,
+) -> Result<(), Failure> {
+    let mut input = BufReader::new(input.take(MAX_RESPONSE + 1));
     let mut line = String::new();
     let mut data = String::new();
     let mut consumed = 0;
-    let mut redactor = Redactor {
-        tail: String::new(),
-        secret,
-    };
-    let mut reasoning_redactor = Redactor {
-        tail: String::new(),
-        secret,
-    };
     loop {
         line.clear();
         let read = input
@@ -69,7 +74,7 @@ pub(super) fn completion(input: impl Read, secret: &str, reply: &Reply) -> Resul
             }
             let event: Value = serde_json::from_str(&data).map_err(|_| invalid())?;
             data.clear();
-            if answer.add(event, reply, &mut redactor, &mut reasoning_redactor)? {
+            if accept(event)? {
                 break;
             }
         }
@@ -77,8 +82,7 @@ pub(super) fn completion(input: impl Read, secret: &str, reply: &Reply) -> Resul
             return Err(Failure::response("模型回复在结束前中断。"));
         }
     }
-    reply.append(&redactor.tail);
-    Ok(answer.body())
+    Ok(())
 }
 
 impl Completion {
@@ -172,13 +176,20 @@ fn append(text: &mut String, piece: &Value) {
     }
 }
 
-struct Redactor<'a> {
-    tail: String,
+pub(super) struct Redactor<'a> {
+    pub(super) tail: String,
     secret: &'a str,
 }
 
-impl Redactor<'_> {
-    fn feed(&mut self, chunk: &str) -> String {
+impl<'a> Redactor<'a> {
+    pub(super) fn new(secret: &'a str) -> Self {
+        Self {
+            tail: String::new(),
+            secret,
+        }
+    }
+
+    pub(super) fn feed(&mut self, chunk: &str) -> String {
         self.tail.push_str(chunk);
         let safe = self.tail.replace(self.secret, "[凭据已隐藏]");
         // Keep a possible credential prefix until its next bytes arrive.

@@ -1,3 +1,5 @@
+#[path = "model_anthropic.rs"]
+mod anthropic;
 #[path = "model_stream.rs"]
 mod stream;
 
@@ -150,6 +152,7 @@ pub fn chat(
         runtime: &remote.runtime,
         address,
         secret: &secret,
+        anthropic: provider == "anthropic",
     };
     if background {
         let web = net::client(timeout, proxy.as_deref())?;
@@ -294,6 +297,7 @@ struct ChatApi<'a> {
     runtime: &'a tokio::runtime::Runtime,
     address: Url,
     secret: &'a str,
+    anthropic: bool,
 }
 
 impl ChatApi<'_> {
@@ -305,11 +309,15 @@ impl ChatApi<'_> {
     ) -> std::result::Result<Value, Failure> {
         receipt.requested = true;
         loop {
-            let outbound = self
-                .http
-                .post(self.address.clone())
-                .bearer_auth(self.secret)
-                .json(&*request);
+            let outbound = self.http.post(self.address.clone());
+            let outbound = if self.anthropic {
+                outbound
+                    .header("x-api-key", self.secret)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&anthropic::request(request)?)
+            } else {
+                outbound.bearer_auth(self.secret).json(&*request)
+            };
             let reply = match model_http::send(self.runtime, outbound, live.stop_signal()) {
                 Ok(reply) => reply,
                 Err(_) => {
@@ -361,15 +369,23 @@ impl ChatApi<'_> {
                 .and_then(|value| value.split(';').next())
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
             {
-                stream::completion(reply, self.secret, live)?
+                if self.anthropic {
+                    anthropic::stream(reply, self.secret, live)?
+                } else {
+                    stream::completion(reply, self.secret, live)?
+                }
             } else {
                 let body = reply
                     .json(4 * 1024 * 1024)
                     .map_err(|_| Failure::response("模型服务返回了无效的 JSON 响应。"))?;
-                if body["choices"].is_null() && retry_unsupported(request, &body) {
-                    continue;
+                if self.anthropic {
+                    anthropic::response(body)?
+                } else {
+                    if body["choices"].is_null() && retry_unsupported(request, &body) {
+                        continue;
+                    }
+                    body
                 }
-                body
             };
             redact(&mut body, self.secret);
             if header.is_none()
@@ -403,9 +419,17 @@ fn retry_unsupported(request: &mut Value, body: &Value) -> bool {
     if !device_only || !tools_unsupported(body) {
         return false;
     }
-    messages.retain(|message| {
-        message["role"] != "system" || message["content"] != device_tool::INSTRUCTIONS
-    });
+    for message in messages
+        .iter_mut()
+        .filter(|message| message["role"] == "system")
+    {
+        if let Some(context) = message["content"]
+            .as_str()
+            .and_then(|content| content.strip_suffix(device_tool::INSTRUCTIONS))
+        {
+            message["content"] = json!(context.trim_end());
+        }
+    }
     if let Some(fields) = request.as_object_mut() {
         fields.remove("tools");
     }
@@ -493,7 +517,7 @@ fn conversation(
             .is_some_and(|text| text.trim().is_empty());
     let project_tools = !preview_only
         && job["project"].as_str().is_some_and(|p| !p.is_empty())
-        && PROVIDERS.iter().any(|entry| job["provider"] == entry.0);
+        && (api.anthropic || PROVIDERS.iter().any(|entry| job["provider"] == entry.0));
     let project_conversations =
         project_tools && job[attachment_tool::PROJECT_CONVERSATIONS] == true;
     let files = job["attachments"]
@@ -504,9 +528,10 @@ fn conversation(
     let workspace = workspace.filter(|_| device_tools);
     let mut messages = job["context"].as_array().cloned().unwrap_or_default();
     if device_tools {
+        let context = device_tool::execution_context(&remote.pair.id);
         messages.insert(
             0,
-            json!({"role":"system","content":device_tool::INSTRUCTIONS}),
+            json!({"role":"system","content":format!("{context}\n{}", device_tool::INSTRUCTIONS)}),
         );
     }
     if workspace.is_some() {

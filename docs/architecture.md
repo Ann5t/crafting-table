@@ -101,7 +101,7 @@ Windows 与 Android 的平台适配层负责文件选择和凭据保护。Window
 
 OpenAI API、OpenRouter、Google Gemini、通义千问、Kimi、智谱 GLM、xAI Grok 和自定义网关共用现有 Rust Chat Completions 调用与流式转发。模型目录从对应基础地址的 `/models` 读取，没有目录时可以在设置里手填模型 ID。自定义回环地址由中枢同机的执行端调用。服务商预设定义在 [model_providers.rs](../shared/model_providers.rs)。[Pi 模型配置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md) · [DeepSeek Harness 模型接入](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.zh.md)
 
-在执行设备安装官方 Codex CLI，并为工作台执行端设置 `CRAFTING_TABLE_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 或 Android 可在「设置 → 模型连接 → Codex 订阅」发起云端登录。中心的本机执行端通过标准输入输出运行 Codex App Server，中心只在内存中转交一次性设备码。官方 Codex 在执行端保存授权并提供可选模型。已经在 Windows 使用官方 Codex 的用户仍可打开「Windows 本机登录」。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth) · [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+Linux 服务包内含官方 Codex CLI，安装执行端时自动设置默认工作目录。已有的 `CODEX_HOME` 和 `CRAFTING_TABLE_CODEX_WORKSPACE` 设置可继续使用。Windows 或 Android 可在「设置 → 模型连接 → Codex 订阅」为中枢登录。中枢同机执行端通过标准输入输出运行 Codex App Server，客户端可以接收一次性设备码。官方 Codex 在执行端保存授权并提供可选模型。连接该中枢的客户端可共用这条云端模型连接。Windows 直接运行本机 Codex 时，使用「Windows 独立执行（可选）」中的本机授权。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth) · [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 
 继续之前的任务时，打开原工作台对话。中枢会沿用该对话已有的 Codex 会话绑定。结果保存实际模型、工作目录和 Git 提交摘要。
 
@@ -111,7 +111,7 @@ OpenAI API、OpenRouter、Google Gemini、通义千问、Kimi、智谱 GLM、xAI
 
 ### Linux 服务包
 
-Linux 归档以 glibc 2.28 为目标。准备 Rustup、Zig 和 Python 3.11 或更新版本。打包命令在 `dist/` 生成 x86-64 和 ARM64 包。[Rust 安装](https://rustup.rs/) · [Zig 下载](https://ziglang.org/download/)
+Linux 归档以 glibc 2.28 为目标。准备 Rustup、Zig 和 Python 3.11 或更新版本。打包命令在 `dist/` 生成 x86-64 和 ARM64 包，内含按 SHA-256 核对的官方 Codex CLI。可以用 `--codex-cache` 指定已有的上游归档与许可文件目录。[Rust 安装](https://rustup.rs/) · [Zig 下载](https://ziglang.org/download/)
 
 ```sh
 rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu

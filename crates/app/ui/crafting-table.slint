@@ -48,6 +48,13 @@ export struct Entry {
     label: string,
 }
 
+export struct ProviderSection {
+    label: string,
+    choices: [string],
+    configured: [bool],
+    indices: [int],
+}
+
 export struct ModelGroup {
     id: string,
     label: string,
@@ -1252,6 +1259,7 @@ component ConversationMenu inherits MenuButton {
 component OptionChips inherits FlexboxLayout {
     in property <[string]> choices;
     in property <[bool]> configured;
+    in property <[int]> indices;
     in property <int> selected-index;
     in property <int> limit: root.choices.length;
     in property <bool> enabled: true;
@@ -1265,14 +1273,15 @@ component OptionChips inherits FlexboxLayout {
 
     for index in min(root.limit, root.choices.length) : ChoiceChip {
         label: root.choices[index];
-        property <bool> has-key: index < root.configured.length && root.configured[index];
-        leading-icon: self.has-key ? Icons.key : "";
-        accessible-label: self.has-key ? self.label + "，已保存密钥" : self.label;
+        property <int> choice-index: index < root.indices.length ? root.indices[index] : index;
+        property <bool> connected: index < root.configured.length && root.configured[index];
+        leading-icon: self.connected ? Icons.check : "";
+        accessible-label: self.connected ? self.label + "，已接入" : self.label;
         side-padding: Theme.gap + Theme.tight-gap;
         max-width: root.width;
-        selected: index == root.selected-index;
+        selected: self.choice-index == root.selected-index;
         enabled: root.enabled;
-        pressed => { root.selected(index); }
+        pressed => { root.selected(self.choice-index); }
     }
 }
 
@@ -2004,8 +2013,8 @@ export component MainWindow inherits Window {
     in property <string> request-effort-status;
     in property <int> request-effort-choice;
     in property <bool> file-messages;
-    in property <[string]> model-settings-labels: ["DeepSeek API", "MiniMax API"];
-    in property <[bool]> model-settings-configured;
+    in property <[ProviderSection]> model-provider-sections;
+    in property <string> chat-default-summary;
     in property <[string]> default-model-labels;
     in property <int> default-model-choice;
     in property <string> default-effort;
@@ -2077,7 +2086,7 @@ export component MainWindow inherits Window {
     in-out property <string> default-minimax;
     in-out property <string> default-codex;
     in-out property <string> default-compatible-model;
-    in-out property <int> default-provider: 0;
+    in-out property <int> default-provider: 2;
     in-out property <bool> settings-open: true;
     in-out property <SettingsTab> settings-tab: SettingsTab.center;
     in-out property <string> model-key;
@@ -2668,20 +2677,26 @@ export component MainWindow inherits Window {
                         if root.connected && root.settings-tab == SettingsTab.models : VerticalLayout {
                             alignment: start;
                             spacing: Theme.inset;
-                            SectionTitle { text: "服务商"; }
-                            OptionChips {
-                                choices: root.model-settings-labels;
-                                configured: root.model-settings-configured;
-                                selected-index: root.default-provider;
-                                enabled: !root.busy;
-                                selected(index) => { root.action(Action.choose-default-provider, "", index); }
+                            Detail { text: root.chat-default-summary; wrap: word-wrap; }
+                            for section in root.model-provider-sections : VerticalLayout {
+                                alignment: start;
+                                spacing: Theme.tight-gap;
+                                FieldLabel { text: section.label; }
+                                OptionChips {
+                                    choices: section.choices;
+                                    configured: section.configured;
+                                    indices: section.indices;
+                                    selected-index: root.default-provider;
+                                    enabled: !root.busy;
+                                    selected(index) => { root.action(Action.choose-default-provider, "", index); }
+                                }
                             }
                             if root.default-provider == 2 : Surface {
                                 VerticalLayout {
                                     alignment: start;
                                     padding: Theme.inset;
                                     spacing: Theme.gap;
-                                    SectionTitle { text: "云端 ChatGPT"; }
+                                    SectionTitle { text: "中枢 ChatGPT 登录"; }
                                     Detail {
                                         text: root.cloud-codex-status;
                                         wrap: word-wrap;
@@ -2865,13 +2880,17 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     alignment: start;
                                     ActionButton {
-                                        label: "Windows 本机登录";
+                                        label: "Windows 独立执行（可选）";
                                         leading-icon: Icons.chevron-down;
                                         framed: false;
                                         accessible-expandable: true;
                                         accessible-expanded: root.show-local-codex;
                                         pressed => { root.show-local-codex = !root.show-local-codex; }
                                     }
+                                }
+                                if root.show-local-codex : Detail {
+                                    text: "让这台电脑直接运行 Codex 时使用。";
+                                    wrap: word-wrap;
                                 }
                                 if root.show-local-codex && root.codex-status-text != "" : Detail {
                                     text: root.codex-status-text;

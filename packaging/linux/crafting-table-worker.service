@@ -10,6 +10,7 @@ Group=crafting-table
 UMask=0077
 StateDirectory=crafting-table
 StateDirectoryMode=0700
+Environment=CRAFTING_TABLE_CODEX_WORKSPACE=/var/lib/crafting-table/codex-workspace
 EnvironmentFile=-/etc/crafting-table/worker.env
 ExecStart=/usr/local/bin/crafting-table-worker /var/lib/crafting-table/node.device.json
 Restart=on-failure

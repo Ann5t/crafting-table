@@ -78,6 +78,7 @@ fn provider_authentication_and_quota_failures_keep_receipts() -> Result<()> {
             runtime: &runtime,
             address,
             secret: SIMULATED_KEY,
+            anthropic: false,
         };
         let mut receipt = Receipt::default();
         let failure = api
@@ -211,6 +212,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
         runtime: &remote.runtime,
         address,
         secret: &key,
+        anthropic: false,
     };
     let mut receipt = Receipt::default();
     let message = conversation(

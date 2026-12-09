@@ -4,10 +4,10 @@
 
 ## 从零部署
 
-1. **装中枢。** 登录有仓库权限的 GitHub 账号，下载 [Linux x64](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.5/crafting-table-0.3.5-x86_64-unknown-linux-gnu.tar.gz) 或 [Linux ARM64](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.5/crafting-table-0.3.5-aarch64-unknown-linux-gnu.tar.gz)。把包传到云服务器，放行 TCP 443。在服务器上解压、进入解压目录，运行 `sudo ./install-server.sh --guided`。按提示填公网 IP 或域名，复制给出的整行连接码。 [上传、解压和 HTTPS 的具体操作](packaging/linux/INSTALL.md#首次部署)
-2. **装客户端。** 下载 [Windows 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.5/Crafting-Table-Setup-0.3.5-windows-x64.exe) 或 [Android 安装包（Android 10+、ARM64）](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.5/Crafting-Table-0.3.5-android-arm64.apk)。打开工作台，粘贴连接码，点「连接中枢」。其他客户端也用这条码连接。
-3. **发第一条消息。** 打开「设置 → 模型连接」，选服务商并保存 API 密钥。用 ChatGPT 订阅时，先按[云端 Codex 授权指南](docs/network-setup.md#云端-codex-授权)准备中枢。新建独立对话，选择已接入的模型，发一句「你好」。
+1. **装中枢。** 下载 [Linux x64](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.6/crafting-table-0.3.6-x86_64-unknown-linux-gnu.tar.gz) 或 [Linux ARM64](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.6/crafting-table-0.3.6-aarch64-unknown-linux-gnu.tar.gz)。把包传到云服务器，放行 TCP 443。在服务器上解压、进入解压目录，运行 `sudo ./install-server.sh --guided`。按提示填公网 IP 或域名，复制给出的整行连接码。 [上传、解压和 HTTPS 的具体操作](packaging/linux/INSTALL.md#首次部署)
+2. **装客户端。** 下载 [Windows 安装程序](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.6/Crafting-Table-Setup-0.3.6-windows-x64.exe) 或 [Android 安装包（Android 10+、ARM64）](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.6/Crafting-Table-0.3.6-android-arm64.apk)。打开工作台，粘贴连接码，点「连接中枢」。其他客户端也用这条码连接。
+3. **发第一条消息。** 在「设置 → 模型连接」保存第一个可用的模型连接，新建独立对话就可以直接发「你好」。使用 ChatGPT 订阅时，在「Codex 订阅」为中枢授权一次。 [云端 Codex 授权](docs/network-setup.md#云端-codex-授权)
 
-**需要树莓派执行任务时**，下载 [64 位树莓派服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.5/crafting-table-0.3.5-aarch64-unknown-linux-gnu.tar.gz)，按[配对和安装步骤](packaging/linux/INSTALL.md#独立执行端)接入。设备在线后，在对话选项里选它。
+**需要树莓派执行任务时**，下载 [64 位树莓派服务包](https://github.com/Ann5t/crafting-table/releases/download/crafting-table-v0.3.6/crafting-table-0.3.6-aarch64-unknown-linux-gnu.tar.gz)，按[配对和安装步骤](packaging/linux/INSTALL.md#独立执行端)接入。设备在线后，在对话选项里选它。
 
-[0.3.5 发布页及校验值](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.5) · [覆盖升级](packaging/linux/INSTALL.md#升级中心) · [开发文档](docs/architecture.md) · [功能树](docs/feature-tree.md)
+[0.3.6 发布页及校验值](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.6) · [覆盖升级](packaging/linux/INSTALL.md#升级中心) · [开发文档](docs/architecture.md) · [功能树](docs/feature-tree.md)

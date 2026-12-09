@@ -152,6 +152,7 @@ impl Store {
                 )?;
             }
         }
+        crate::model_settings::initialize(&store, &tx)?;
         tx.commit()?;
         Ok(store)
     }

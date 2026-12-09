@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import socket
 import subprocess
 import tempfile
@@ -169,6 +170,28 @@ def is_evidence_review(body):
     return isinstance(first, str) and first.startswith("你是 Dot 的只读证据审查")
 
 
+def execution_facts(body, device):
+    heading = "\n本轮工作台执行端事实\n"
+    instructions, encoded = next(message["content"].split(heading, 1)
+                                 for message in body["messages"]
+                                 if message["role"] == "system" and heading in message["content"])
+    assert "只在用户询问设备或任务确实涉及设备时提及运行环境" in instructions
+    assert "客户端和模型服务所在的系统需要另行确认" in instructions
+    facts = json.loads(encoded.splitlines()[0])
+    assert facts["device_id"] == device
+    assert facts["os"] == ("windows" if os.name == "nt" else "linux")
+    assert facts["arch"]
+    if facts["os"] == "linux":
+        try:
+            release = platform.freedesktop_os_release()
+        except OSError:
+            release = {}
+        if release.get("ID") == "ubuntu":
+            assert facts["distribution"] == release["NAME"]
+            assert facts["distribution_version"] == release["VERSION_ID"]
+    return facts
+
+
 class ModelFixture(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/v1/models":
@@ -202,6 +225,12 @@ class ModelFixture(BaseHTTPRequestHandler):
                 self.json_response(400, {"error": {"param": "image_url", "code": "unsupported_content"}})
                 return
         tool_result = body["messages"][-1].get("tool_call_id")
+        if prompt == "你好":
+            execution_facts(body, "center")
+            self.json_response(200, {"id": "greeting-receipt", "model": body["model"], "choices": [
+                {"message": {"role": "assistant", "content": "你好！有什么想聊的？"}},
+            ]})
+            return
         if prompt == "看看这个项目之前做过什么" or tool_result == "history-list":
             offered = {item["function"]["name"] for item in body["tools"]}
             assert "project_conversations" in offered and "find_materials" in offered
@@ -243,6 +272,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             assert all(tool["function"]["name"] != "project_conversations" for tool in body["tools"])
         device_request = "你能访问当前设备吗？用命令行之类的确认当前是什么设备。"
         if prompt in (device_request, "验证设备工具只读取当前执行端"):
+            execution_facts(body, "rpi4b")
             names = {tool["function"]["name"] for tool in body["tools"]}
             assert names == {"get_device_info"}
             arguments = {} if prompt == device_request else {"device_id": "center", "command": "uname -a"}
@@ -257,9 +287,8 @@ class ModelFixture(BaseHTTPRequestHandler):
                 assert set(report) == {"error"}
                 answer = report["error"]
             else:
-                assert report["device_id"] == "rpi4b"
-                assert report["os"] == ("windows" if os.name == "nt" else "linux")
-                assert report["arch"]
+                facts = execution_facts(body, "rpi4b")
+                assert {key: report.get(key) for key in facts} == facts
                 answer = f"已通过设备工具核对 {report['device_id']}，系统 {report['os']}，架构 {report['arch']}。"
             self.json_response(200, {"id": "device-tool-receipt", "model": body["model"], "choices": [
                 {"message": {"role": "assistant", "content": answer}},
@@ -270,6 +299,7 @@ class ModelFixture(BaseHTTPRequestHandler):
                 self.json_response(400, {"error": {"code": "tools_not_supported"}})
                 return
             assert all("get_device_info" not in str(message["content"]) for message in body["messages"])
+            execution_facts(body, "center")
         if is_evidence_review(body):
             assert "tools" not in body and not body["stream"]
             review = json.loads(prompt)
@@ -713,11 +743,38 @@ def main():
             assert set(changed["patch"]) == {"projects"}
             assert [p["id"] for p in changed["patch"]["projects"]] == [project]
             assert changed["cursor"] == state()["cursor"] != initial["cursor"]
+            assert initial["default"] == ""
+            try:
+                api(url, "/api/jobs", owner, {"id": str(uuid4()), "kind": "chat", "prompt": "尚未接入模型"})
+            except HTTPError as exc:
+                assert exc.code == 409 and "还没有聊天默认模型" in json.load(exc)["error"]
+            else:
+                raise AssertionError("A new workspace submitted a chat before a model was configured")
+            custom_connection = "/api/connections/custom"
+            api(url, custom_connection, owner, {
+                "key": "local-fixture-only", "base_url": f"http://127.0.0.1:{fixture.server_port}/v1",
+            })
+            assert state()["default"] == ""
+            api(url, "/api/config", owner, {"models": {"custom": "fixture/chat"}})
+            assert state()["default"] == "custom"
             node_cfg = root / "local-device.json"
             subprocess.run([center_bin, "--data", str(data_dir), "pair", "center", "--server", url, "--out",
                             str(node_cfg)], check=True, env=environment, capture_output=True)
             start(worker_bin, str(node_cfg))
             until(lambda: any(d["id"] == "center" and "pdf" in d["caps"] for d in state()["devices"]))
+            api(url, "/api/config", owner, {"models": {"minimax": "fixture-mini"}})
+            assert state()["default"] == "custom"
+            first_chat = str(uuid4())
+            api(url, "/api/jobs", owner, {"id": first_chat, "kind": "chat", "prompt": "新对话直接发送"})
+            first_reply = until(lambda: next((job for job in state()["jobs"]
+                                               if job["id"] == first_chat and job["status"] in ("done", "error")), None))
+            assert (first_reply["status"], first_reply["provider"], first_reply["target"],
+                    first_reply["actual_model"]) == ("done", "custom", "center", "fixture/chat"), first_reply
+            remove = Request(url + custom_connection, method="DELETE", headers={"Authorization": "Bearer " + owner})
+            with HTTP.open(remove, timeout=10) as response:
+                assert not json.load(response)["configured"]
+            assert state()["default"] == "deepseek"
+            print("PASS first configured default, first unmodified chat, subsequent settings and fallback on removal")
             pi_cfg = root / "pi-device.json"
             subprocess.run([center_bin, "--data", str(data_dir), "pair", "rpi4b", "--server", url,
                             "--out", str(pi_cfg)], check=True, env=environment, capture_output=True)
@@ -775,6 +832,14 @@ def main():
                                              j["status"] in ("done", "error")), None), 45)
                 assert record["status"] == "done", record.get("message")
                 return record
+
+            before_greeting = len(fixture.requests)
+            greeting = run_job({"id": str(uuid4()), "kind": "chat", "prompt": "你好"})
+            assert greeting["request_node"] == "center" and greeting["provider"] == "deepseek"
+            assert greeting["message"] == "你好！有什么想聊的？"
+            assert len(fixture.requests) == before_greeting + 1
+            assert fixture.requests[-1]["messages"][-1]["content"] == "你好"
+            print("PASS simple greeting uses the center's real runtime facts without a device query")
 
             pdf = (ROOT / "tests" / "two-pages.pdf").read_bytes()
             file = {"name": "two-pages.pdf", "data": base64.b64encode(pdf).decode()}
