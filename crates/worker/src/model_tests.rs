@@ -220,6 +220,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
         &mut receipt,
         &Reply::default(),
         job["prompt"].clone(),
+        None,
     )
     .unwrap();
     finish.join().unwrap();
@@ -229,7 +230,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
     let (spool, _guard) = crate::private_spool(&pairing)?;
     crate::save_receipt(&spool, id, &result)?;
     assert!(!std::fs::read_to_string(spool.join(format!("{id}.json")))?.contains(SIMULATED_KEY));
-    crate::flush(&remote, &spool)?;
+    crate::flush(&remote, &spool, &Default::default())?;
     let state: Value = net::read_json(
         client
             .get(&format!("{center_url}/api/state"))

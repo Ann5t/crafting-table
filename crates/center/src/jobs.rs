@@ -12,18 +12,21 @@ use zip::{CompressionMethod, ZipArchive};
 use crate::{
     attachments,
     auth::{self, Device},
-    dispatch, dot,
+    capabilities, dispatch, dot,
     error::{Problem, Result},
     library, model_catalog,
     model_providers::{self, COMPATIBLE_API, PROVIDERS, Route},
-    references, search,
+    references,
+    research::handoff,
+    search,
     storage::{Blob, StagedBlob, Store, now, select, write_transaction},
     synchronization::{Sections, section},
     validate::{MAX_INPUT, MAX_RESULT, bounded, decode, identifier, optional_text, uuid},
     vault::{self, Vault},
+    workspaces,
 };
 
-const ONLINE_FOR: f64 = 35.0;
+pub(crate) const ONLINE_FOR: f64 = 35.0;
 const FAILURE_CODES: [&str; 8] = [
     "authentication",
     "authorization",
@@ -139,11 +142,21 @@ struct Job {
     session: Option<String>,
     workspace: Option<String>,
     workspace_revision: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    workspace_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    workspace_log: String,
     id: String,
     conversation: String,
     created: f64,
     prompt: String,
     kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handoff_step: Option<u8>,
     target: String,
     provider: String,
     model: String,
@@ -156,6 +169,8 @@ struct Job {
     attachment_sha256: Option<String>,
     attachment_text_length: u32,
     attachment_pending: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    extra_attachments: Vec<attachments::batch::Summary>,
     #[serde(skip_serializing_if = "String::is_empty")]
     attachment_excerpt: String,
     message: String,
@@ -288,6 +303,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
     let projects = library::projects(&tx)?;
     let materials = library::inventory(&tx)?;
     let mut saved_parts = library::chat_materials::by_job(&tx)?;
+    let extra_attachments = attachments::batch::summaries(&tx)?;
     let watches = dot::watches(&tx)?;
     let notices = dot::notices(&tx)?;
     let conversations = search::conversations(&tx)?;
@@ -327,7 +343,8 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         }]
     };
     for device in devices {
-        let caps = device.capabilities(&vault)?;
+        let mut caps = device.capabilities(&vault)?;
+        capabilities::filter_disabled(&tx, &device.id, &mut caps)?;
         device_state.push(DeviceStatus {
             name: names.remove(&device.id).unwrap_or_default(),
             id: device.id,
@@ -342,11 +359,15 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
             j.credential_source,j.model_requested,j.failure_code,s.session,s.workspace,s.workspace_revision,
             prior.original,next.retry,j.input_sha,length(j.input_text),j.dot_project,j.manage_files,
             substr(j.input_text,1,240),j.actual_effort,j.effort<>'',
-            j.input_sha IS NULL AND EXISTS(SELECT 1 FROM job_image_previews p WHERE p.job=j.id)
+            j.input_sha IS NULL AND EXISTS(SELECT 1 FROM job_image_previews p WHERE p.job=j.id),
+            j.workspace_id,j.workspace_log,r.operation,h.id,
+            CASE WHEN h.simulation=j.id THEN 1 WHEN h.measurement=j.id THEN 2 END
             FROM jobs j LEFT JOIN conversation_archives a ON a.id=j.conversation
             LEFT JOIN session_receipts s ON s.job=j.id
             LEFT JOIN job_retries prior ON prior.retry=j.id
             LEFT JOIN job_retries next ON next.original=j.id
+            LEFT JOIN research_jobs r ON r.job=j.id
+            LEFT JOIN thermal_handoffs h ON h.simulation=j.id OR h.measurement=j.id
             WHERE j.kind<>'followup' ORDER BY j.created DESC,j.id", &[], |row| {
         let id = row.get(0)?;
         let touched: Option<f64> = row.get(9)?;
@@ -364,9 +385,12 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         let provider_request: String = row.get(14)?;
         let failure_code: String = row.get(20)?;
         let device_online = device_state.iter().any(|node| node.id == target && node.online);
+        let retry_of: Option<String> = row.get(24)?;
         let retried_as: Option<String> = row.get(25)?;
+        let batch = extra_attachments.get(retry_of.as_ref().unwrap_or(&id)).cloned().unwrap_or_default();
         let needs_effort: bool = row.get(32)?;
-        let can_retry_elsewhere = retried_as.is_none()
+        let workspace_id: String = row.get(34)?;
+        let can_retry_elsewhere = workspace_id.is_empty() && retried_as.is_none()
             && matches!(status.as_str(), "error" | "uncertain")
             && portable_capability(&kind, &provider, row.get(29)?).is_some_and(|capability|
                 device_state.iter().any(|node| node.online && node.id != target
@@ -374,7 +398,11 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                     && node.caps.iter().any(|cap| cap==capability))
             );
         let recovery_hint = if retried_as.is_none() {
-            recovery_hint(&status,&kind,&failure_code,device_online)
+            if !workspace_id.is_empty() && matches!(status.as_str(), "error" | "uncertain") {
+                "目录里的文件可能已被修改。核对执行结果后可在这段对话里重新交办。"
+            } else {
+                recovery_hint(&status,&kind,&failure_code,device_online)
+            }
         } else {
             ""
         };
@@ -391,15 +419,17 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         let request_node = if attempted { target.clone() } else { String::new() };
         Ok(Job {
             session:row.get(21)?,workspace:row.get(22)?,workspace_revision:row.get(23)?,
+            workspace_id, workspace_log:row.get(35)?,
+            operation:row.get(36)?, handoff_id:row.get(37)?, handoff_step:row.get(38)?,
             id, conversation: row.get(1)?, created: row.get(2)?, prompt: row.get(3)?, kind,
             target, provider, model: row.get(7)?, status, touched,
             project: row.get(10)?, dot_project:row.get(28)?, filename: row.get(11)?, message: row.get(12)?, actual_model: row.get(13)?,
             attachment_sha256:row.get(26)?, attachment_text_length:row.get(27)?,
-            attachment_pending:row.get(33)?,
+            attachment_pending:row.get(33)?, extra_attachments:batch,
             attachment_excerpt:row.get(30)?, actual_effort:row.get(31)?,
             provider_request, pages: row.get(15)?, result_sha256: row.get(16)?, archived: row.get(17)?,
             credential_source, billing_source, request_node, failure_code, recovery_hint, can_retry_elsewhere,
-            retry_of:row.get(24)?,retried_as,sources,outputs,saved_parts,references,
+            retry_of,retried_as,sources,outputs,saved_parts,references,
         })
     })?;
     Ok(Sections::from([
@@ -422,17 +452,22 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         section("connections", &connections)?,
         section(
             "features",
-            &[
+            &&[
                 "job_retry",
                 "stop_reply",
                 "streamed_materials",
+                "workspace_tools",
                 "material_history",
                 "material_preview",
+                "progressive_pdf_preview",
                 "chat_material_saves",
                 "project_timeline",
+                "project_delete",
                 "dot_sources",
                 "conversation_followup",
                 "device_recovery",
+                "device_capabilities",
+                "thermal_handoff",
                 "device_names",
                 "research",
                 "conversation_project",
@@ -443,6 +478,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "codex",
                 "cloud_codex",
                 "chat_attachments",
+                "attachment_batches",
                 "background_image_upload",
                 "attachment_preview",
                 "attachment_text_preview",
@@ -451,7 +487,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "live_replies",
                 "structured_references",
                 "state_cursor",
-            ],
+            ][..],
         )?,
     ]))
 }
@@ -474,6 +510,10 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         12_000,
         kind == "chat" && !body["attachment"].is_null(),
     )?;
+    let batches = &body["additional_attachments"];
+    if !batches.is_null() && (kind != "chat" || body["attachment"].is_null()) {
+        return Err(Problem::bad("多份附件可随同一条聊天消息发送。"));
+    }
     let prompt = body["prompt"].as_str().unwrap_or_default();
     if kind != "chat" && (!body["references"].is_null() || !body["attachment"].is_null()) {
         return Err(Problem::bad("附加资料和历史引用可以随聊天消息发送。"));
@@ -496,32 +536,43 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     };
     let tool_prompt = addressed.as_ref().map_or(prompt, |address| address.command);
     let mut kind = kind;
-    let (filename, input, extracted, has_image, original) = if let Some(file) =
-        attachments::read(&body, kind, tool_prompt)?
-    {
-        if file.convert_pages {
-            kind = "pdf";
-        }
-        let has_image = kind == "chat" && attachments::image_mime_from_bytes(&file.bytes).is_some();
-        let text = if !has_image && (kind == "chat" || project.is_some()) {
-            library::extract_text(file.name, &file.bytes)
+    let (filename, input, extracted, has_image, original, extra_files) =
+        if let Some(file) = attachments::read(&body, kind, tool_prompt)? {
+            if file.convert_pages {
+                kind = "pdf";
+            }
+            let extras = attachments::batch::prepare(store, batches, file.bytes.len(), &id)?;
+            let primary_image =
+                kind == "chat" && attachments::image_mime_from_bytes(&file.bytes).is_some();
+            let has_image = primary_image || extras.iter().any(|file| file.image);
+            let text = if !primary_image && (kind == "chat" || project.is_some()) {
+                library::extract_text(file.name, &file.bytes)
+            } else {
+                String::new()
+            };
+            (
+                Some(file.name),
+                Some(store.stage(&file.bytes)?),
+                text,
+                has_image,
+                file.original,
+                extras,
+            )
         } else {
-            String::new()
+            (None, None, String::new(), false, None, Vec::new())
         };
-        (
-            Some(file.name),
-            Some(store.stage(&file.bytes)?),
-            text,
-            has_image,
-            file.original,
-        )
-    } else {
-        (None, None, String::new(), false, None)
-    };
     let tx = write_transaction(db)?;
     if previously_submitted(&tx, &id, &fingerprint)? {
         return Ok(json!({"id":id}));
     }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM job_extra_attachments WHERE id=?1)",
+        [&id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Problem::conflict("消息标识与已有附件重复。"));
+    }
+    attachments::batch::ensure_ids_available(&tx, &extra_files)?;
     if is_dot {
         if dot::assistant::respond(&tx, &id, &fingerprint, prompt, &body)? {
             tx.commit()?;
@@ -539,6 +590,23 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         .as_deref()
         .map(|project| library::project_info(&tx, project))
         .transpose()?;
+    if kind == "chat" && !is_dot && handoff::requested(&body, prompt) {
+        let project = project
+            .as_deref()
+            .ok_or_else(|| Problem::bad("请在项目对话里交办热仿真与测温接力。"))?;
+        handoff::submit(
+            &tx,
+            &id,
+            &fingerprint,
+            &conversation,
+            project,
+            prompt,
+            body.get("target"),
+        )?;
+        dot::followup::cancel(&tx, &conversation)?;
+        tx.commit()?;
+        return Ok(json!({"id":id}));
+    }
     let manage = allowed.is_some_and(|p| p.ai_write != 0) && body["manage_files"] == true;
     let store_only = kind == "chat" && prompt.trim().is_empty() && filename.is_some() && !has_image;
     let (provider, model, effort, history) = if kind == "chat" && !store_only {
@@ -580,7 +648,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
             provider.to_owned(),
             model.to_owned(),
             effort.to_owned(),
-            history(&tx, &conversation, project.as_deref())?,
+            history(&tx, &conversation, project.as_deref(), None)?,
         )
     } else {
         (String::new(), String::new(), String::new(), Vec::new())
@@ -608,6 +676,30 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
             !effort.is_empty(),
         )?
     };
+    let workspace_id = optional_text(&body, "workspace_id", 24)?;
+    if !workspace_id.is_empty() {
+        if kind != "chat"
+            || is_dot
+            || prompt.trim().is_empty()
+            || body["target"].as_str() != Some(target.as_str())
+        {
+            return Err(Problem::bad(
+                "请在普通聊天中指定执行设备和工作目录，并输入要执行的事项。",
+            ));
+        }
+        let advertised: String =
+            tx.query_row("SELECT caps FROM devices WHERE id=?1", [&target], |row| {
+                row.get(0)
+            })?;
+        if !has_workspace(
+            &serde_json::from_str::<Vec<String>>(&advertised)?,
+            workspace_id,
+        ) {
+            return Err(Problem::conflict(
+                "所选设备没有开放该工作目录，请检查设备上的授权。",
+            ));
+        }
+    }
     let attachment_context = if kind == "chat" && filename.is_none() {
         tx.query_row(
             "SELECT CASE WHEN filename IS NOT NULL THEN id END,prompt
@@ -631,9 +723,9 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         .take(ATTACHMENT_TEXT_LIMIT)
         .collect::<String>();
     let status = if store_only { "done" } else { "queued" };
-    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text,dot_project,status,effort,attachment_context)
-        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
-        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text,dot_project,status,effort,attachment_context])?;
+    tx.execute("INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,filename,input_sha,project,manage_files,input_text,dot_project,status,effort,attachment_context,workspace_id)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
+        params![id,fingerprint,conversation,now(),prompt,kind,target,provider,model,serde_json::to_string(&history)?,filename,input_sha,project,manage,input_text,dot_project,status,effort,attachment_context,workspace_id])?;
     if kind == "chat" {
         dot::followup::cancel(&tx, &conversation)?;
     }
@@ -654,9 +746,17 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         if let Some(original) = original {
             original.register(&tx, &id, &sha)?;
         } else if let (Some(project), Some(name)) = (&project, filename) {
-            library::chat_materials::uploaded(&tx, project, &id, (name, &sha, bytes), &extracted)?;
+            library::chat_materials::uploaded(
+                &tx,
+                project,
+                &id,
+                "attachment",
+                (name, &sha, bytes),
+                &extracted,
+            )?;
         }
     }
+    attachments::batch::publish(store, &tx, &id, project.as_deref(), extra_files)?;
     tx.commit()?;
     Ok(json!({"id":id}))
 }
@@ -732,17 +832,34 @@ pub(crate) fn retry(
     )? {
         return Err(Problem::conflict("原图还在上传。请在原图上传后重试。"));
     }
-    let can_retry = tx
+    let (can_retry, workspace) = tx
         .query_row(
-            "SELECT status='error' OR (status='running' AND coalesce(touched,0)<=?2)
+            "SELECT status='error' OR (status='running' AND coalesce(touched,0)<=?2),workspace_id<>''
          FROM jobs WHERE id=?1 AND kind<>'followup'",
             params![previous, now() - ONLINE_FOR],
-            |row| row.get::<_, bool>(0),
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
         )
         .optional()?
         .ok_or_else(|| Problem::missing("未找到要重跑的任务。"))?;
+    if workspace {
+        return Err(Problem::conflict(
+            "请先核对工作目录中的执行结果，再在对话中重新交办。",
+        ));
+    }
     if !can_retry {
         return Err(Problem::conflict("任务已有结果、还在排队或仍在运行。"));
+    }
+    let deleted_project: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs j
+         LEFT JOIN projects p ON p.id=coalesce(j.project,j.dot_project)
+         WHERE j.id=?1 AND coalesce(j.project,j.dot_project) IS NOT NULL AND p.id IS NULL)",
+        [&previous],
+        |row| row.get(0),
+    )?;
+    if deleted_project {
+        return Err(Problem::conflict(
+            "原任务的项目已删除。可在当前对话提交新任务。",
+        ));
     }
     let stale_project: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs j JOIN conversation_projects p ON p.id=j.conversation
@@ -785,6 +902,7 @@ pub(crate) fn retry(
         "INSERT INTO job_retries(original,retry) VALUES(?1,?2)",
         params![previous, id],
     )?;
+    handoff::retry(&tx, &previous, &id)?;
     tx.execute("DELETE FROM staged_job_outputs WHERE job=?1", [&previous])?;
     tx.commit()?;
     Ok(json!({"id":id}))
@@ -817,7 +935,8 @@ fn retry_target(store: &Store, db: &Connection, previous: &str, choice: &str) ->
     )?;
     let vault = Vault::read(store.provider_vault())?;
     for device in devices {
-        let caps = device.capabilities(&vault)?;
+        let mut caps = device.capabilities(&vault)?;
+        capabilities::filter_disabled(db, &device.id, &mut caps)?;
         if caps.iter().any(|cap| cap == capability)
             && (!effort || caps.iter().any(|cap| cap == MODEL_EFFORT))
         {
@@ -848,15 +967,22 @@ fn optional_id(value: &Value) -> Result<Option<String>> {
     }
 }
 
-fn history(db: &Connection, conversation: &str, project: Option<&str>) -> Result<Vec<Value>> {
+fn history(
+    db: &Connection,
+    conversation: &str,
+    project: Option<&str>,
+    before: Option<(f64, &str)>,
+) -> Result<Vec<Value>> {
+    let (created, id) = before.unzip();
     let turns = select(
         db,
         "SELECT id,prompt,substr(message,1,12000),filename,input_sha,input_text,kind
-         FROM jobs WHERE conversation=?1 AND project IS ?2
+         FROM jobs WHERE conversation=?1 AND (project IS ?2 OR project IS NULL)
+         AND (?3 IS NULL OR (created,id)<(?3,?4))
          AND (status='done' OR (status='stopped' AND kind='chat' AND message<>''))
          AND (kind<>'dot' OR prompt<>'' OR followup_from IS NOT NULL)
          ORDER BY created DESC,id DESC LIMIT 24",
-        &[&conversation, &project],
+        &[&conversation, &project, &created, &id],
         |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -943,10 +1069,12 @@ fn target(
     }
     let vault = Vault::read(store.provider_vault())?;
     for device in devices {
-        let caps = device.capabilities(&vault)?;
+        let mut caps = device.capabilities(&vault)?;
+        capabilities::filter_disabled(db, &device.id, &mut caps)?;
         if (!effort || caps.iter().any(|item| item == MODEL_EFFORT))
             && ((request != "auto" && !directed_model && device.seen == 0.0)
                 || caps.iter().any(|item| item == capability))
+            && capabilities::allows_operation(db, &device.id, capability)?
         {
             return Ok(device.id);
         }
@@ -980,6 +1108,13 @@ struct Claim {
     input_text: String,
     effort: String,
     attachment_context: Option<String>,
+    created: f64,
+    workspace_id: String,
+}
+
+fn has_workspace(caps: &[String], selected: &str) -> bool {
+    caps.iter()
+        .any(|cap| workspaces::directory(cap).is_some_and(|(id, _)| id == selected))
 }
 
 pub(crate) fn claim(
@@ -1008,6 +1143,30 @@ pub(crate) fn claim(
             capabilities.push(capability.to_owned());
         }
     }
+    let workspace_caps = body["workspaces"].as_array();
+    if let Some(advertised) = workspace_caps {
+        if advertised.len() > workspaces::MAX_DIRECTORIES + 2 {
+            return Err(invalid_caps());
+        }
+        for entry in advertised {
+            let name = entry
+                .as_str()
+                .filter(|name| {
+                    *name == workspaces::TERMINAL || workspaces::directory(name).is_some()
+                })
+                .ok_or_else(invalid_caps)?;
+            if !capabilities.iter().any(|capability| capability == name) {
+                capabilities.push(name.to_owned());
+            }
+        }
+    } else if !body["workspaces"].is_null() {
+        return Err(invalid_caps());
+    }
+    if body[workspaces::WINDOWS_TERMINAL] == true
+        && has_workspace(&capabilities, workspaces::CONVERSATION_DIRECTORY)
+    {
+        capabilities.push(workspaces::WINDOWS_TERMINAL.to_owned());
+    }
     let supports_effort = body[MODEL_EFFORT] == true;
     if supports_effort {
         capabilities.push(MODEL_EFFORT.to_owned());
@@ -1021,12 +1180,22 @@ pub(crate) fn claim(
         "UPDATE devices SET seen=?1,caps=?2,managed_connections=?3 WHERE id=?4",
         params![clock, caps, managed, device.id],
     )?;
-    let active = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE target=?1 AND status='running' AND touched>?2)",
-        params![device.id, clock - ONLINE_FOR],
-        |row| row.get::<_, bool>(0),
+    capabilities::record(&tx, &device.id, body.get("capability_report"), clock)?;
+    let parallel = device.id == "center" && body["parallel_chat"] == true;
+    let exclusive_codex = parallel && body["workspace_write"] == true;
+    let cutoff = clock - ONLINE_FOR;
+    // Keep a canceled job exclusive to its conversation until the worker has exited it.
+    let (active, exclusive): (bool, bool) = tx.query_row(
+        "WITH busy AS (
+            SELECT kind,provider FROM jobs WHERE target=?1 AND touched>?2
+            AND (status='running' OR (status='stopped' AND confirm_stop=1))
+         )
+         SELECT EXISTS(SELECT 1 FROM busy),
+             EXISTS(SELECT 1 FROM busy WHERE kind<>'chat' OR (?3 AND provider='codex'))",
+        params![device.id, cutoff, exclusive_codex],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if active {
+    if (!parallel && active) || exclusive {
         tx.commit()?;
         return Ok(Value::Null);
     }
@@ -1036,30 +1205,65 @@ pub(crate) fn claim(
         Vault::default()
     };
     add_managed(&mut capabilities, managed, &vault, &device.id);
+    crate::capabilities::filter_disabled(&tx, &device.id, &mut capabilities)?;
     if capabilities.is_empty() {
         tx.commit()?;
         return Ok(Value::Null);
     }
+    let handoff_jobs = handoff::next_jobs(&tx, &device.id, &capabilities, cutoff)?;
     let caps = serde_json::to_string(&capabilities)?;
-    let foreground = tx.query_row("SELECT id FROM jobs WHERE target=?1 AND status='queued'
-        AND (effort='' OR ?3)
-        AND kind<>'followup' AND (CASE WHEN kind='pdf' THEN 'pdf'
-        WHEN kind='research' THEN (SELECT operation FROM research_jobs r WHERE r.job=jobs.id) ELSE provider END)
-        IN (SELECT value FROM json_each(?2)) ORDER BY created,id LIMIT 1",
-        params![device.id,caps,supports_effort], |row| row.get::<_, String>(0)).optional()?;
-    let candidate =
-        if foreground.is_none() && device.id == "center" && body["conversation_followup"] == true {
-            dot::followup::next_due(&tx, &caps, clock, clock - ONLINE_FOR)?
-        } else {
-            foreground
-        };
+    let foreground = tx
+        .query_row(
+            "SELECT q.id,q.kind,q.provider FROM jobs q WHERE (q.target=?1 OR q.id IN (?7,?8)) AND q.status='queued'
+         AND (q.effort='' OR ?3)
+         AND (q.workspace_id='' OR ?6) AND q.kind<>'followup' AND (CASE WHEN q.kind='pdf' THEN 'pdf'
+         WHEN q.kind='research' THEN (SELECT operation FROM research_jobs r WHERE r.job=q.id)
+         ELSE q.provider END) IN (SELECT value FROM json_each(?2))
+         AND (NOT ?5 OR NOT EXISTS (
+            SELECT 1 FROM jobs r WHERE r.conversation=q.conversation AND r.target=?1
+            AND r.touched>?4 AND (r.status='running' OR (r.status='stopped' AND r.confirm_stop=1))
+         ))
+         ORDER BY q.created,q.id LIMIT 1",
+            params![
+                device.id,
+                caps,
+                supports_effort,
+                cutoff,
+                parallel && active,
+                workspace_caps.is_some(),
+                handoff_jobs[0],
+                handoff_jobs[1]
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let candidate = match foreground {
+        // Let exclusive work reach the front before admitting more concurrent chats.
+        Some((_, kind, provider))
+            if active && (kind != "chat" || (exclusive_codex && provider == "codex")) =>
+        {
+            None
+        }
+        Some((id, _, _)) => Some(id),
+        None if !active && device.id == "center" && body["conversation_followup"] == true => {
+            dot::followup::next_due(&tx, &caps, clock, cutoff)?
+        }
+        None => None,
+    };
     let Some(candidate) = candidate else {
         tx.commit()?;
         return Ok(Value::Null);
     };
     let job = tx.query_row(
         "SELECT id,kind,prompt,provider,model,context,coalesce(project,dot_project),manage_files,
-         filename,input_sha,input,input_text,conversation,effort,attachment_context FROM jobs WHERE id=?1",
+         filename,input_sha,input,input_text,conversation,effort,attachment_context,created,workspace_id
+         FROM jobs WHERE id=?1",
         [candidate],
         |row| {
             Ok(Claim {
@@ -1078,9 +1282,19 @@ pub(crate) fn claim(
                 conversation: row.get(12)?,
                 effort: row.get(13)?,
                 attachment_context: row.get(14)?,
+                created: row.get(15)?,
+                workspace_id: row.get(16)?,
             })
         },
     )?;
+    if !job.workspace_id.is_empty() && !has_workspace(&capabilities, &job.workspace_id) {
+        tx.execute(
+            "UPDATE jobs SET status='error',message=?2,touched=?3 WHERE id=?1",
+            params![job.id, "所选工作目录的授权已撤销。", clock],
+        )?;
+        tx.commit()?;
+        return Ok(Value::Null);
+    }
     let blob = if job.kind == "pdf"
         || (job.kind == "chat" && job.filename.is_some() && job.input_text.is_empty())
     {
@@ -1110,6 +1324,11 @@ pub(crate) fn claim(
         let source = job.attachment_context.as_deref().unwrap_or(&job.id);
         if let Some((sha, file)) = attachments::preview(store, &tx, source)? {
             image = attachments::image_metadata(file.blob, Some(&sha))?;
+        }
+        if image.is_none()
+            && let Some((id, sha)) = extra_image(&tx, source)?
+        {
+            image = attachments::image_metadata(attachment(store, &tx, &id)?.blob, Some(&sha))?;
         }
     }
     if image.is_some() && body["chat_images"] != true {
@@ -1145,7 +1364,30 @@ pub(crate) fn claim(
     } else {
         Value::Null
     };
-    let mut context: Vec<Value> = serde_json::from_str(&job.context)?;
+    let previous_reply_arrived = parallel
+        && job.kind == "chat"
+        && tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM job_retries WHERE retry=?1)
+             AND EXISTS(SELECT 1 FROM jobs WHERE conversation=?2 AND (project IS ?3 OR project IS NULL)
+                 AND (created,id)<(?4,?1) AND touched>=?4 AND status IN ('done','stopped'))",
+            params![job.id, job.conversation, job.project, job.created],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let mut context: Vec<Value> = if previous_reply_arrived {
+        let context = history(
+            &tx,
+            &job.conversation,
+            job.project.as_deref(),
+            Some((job.created, &job.id)),
+        )?;
+        tx.execute(
+            "UPDATE jobs SET context=?1 WHERE id=?2",
+            params![serde_json::to_string(&context)?, job.id],
+        )?;
+        context
+    } else {
+        serde_json::from_str(&job.context)?
+    };
     let lease = auth::token::<24>()?;
     let source = match (job.kind.as_str(), job.provider.as_str()) {
         ("chat" | "followup", "codex") => "local_codex",
@@ -1213,8 +1455,18 @@ pub(crate) fn claim(
         job.prompt
     };
     tx.execute(
-        "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3,lease_device=?4,lease_project=?5 WHERE id=?6",
-        params![clock, lease, source, device.hash, job.project, job.id],
+        "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3,lease_device=?4,
+             lease_project=?5,confirm_stop=?6,target=?8 WHERE id=?7",
+        params![
+            clock,
+            lease,
+            source,
+            device.hash,
+            job.project,
+            (parallel || !job.workspace_id.is_empty()) && body["stop_reply"] == true,
+            job.id,
+            device.id
+        ],
     )?;
     tx.commit()?;
     let prompt = if separated {
@@ -1250,11 +1502,21 @@ pub(crate) fn claim(
     let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":prompt,"provider":job.provider,
         "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
         "credential_source":source});
+    if !job.workspace_id.is_empty() {
+        response["workspace_id"] = json!(job.workspace_id);
+        if job.workspace_id == workspaces::CONVERSATION_DIRECTORY {
+            response["conversation"] = json!(job.conversation);
+        }
+    }
+    if parallel {
+        response["parallel_chat"] = Value::Bool(true);
+    }
     if job.kind == "chat"
         && job.project.is_some()
         && job.conversation != dot::assistant::CONVERSATION
     {
         response["draft_outputs"] = json!(true);
+        response["project_conversations"] = json!(true);
     }
     if !job.effort.is_empty() {
         response["effort"] = json!(job.effort);
@@ -1371,12 +1633,17 @@ pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Resul
         "UPDATE devices SET seen=?1 WHERE id=?2",
         params![clock, device.id],
     )?;
-    let renewed = tx.execute("UPDATE jobs SET touched=?1 WHERE id=?2 AND target=?3 AND lease=?4 AND status='running'
+    let renewed = tx.execute(
+        "UPDATE jobs SET touched=?1 WHERE id=?2 AND target=?3 AND lease=?4 AND status='running'
         AND (credential_source<>'managed' OR touched>?5)
         AND (lease_device IS NULL OR lease_device=?6)
         AND NOT EXISTS(SELECT 1 FROM job_retries WHERE original=?2)
-        AND NOT EXISTS(SELECT 1 FROM jobs AS other WHERE other.target=?3 AND other.id<>?2 AND other.status='running' AND other.touched>?5)",
-        params![clock,id,device.id,lease,clock-ONLINE_FOR,device.hash])?;
+        AND (touched>?5 OR NOT EXISTS(
+            SELECT 1 FROM jobs AS other WHERE other.target=?3 AND other.id<>?2 AND other.touched>?5
+            AND (other.status='running' OR (other.status='stopped' AND other.confirm_stop=1))
+        ))",
+        params![clock, id, device.id, lease, clock - ONLINE_FOR, device.hash],
+    )?;
     let status = if body["wait_for_stop"] == true {
         let stopped = renewed == 0
             && tx.query_row(
@@ -1398,13 +1665,16 @@ struct OutcomeJob {
     kind: String,
     project: Option<String>,
     terminal: bool,
+    confirm_stop: bool,
+    workspace: bool,
 }
 
 fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Result<OutcomeJob> {
     let invalid = || Problem::conflict("执行凭据与任务不一致。");
-    let (kind, terminal, saved_lease, project) = db
+    let (kind, terminal, saved_lease, project, confirm_stop, workspace) = db
         .query_row(
-            "SELECT kind,status IN ('done','error','stopped') OR EXISTS(SELECT 1 FROM job_retries WHERE original=?1),lease,project
+            "SELECT kind,status IN ('done','error','stopped') OR EXISTS(SELECT 1 FROM job_retries WHERE original=?1),
+                    lease,project,status='stopped' AND confirm_stop=1,workspace_id<>''
              FROM jobs WHERE id=?1 AND target=?2 AND (lease_device IS NULL OR lease_device=?3)",
             params![id, device.id, device.hash],
             |row| {
@@ -1413,6 +1683,8 @@ fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Resul
                     row.get::<_, bool>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
@@ -1425,6 +1697,8 @@ fn outcome_job(db: &Connection, device: &Device, id: &str, lease: &str) -> Resul
         kind,
         project,
         terminal,
+        confirm_stop,
+        workspace,
     })
 }
 
@@ -1506,7 +1780,23 @@ pub(crate) fn finish(
     let lease = bounded(&body["lease"], 128, false)?;
     device.authenticate(db)?;
     let job = outcome_job(db, device, &id, lease)?;
+    let workspace_log = if job.workspace {
+        optional_text(body, "workspace_log", 24 * 1024)?
+    } else {
+        ""
+    };
     if job.terminal {
+        if job.confirm_stop {
+            let tx = write_transaction(db)?;
+            device.authenticate(&tx)?;
+            if outcome_job(&tx, device, &id, lease)?.confirm_stop {
+                tx.execute(
+                    "UPDATE jobs SET confirm_stop=0,workspace_log=?2 WHERE id=?1",
+                    params![id, workspace_log],
+                )?;
+            }
+            tx.commit()?;
+        }
         return Ok(json!({"ok":true}));
     }
     if job.kind == "followup" {
@@ -1548,6 +1838,13 @@ pub(crate) fn finish(
     let tx = write_transaction(db)?;
     device.authenticate(&tx)?;
     let job = outcome_job(&tx, device, &id, lease)?;
+    if job.confirm_stop {
+        // A stop can land while a normal receipt is being prepared.
+        tx.execute(
+            "UPDATE jobs SET confirm_stop=0,workspace_log=?2 WHERE id=?1",
+            params![id, workspace_log],
+        )?;
+    }
     if !job.terminal {
         let status = if error.is_empty() { "done" } else { "error" };
         crate::research::complete(store, &tx, &id, body, error.is_empty())?;
@@ -1559,11 +1856,14 @@ pub(crate) fn finish(
         tx.execute(
             "UPDATE jobs SET status=?1,touched=?2,message=?3,actual_model=?4,provider_request=?5,
             pages=?6,result_sha256=?7,model_requested=?8,failure_code=?9,
-            actual_effort=CASE WHEN effort=?11 AND ?1='done' THEN ?11 ELSE '' END WHERE id=?10",
+            actual_effort=CASE WHEN effort=?11 AND ?1='done' THEN ?11 ELSE '' END,workspace_log=?12 WHERE id=?10",
             params![
-                status, clock, message, model, request, pages, sha, requested, failure, id, effort
+                status, clock, message, model, request, pages, sha, requested, failure, id, effort, workspace_log
             ],
         )?;
+        if error.is_empty() && job.kind == "research" {
+            handoff::advance(&tx, &id, clock)?;
+        }
         if error.is_empty() && job.kind == "chat" {
             dot::followup::schedule(&tx, &id, clock)?;
         }
@@ -1639,6 +1939,18 @@ impl Artifact {
     }
 }
 
+fn extra_image(db: &Connection, job: &str) -> Result<Option<(String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT id,input_sha FROM job_extra_attachments
+         WHERE job=coalesce((SELECT original FROM job_retries WHERE retry=?1),?1) AND image=1
+         ORDER BY position LIMIT 1",
+            [job],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 pub(crate) fn leased_input(
     store: &Store,
     db: &mut Connection,
@@ -1663,8 +1975,17 @@ pub(crate) fn leased_input(
             if file.length > MAX_INPUT as u64 {
                 return Err(Problem::bad("图片原件超出大小限制。"));
             }
-            file.mime = attachments::image_mime(&mut file.blob)?
-                .ok_or_else(|| Problem::forbidden("当前附件不支持作为图片发送。"))?;
+            let mime = attachments::image_mime(&mut file.blob)?;
+            if mime.is_none()
+                && let Some((id, _)) = extra_image(&tx, &source)?
+            {
+                file = attachment(store, &tx, &id)?;
+            }
+            file.mime = match mime {
+                Some(mime) => mime,
+                None => attachments::image_mime(&mut file.blob)?
+                    .ok_or_else(|| Problem::forbidden("当前附件不支持作为图片发送。"))?,
+            };
             file
         }
         _ => return Err(Problem::forbidden("当前任务无权读取模型或科研输入。")),
@@ -1676,7 +1997,8 @@ pub(crate) fn leased_input(
 pub(crate) fn attachment_text(db: &Connection, id: &str) -> Result<String> {
     let id = identifier(id)?;
     db.query_row(
-        "SELECT input_text FROM jobs WHERE id=?1 AND filename IS NOT NULL",
+        "SELECT input_text FROM jobs WHERE id=?1 AND filename IS NOT NULL
+         UNION ALL SELECT input_text FROM job_extra_attachments WHERE id=?1",
         [id],
         |row| row.get(0),
     )
@@ -1689,7 +2011,8 @@ pub(crate) fn attachment(store: &Store, db: &Connection, id: &str) -> Result<Art
     let missing = || Problem::missing("未找到该对话附件。");
     let (kind, filename, sha, legacy) = db
         .query_row(
-            "SELECT kind,filename,input_sha,input FROM jobs WHERE id=?1 AND filename IS NOT NULL",
+            "SELECT kind,filename,input_sha,input FROM jobs WHERE id=?1 AND filename IS NOT NULL
+             UNION ALL SELECT 'chat',filename,input_sha,NULL FROM job_extra_attachments WHERE id=?1",
             [&id],
             |row| {
                 Ok((

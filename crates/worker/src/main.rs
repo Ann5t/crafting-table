@@ -1,4 +1,5 @@
 mod attachment_tool;
+mod device_tool;
 mod followup;
 mod model;
 mod model_http;
@@ -9,15 +10,20 @@ mod photo;
 mod replies;
 mod research;
 mod transport;
+mod workspace;
+#[path = "../../../shared/workspaces.rs"]
+mod workspaces;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     env,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Write},
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
@@ -46,6 +52,8 @@ struct Pairing {
     server: String,
     id: String,
     token: String,
+    #[serde(default)]
+    qa: bool,
 }
 
 struct NodeClient {
@@ -67,10 +75,16 @@ impl NodeClient {
             .as_str()
             .trim_end_matches('/')
             .to_owned();
+        let http = net::client(Duration::from_secs(45), None)?;
+        if pair.qa {
+            let health: Value =
+                net::read_json(http.get(&format!("{server}/api/health")).call()?, 4096)?;
+            ensure!(health["qa"] == true, "验收配对文件需要连接验收中枢。");
+        }
         Ok(Self {
             server,
             pair,
-            http: net::client(Duration::from_secs(45), None)?,
+            http,
             async_http: model_http::client(Duration::from_secs(8), None)?,
             runtime: RuntimeBuilder::new_multi_thread()
                 .worker_threads(1)
@@ -173,46 +187,46 @@ fn save_receipt(dir: &Path, id: Uuid, receipt: &Value) -> Result<()> {
     sync_directory(dir)
 }
 
-fn flush(remote: &NodeClient, dir: &Path) -> Result<()> {
+fn send_receipt(
+    remote: &NodeClient,
+    dir: &Path,
+    path: &Path,
+    id: Uuid,
+    receipt: &Value,
+) -> Result<()> {
+    let has_output = receipt["output"]["bytes"].is_u64();
+    if has_output {
+        transport::stage_output(remote, dir, id, receipt)?;
+    }
+    remote.post("finish", receipt)?;
+    fs::remove_file(path)?;
+    if has_output {
+        transport::remove_output(dir, id)?;
+    }
+    sync_directory(dir)
+}
+
+fn flush(remote: &NodeClient, dir: &Path, running: &HashSet<String>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.extension().is_none_or(|ext| ext != "json") {
+        if path.extension().is_none_or(|ext| ext != "json")
+            || path
+                .file_stem()
+                .and_then(|id| id.to_str())
+                .is_some_and(|id| running.contains(id))
+        {
             continue;
         }
         let receipt: Value = serde_json::from_reader(BufReader::new(File::open(&path)?))
             .context("待回传的回执无法读取")?;
         let id = Uuid::parse_str(receipt["id"].as_str().context("待回传的任务缺少编号")?)?;
-        let has_output = receipt["output"]["bytes"].is_u64();
-        if has_output {
-            transport::stage_output(remote, dir, id, &receipt)?;
-        }
-        remote.post("finish", &receipt)?;
-        fs::remove_file(&path)?;
-        if has_output {
-            transport::remove_output(dir, id)?;
-        }
-        sync_directory(dir)?;
+        send_receipt(remote, dir, &path, id, &receipt)?;
     }
     Ok(())
 }
 
-fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> Result<Duration> {
-    flush(remote, dir)?;
-    let job = remote.post(
-        "claim",
-        &json!({"caps":caps,"managed_connections":true,"streamed_inputs":true,"live_replies":true,
-            "chat_images":true,"conversation_followup":true,"model_effort":true,"literal_chat":true,
-            "attachment_reads":true,"stop_reply":true,
-            "wait_for_job":wait_for_job}),
-    )?;
-    if job.is_null() {
-        // A center without long polling still returns null immediately.
-        return Ok(Duration::from_secs(2));
-    }
-    if job["idle"] == true {
-        return Ok(Duration::ZERO);
-    }
-    let id = Uuid::parse_str(job["id"].as_str().context("任务缺少编号")?)?;
+fn execute(remote: &NodeClient, config: &Path, dir: &Path, id: Uuid, job: &Value) -> Result<()> {
+    let mut tool_log = String::new();
     let lease = job["lease"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -250,14 +264,31 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
                 let image = transport::download_input(remote, dir, identity, &job["image"])
                     .context("原图未能传到执行端，图片仍保存在对话里。")?;
                 let original = image.as_ref().map(|file| file.path());
-                let smaller = original.and_then(|path| photo::for_model(&job, path, dir));
+                let smaller = original.and_then(|path| photo::for_model(job, path, dir));
                 let input = smaller.as_ref().map(|file| file.path()).or(original);
-                model::chat(&job, remote, &reply, input).map(|receipt| (receipt, None))
+                let workspace = job["workspace_id"]
+                    .as_str()
+                    .map(|id| {
+                        workspace::Directories::load(config)
+                            .begin(id, dir, config, job, &|| reply.stopped())
+                    })
+                    .transpose()?;
+                let result = model::chat(
+                    job,
+                    remote,
+                    &reply,
+                    input,
+                    workspace.as_ref().map(|s| &s.tools),
+                );
+                if let Some(session) = workspace {
+                    tool_log = session.log();
+                }
+                result.map(|receipt| (receipt, None))
             })(),
             Some("research") => (|| {
                 let input =
                     transport::download_input(remote, dir, identity, &job["research"]["input"])?;
-                let result = research::run(&job, input.as_ref().map(|file| file.path()))?;
+                let result = research::run(job, input.as_ref().map(|file| file.path()))?;
                 Ok((result.receipt, result.output))
             })(),
             _ => Err(anyhow::anyhow!("节点不支持该任务类型")),
@@ -268,7 +299,7 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
     if let Some(monitor) = monitor {
         monitor.abort();
         if *stop_signal.borrow() {
-            return Ok(Duration::ZERO);
+            return finish(remote, dir, id, lease, json!({"workspace_log":tool_log}));
         }
     }
     let mut receipt = match outcome {
@@ -282,20 +313,157 @@ fn cycle(remote: &NodeClient, dir: &Path, caps: &[&str], wait_for_job: bool) -> 
         }
         Err(error) => json!({"error":error.to_string()}),
     };
-    receipt["id"] = identity["id"].clone();
-    receipt["lease"] = identity["lease"].clone();
-    save_receipt(dir, id, &receipt)?;
-    flush(remote, dir)?;
-    Ok(Duration::ZERO)
+    if !tool_log.is_empty() {
+        receipt["workspace_log"] = json!(tool_log);
+    }
+    finish(remote, dir, id, lease, receipt)
 }
 
-fn capabilities() -> Vec<&'static str> {
-    let mut caps = model::capabilities();
-    caps.extend(research::capabilities());
+fn finish(
+    remote: &NodeClient,
+    dir: &Path,
+    id: Uuid,
+    lease: &str,
+    mut receipt: Value,
+) -> Result<()> {
+    receipt["id"] = json!(id.to_string());
+    receipt["lease"] = json!(lease);
+    save_receipt(dir, id, &receipt)?;
+    send_receipt(remote, dir, &dir.join(format!("{id}.json")), id, &receipt)
+}
+
+fn work(remote: &NodeClient, config: &Path, dir: &Path, once: bool) -> Result<()> {
+    const CAPABILITY_REFRESH: Duration = Duration::from_secs(15);
+    let request_parallel = !once && remote.pair.id == "center";
+    let workspace_write = request_parallel && research::codex_writes_workspace();
+    thread::scope(|scope| {
+        let (finished, completed) = mpsc::channel::<(String, Result<()>)>();
+        let mut running = HashSet::new();
+        let mut parallel = false;
+        let mut delay = Duration::ZERO;
+        let (mut caps, mut capability_report) = capabilities(remote.pair.qa);
+        let mut directories = workspace::Directories::load(config);
+        let mut refresh = Instant::now() + CAPABILITY_REFRESH;
+        let mut previous = String::new();
+        loop {
+            let first = if !parallel && !running.is_empty() {
+                Some(completed.recv().context("中枢任务接收中断")?)
+            } else if delay.is_zero() {
+                None
+            } else {
+                completed.recv_timeout(delay).ok()
+            };
+            for (id, outcome) in first.into_iter().chain(completed.try_iter()) {
+                running.remove(&id);
+                if let Err(error) = outcome {
+                    eprintln!("任务回传暂未完成：{error}");
+                }
+            }
+            if Instant::now() >= refresh {
+                (caps, capability_report) = capabilities(remote.pair.qa);
+                directories = workspace::Directories::load(config);
+                refresh = Instant::now() + CAPABILITY_REFRESH;
+            }
+            let tick: Result<Duration> = (|| {
+                // Active tasks post their own result, so this only retries abandoned receipts.
+                flush(remote, dir, &running)?;
+                let mut request = json!({"caps":caps,"capability_report":capability_report,
+                    "managed_connections":true,"streamed_inputs":true,
+                    "live_replies":true,"chat_images":true,"conversation_followup":true,"model_effort":true,
+                    "literal_chat":true,"attachment_reads":true,"stop_reply":true,"wait_for_job":!once,
+                    "workspaces":directories.capabilities(),(workspaces::WINDOWS_TERMINAL):cfg!(windows)});
+                if request_parallel {
+                    request["parallel_chat"] = Value::Bool(true);
+                    request["workspace_write"] = json!(workspace_write);
+                }
+                let job = remote.post("claim", &request)?;
+                if job.is_null() {
+                    return Ok(Duration::from_secs(2));
+                }
+                if job["idle"] == true {
+                    return Ok(Duration::ZERO);
+                }
+                let id = Uuid::parse_str(job["id"].as_str().context("任务缺少编号")?)?;
+                parallel = request_parallel && job["parallel_chat"] == true;
+                if !parallel {
+                    execute(remote, config, dir, id, &job)?;
+                    return Ok(Duration::ZERO);
+                }
+                let reservation = id.to_string();
+                let completed_id = reservation.clone();
+                let lease = job["lease"].as_str().context("任务缺少租约")?.to_owned();
+                let finished = finished.clone();
+                match thread::Builder::new().spawn_scoped(scope, move || {
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                        execute(remote, config, dir, id, &job)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("执行任务线程异常退出")));
+                    let _ = finished.send((completed_id, result));
+                }) {
+                    Ok(_) => {
+                        running.insert(reservation);
+                    }
+                    Err(error) => {
+                        finish(
+                            remote,
+                            dir,
+                            id,
+                            &lease,
+                            json!({"error":format!("中枢无法启动执行线程：{error}")}),
+                        )?;
+                    }
+                }
+                Ok(Duration::ZERO)
+            })();
+            if once {
+                return tick.map(|_| ());
+            }
+            delay = match tick {
+                Ok(wait) => {
+                    previous.clear();
+                    wait
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if message != previous {
+                        eprintln!("回传或领取暂未完成：{message}");
+                        previous = message;
+                    }
+                    Duration::from_secs(4)
+                }
+            };
+        }
+    })
+}
+
+fn capabilities(qa: bool) -> (Vec<&'static str>, Value) {
+    let mut observations = research::observe_capabilities();
     if pdf::available() {
-        caps.push("pdf");
+        observations.push(research::CapabilityObservation::new(
+            "pdf",
+            true,
+            "已核对 PDF 转图组件",
+        ));
     }
-    caps
+    let mut caps = model::capabilities(qa);
+    caps.extend(observations.iter().map(|entry| entry.id));
+    let node = research::node_info();
+    let hardware_model: String = node["hardware_model"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(128)
+        .collect();
+    let report = json!({
+        "probe":Uuid::new_v4().to_string(),
+        "platform":env::consts::OS,
+        "architecture":env::consts::ARCH,
+        "hardware_model":hardware_model,
+        "cpu_threads":thread::available_parallelism().map_or(0, |count| count.get()),
+        "capabilities":observations,
+    });
+    (caps, report)
 }
 
 const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
@@ -304,6 +472,7 @@ const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
     crafting-table-worker codex-status\n\
     crafting-table-worker codex-login [--device-auth]\n\
     crafting-table-worker codex-bind <工作目录> <会话编号>\n\
+    crafting-table-worker workspace-add <配对文件> <名称> <绝对目录>\n\
     crafting-table-worker nexus-devices <Nexus 中心地址>\n\
     crafting-table-worker --version";
 
@@ -311,8 +480,17 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     match args.as_slice() {
         [op, ticket] if op == "attachment-mcp" => return attachment_tool::serve(Path::new(ticket)),
+        [op, pair, name, root] if op == "workspace-add" => {
+            workspace::register(
+                Path::new(pair),
+                name.to_str().context("名称须为文本")?,
+                Path::new(root),
+            )?;
+            println!("已登记工作目录。");
+            return Ok(());
+        }
         [op] if op == "--capabilities" => {
-            println!("{}", serde_json::to_string(&capabilities())?);
+            println!("{}", serde_json::to_string(&capabilities(false).0)?);
             return Ok(());
         }
         [op, url] if op == "nexus-devices" => {
@@ -349,44 +527,16 @@ fn main() -> Result<()> {
         [path] | [path, _] if args.len() == 1 || once => Path::new(path),
         _ => bail!("{USAGE}"),
     };
-    let remote = Arc::new(NodeClient::connect(config)?);
-    let (dir, _lock) = private_spool(config)?;
-    if !once && remote.pair.id == "center" {
+    let config = config.canonicalize().context("无法读取配对文件")?;
+    let remote = Arc::new(NodeClient::connect(&config)?);
+    let (dir, _lock) = private_spool(&config)?;
+    if !once && !remote.pair.qa && remote.pair.id == "center" {
         let remote = remote.clone();
         thread::Builder::new()
             .name("crafting-table-cloud-codex".into())
             .spawn(move || research::cloud_codex(&remote))?;
     }
-    const CAPABILITY_REFRESH: Duration = Duration::from_secs(15);
-    let mut caps = capabilities();
-    let mut refresh = Instant::now() + CAPABILITY_REFRESH;
-    let mut previous = String::new();
-    loop {
-        if Instant::now() >= refresh {
-            caps = capabilities();
-            refresh = Instant::now() + CAPABILITY_REFRESH;
-        }
-        let tick = cycle(&remote, &dir, &caps, !once);
-        if once {
-            tick?;
-            return Ok(());
-        }
-        let wait = match tick {
-            Ok(wait) => {
-                previous.clear();
-                wait
-            }
-            Err(error) => {
-                let message = error.to_string();
-                if message != previous {
-                    eprintln!("回传或领取暂未完成：{message}");
-                    previous = message;
-                }
-                Duration::from_secs(4)
-            }
-        };
-        thread::sleep(wait);
-    }
+    work(&remote, &config, &dir, once)
 }
 
 #[cfg(test)]

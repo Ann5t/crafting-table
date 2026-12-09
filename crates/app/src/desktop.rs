@@ -3,7 +3,19 @@ use std::io::Write;
 use zeroize::Zeroizing;
 
 /// Native desktop file picker and per-user credential storage.
-pub struct DesktopPlatform;
+#[derive(Default)]
+pub struct DesktopPlatform {
+    qa: bool,
+}
+
+impl DesktopPlatform {
+    pub const fn new(qa: bool) -> Self {
+        Self { qa }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use windows::data_dir;
 
 #[cfg(windows)]
 mod windows {
@@ -22,22 +34,31 @@ mod windows {
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
     use windows_sys::Win32::UI::Controls::Dialogs::{
-        CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_DONTADDTORECENT,
-        OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
-        OPENFILENAMEW,
+        CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT,
+        OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     use zeroize::Zeroize;
 
     impl Platform for DesktopPlatform {
+        fn is_qa(&self) -> bool {
+            self.qa
+        }
+
         fn notify_assistant(&self, update: &str) {
-            crate::notifications::show(update);
+            if !self.qa {
+                crate::notifications::show(update);
+            }
         }
 
         fn supports_local_codex(&self) -> bool {
-            true
+            !self.qa
         }
 
         fn local_codex_status(&self, login: bool) -> Result<String, String> {
+            if self.qa {
+                return Err("验收模式使用测试模型连接。".to_owned());
+            }
             let worker = std::env::current_exe()
                 .map_err(|_| "无法定位本机工作台执行端。")?
                 .with_file_name("crafting-table-worker.exe");
@@ -88,17 +109,19 @@ mod windows {
         }
 
         fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
-            let base = local_app_data()?;
             let filename = format!("{}.dpapi", record.name());
-            let current = base.join("Crafting Table").join(&filename);
-            let previous = base.join("Antou").join(filename);
+            let current = data_dir(self.qa)?.join(&filename);
+            if self.qa {
+                return read_record(&current)?
+                    .map(|mut bytes| protect(&mut bytes, false))
+                    .transpose();
+            }
+            let previous = local_app_data()?.join("Antou").join(filename);
             load_protected_record(&current, &previous)
         }
 
         fn store_local(&self, record: LocalRecord, payload: &[u8]) -> Result<(), String> {
-            let path = local_app_data()?
-                .join("Crafting Table")
-                .join(format!("{}.dpapi", record.name()));
+            let path = data_dir(self.qa)?.join(format!("{}.dpapi", record.name()));
             let mut plain = Zeroizing::new(payload.to_vec());
             let protected = protect(&mut plain, true)?;
             stage_record(&path, &protected)?
@@ -108,32 +131,29 @@ mod windows {
         }
 
         fn image_outbox(&self) -> Option<PathBuf> {
-            Some(
-                local_app_data()
-                    .ok()?
-                    .join("Crafting Table")
-                    .join("image-uploads"),
-            )
+            Some(data_dir(self.qa).ok()?.join("image-uploads"))
         }
 
-        fn pick_input(&self) -> Result<Option<InputFile>, String> {
-            let Some(path) = dialog(None)? else {
-                return Ok(None);
-            };
-            let name = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .ok_or("文件名无法读取。")?
-                .to_owned();
-            let read = File::open(path).map_err(|_| "无法打开选中的文件。")?;
-            Ok(Some(InputFile {
-                name,
-                read: Box::new(read),
-            }))
+        fn pick_inputs(&self, multiple: bool) -> Result<Vec<InputFile>, String> {
+            dialog(None, multiple)?
+                .into_iter()
+                .map(|path| {
+                    let name = path
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .ok_or("文件名无法读取。")?
+                        .to_owned();
+                    let read = File::open(path).map_err(|_| "无法打开选中的文件。")?;
+                    Ok(InputFile {
+                        name,
+                        read: Box::new(read),
+                    })
+                })
+                .collect()
         }
 
         fn pick_output(&self, name: &str) -> Result<Option<Box<dyn Write + Send>>, String> {
-            let Some(path) = dialog(Some(name))? else {
+            let Some(path) = dialog(Some(name), false)?.pop() else {
                 return Ok(None);
             };
             let parent = path.parent().ok_or("无法读取保存位置。")?;
@@ -143,6 +163,14 @@ mod windows {
                 temp: Some(temp),
             })))
         }
+    }
+
+    pub(crate) fn data_dir(qa: bool) -> Result<PathBuf, String> {
+        Ok(local_app_data()?.join(if qa {
+            "Crafting Table QA"
+        } else {
+            "Crafting Table"
+        }))
     }
 
     fn local_app_data() -> Result<PathBuf, String> {
@@ -237,7 +265,7 @@ mod windows {
         }
     }
 
-    fn dialog(save_as: Option<&str>) -> Result<Option<PathBuf>, String> {
+    fn dialog(save_as: Option<&str>, multiple: bool) -> Result<Vec<PathBuf>, String> {
         let mut selected = vec![0_u16; 32768];
         let filter: Vec<u16> = "全部文件\0*.*\0\0".encode_utf16().collect();
         let mut flags = OFN_EXPLORER | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST;
@@ -252,6 +280,9 @@ mod windows {
             }
             None => {
                 flags |= OFN_FILEMUSTEXIST;
+                if multiple {
+                    flags |= OFN_ALLOWMULTISELECT;
+                }
                 "选择文件\0"
             }
         };
@@ -276,16 +307,34 @@ mod windows {
         if result == 0 {
             // Win32 distinguishes user cancellation from a dialog error via this thread-local value.
             return if unsafe { CommDlgExtendedError() } == 0 {
-                Ok(None)
+                Ok(Vec::new())
             } else {
                 Err("Windows 文件选择器未能打开。".to_owned())
             };
         }
-        let end = selected
-            .iter()
-            .position(|&code| code == 0)
-            .ok_or("所选文件路径过长。")?;
-        Ok(Some(PathBuf::from(OsString::from_wide(&selected[..end]))))
+        selected_paths(&selected)
+    }
+
+    fn selected_paths(buffer: &[u16]) -> Result<Vec<PathBuf>, String> {
+        let mut parts = buffer
+            .split(|&code| code == 0)
+            .take_while(|part| !part.is_empty());
+        let first = parts.next().ok_or("未收到所选路径。")?;
+        let prefix = PathBuf::from(OsString::from_wide(first));
+        let mut files = Vec::new();
+        for name in parts {
+            if files.len() == crate::MAX_IMPORTED_FILES {
+                return Err(format!(
+                    "一次最多选择 {} 个文件。",
+                    crate::MAX_IMPORTED_FILES
+                ));
+            }
+            files.push(prefix.join(OsString::from_wide(name)));
+        }
+        if files.is_empty() {
+            files.push(prefix);
+        }
+        Ok(files)
     }
 
     fn safe_suggested_name(name: &str) -> String {
@@ -332,6 +381,23 @@ mod windows {
         use super::*;
 
         #[test]
+        fn native_picker_retains_multiple_unicode_paths_in_order() {
+            let paths: Vec<_> = "C:\\资料\0甲.pdf\0乙.txt\0\0".encode_utf16().collect();
+            assert_eq!(
+                selected_paths(&paths).unwrap(),
+                [
+                    PathBuf::from("C:\\资料\\甲.pdf"),
+                    PathBuf::from("C:\\资料\\乙.txt")
+                ]
+            );
+            let single: Vec<_> = "C:\\资料\\甲.pdf\0\0".encode_utf16().collect();
+            assert_eq!(
+                selected_paths(&single).unwrap(),
+                [PathBuf::from("C:\\资料\\甲.pdf")]
+            );
+        }
+
+        #[test]
         fn protected_record_migration_preserves_source_and_prefers_current_data() {
             let temp = tempfile::tempdir().unwrap();
             let previous = temp.path().join("previous.dpapi");
@@ -357,6 +423,10 @@ mod windows {
 
 #[cfg(not(windows))]
 impl Platform for DesktopPlatform {
+    fn is_qa(&self) -> bool {
+        self.qa
+    }
+
     fn load_local(&self, _: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
         Ok(None)
     }
@@ -365,7 +435,7 @@ impl Platform for DesktopPlatform {
         Err("此平台仅在本次运行期间保留本机数据。".to_owned())
     }
 
-    fn pick_input(&self) -> Result<Option<InputFile>, String> {
+    fn pick_inputs(&self, _: bool) -> Result<Vec<InputFile>, String> {
         Err("此平台的文件选择暂未接入。".to_owned())
     }
 

@@ -56,6 +56,10 @@ def api(url, path, token=None, payload=None, raw=False):
         return result if raw else json.loads(result)
 
 
+def png_dimensions(data):
+    return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
 def preview(url, path, owner, longest_edge, pages):
     with HTTP.open(Request(url + path, headers={"Authorization": "Bearer " + owner}), timeout=20) as response:
         assert response.headers["Content-Type"] == "image/png"
@@ -63,7 +67,7 @@ def preview(url, path, owner, longest_edge, pages):
         assert response.headers["Cache-Control"] == "no-store"
         image = response.read()
     assert image[:8] == bytes.fromhex("89504e470d0a1a0a")
-    assert max(int.from_bytes(image[16:20], "big"), int.from_bytes(image[20:24], "big")) == longest_edge
+    assert max(png_dimensions(image)) == longest_edge
     return image
 
 
@@ -89,9 +93,14 @@ def verify_material_previews(url, owner, project, pdf, first, second):
     # Page navigation and download from a previously opened version stay pinned after replacement.
     assert preview(url, original + "/preview/1", owner, 1600, 2) == first
     assert preview(url, original + "/preview/2", owner, 1600, 2) == second
+    thumb = preview(url, original + "/preview/2?thumbnail=true", owner, 320, 2)
+    assert len(thumb) < len(second)
+    w1, h1 = png_dimensions(thumb)
+    w2, h2 = png_dimensions(second)
+    assert abs(w1 * h2 - w2 * h1) <= max(w2, h2)
     assert api(url, original, owner, raw=True) == pdf
     assert api(url, f"{materials}/{pdf_id}/versions/2", owner, raw=True) == swapped
-    assert "material_preview" in api(url, "/api/state", owner)["features"]
+    assert {"material_preview", "progressive_pdf_preview"} <= set(api(url, "/api/state", owner)["features"])
 
     def word(text):
         document = io.BytesIO()
@@ -192,6 +201,75 @@ class ModelFixture(BaseHTTPRequestHandler):
             if prompt == "验证模型拒收图片":
                 self.json_response(400, {"error": {"param": "image_url", "code": "unsupported_content"}})
                 return
+        tool_result = body["messages"][-1].get("tool_call_id")
+        if prompt == "看看这个项目之前做过什么" or tool_result == "history-list":
+            offered = {item["function"]["name"] for item in body["tools"]}
+            assert "project_conversations" in offered and "find_materials" in offered
+            if tool_result is None:
+                calls = [("history-list", {"query": "实验码 B613"})]
+            else:
+                visible = json.loads(prompt)["conversations"]
+                assert {entry["conversation"]: entry["archived"] for entry in visible} == self.server.project_chats
+                archived = next(entry["conversation"] for entry in visible if entry["archived"])
+                calls = [("history-read", {"conversation": archived}),
+                         ("history-adopted", {"conversation": self.server.adopted_chat}),
+                         ("history-moved-from-project", {"conversation": self.server.moved_chat}),
+                         ("history-denied", {"conversation": self.server.external_chat})]
+            self.json_response(200, {"model": body["model"], "choices": [{"message": {
+                "role": "assistant", "tool_calls": [{
+                    "id": id, "type": "function", "function": {
+                        "name": "project_conversations", "arguments": json.dumps(args, ensure_ascii=False),
+                    },
+                } for id, args in calls],
+            }}]})
+            return
+        if tool_result == "history-denied":
+            assert json.loads(prompt)["error"]
+            history = next(message for message in body["messages"] if message.get("tool_call_id") == "history-read")
+            record = json.loads(history["content"])
+            assert record["archived"] and "已归档的测量" in record["turns"][0]["prompt"]
+            adopted = next(message for message in body["messages"] if message.get("tool_call_id") == "history-adopted")
+            assert "归入项目以前" in json.loads(adopted["content"])["turns"][0]["prompt"]
+            moved = next(message for message in body["messages"] if message.get("tool_call_id") == "history-moved-from-project")
+            assert not json.loads(moved["content"])["turns"]
+            self.json_response(200, {"id": "project-history-receipt", "model": body["model"], "choices": [
+                {"message": {"role": "assistant", "content": "已读取同项目归档和普通对话。"}},
+            ]})
+            return
+        if prompt == "继续已经归入项目的对话":
+            previous = [item["content"] for item in body["messages"][:-1] if item["role"] == "user"]
+            assert "实验码 B613 归入项目以前" in previous
+        if prompt == "核对独立新对话的范围":
+            assert all(tool["function"]["name"] != "project_conversations" for tool in body["tools"])
+        device_request = "你能访问当前设备吗？用命令行之类的确认当前是什么设备。"
+        if prompt in (device_request, "验证设备工具只读取当前执行端"):
+            names = {tool["function"]["name"] for tool in body["tools"]}
+            assert names == {"get_device_info"}
+            arguments = {} if prompt == device_request else {"device_id": "center", "command": "uname -a"}
+            self.json_response(200, {"model": body["model"], "choices": [{"message": {
+                "role": "assistant", "tool_calls": [{"id": "fixture-device", "type": "function",
+                    "function": {"name": "get_device_info", "arguments": json.dumps(arguments)}}],
+            }}]})
+            return
+        if body["messages"][-1].get("tool_call_id") == "fixture-device":
+            report = json.loads(prompt)
+            if "error" in report:
+                assert set(report) == {"error"}
+                answer = report["error"]
+            else:
+                assert report["device_id"] == "rpi4b"
+                assert report["os"] == ("windows" if os.name == "nt" else "linux")
+                assert report["arch"]
+                answer = f"已通过设备工具核对 {report['device_id']}，系统 {report['os']}，架构 {report['arch']}。"
+            self.json_response(200, {"id": "device-tool-receipt", "model": body["model"], "choices": [
+                {"message": {"role": "assistant", "content": answer}},
+            ]})
+            return
+        if prompt == "验证设备工具兼容":
+            if "tools" in body:
+                self.json_response(400, {"error": {"code": "tools_not_supported"}})
+                return
+            assert all("get_device_info" not in str(message["content"]) for message in body["messages"])
         if is_evidence_review(body):
             assert "tools" not in body and not body["stream"]
             review = json.loads(prompt)
@@ -206,7 +284,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if body["messages"][-1]["role"] == "user" and "验证 Dot 读取资料 " in prompt:
             material_id = prompt.rsplit("验证 Dot 读取资料 ", 1)[1]
-            assert {tool["function"]["name"] for tool in body["tools"]} == {"find_materials", "read_material"}
+            assert {tool["function"]["name"] for tool in body["tools"]} == {"find_materials", "read_material", "get_device_info"}
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "dot-project-read", "type": "function",
                 "function": {"name": "read_material", "arguments": json.dumps({"id": material_id})},
@@ -214,7 +292,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if prompt == "从附件读取校验标记":
             file, = json.loads(body["messages"][0]["content"].splitlines()[-1])
-            assert {tool["function"]["name"] for tool in body["tools"]} == {"read_attachment"}
+            assert {tool["function"]["name"] for tool in body["tools"]} == {"read_attachment", "get_device_info"}
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "chat-attachment-read", "type": "function",
                 "function": {"name": "read_attachment", "arguments": json.dumps({"id": file["id"]})},
@@ -222,7 +300,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if body["messages"][-1]["role"] == "user" and prompt.startswith("验证生成 Markdown 初稿"):
             assert {tool["function"]["name"] for tool in body["tools"]} == {
-                "find_materials", "read_material", "read_attachment", "save_note",
+                "find_materials", "read_material", "read_attachment", "save_note", "get_device_info", "project_conversations",
             }
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "first-markdown-draft", "type": "function",
@@ -252,6 +330,21 @@ class ModelFixture(BaseHTTPRequestHandler):
             assert self.server.release_stream.wait(12)
             self.sse({"id": "stream-1", "model": body["model"], "choices": [
                 {"index": 0, "delta": {"content": "和第二段"}, "finish_reason": "stop"},
+            ]})
+            return
+        if isinstance(prompt, str) and prompt.startswith("中枢并行验收 "):
+            assert body["stream"] is True
+            number = prompt.rsplit(" ", 1)[1]
+            request_id = f"parallel-{number}"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.sse({"id": request_id, "model": body["model"], "choices": [
+                {"index": 0, "delta": {"content": f"对话 {number} 已开始"}},
+            ]})
+            assert self.server.release_parallel.wait(12)
+            self.sse({"id": request_id, "model": body["model"], "choices": [
+                {"index": 0, "delta": {"content": "并已完成"}, "finish_reason": "stop"},
             ]})
             return
         if prompt == "验证完整回复":
@@ -305,6 +398,7 @@ def verify_live_replies(url, owner, fixture, worker_config, provider="deepseek")
     fixture.release_more_reasoning = threading.Event()
     fixture.release_reasoning = threading.Event()
     fixture.release_stream = threading.Event()
+    fixture.release_parallel = threading.Event()
     cursor = updates()["cursor"]
 
     def next_change():
@@ -344,10 +438,27 @@ def verify_live_replies(url, owner, fixture, worker_config, provider="deepseek")
             assert error.code == 403
         else:
             raise AssertionError("a device without the live task lease published text")
+
+        parallel = []
+        for number in range(2, 6):
+            other_id = submit(f"中枢并行验收 {number}")
+            assert next_change() == [{"id": other_id, "offset": None, "text": f"对话 {number} 已开始"}]
+            parallel.append((number, other_id))
+        active = {row["id"]: row for row in api(url, "/api/state", owner)["jobs"]}
+        assert all(active[id]["status"] == "running" and active[id]["target"] == "center"
+                   for id in [streaming, *(id for _, id in parallel)])
+        fixture.release_parallel.set()
+        for number, other_id in parallel:
+            other = until(lambda: (value if (value := job(other_id)) and value["status"] == "done" else None))
+            assert other["message"] == f"对话 {number} 已开始并已完成"
+            assert other["request_node"] == "center"
+        assert job(streaming)["status"] == "running"
+        print("PASS five conversations streamed concurrently through one center executor")
     finally:
         fixture.release_more_reasoning.set()
         fixture.release_reasoning.set()
         fixture.release_stream.set()
+        fixture.release_parallel.set()
     finished = until(lambda: (value if (value := job(streaming)) and value["status"] == "done" else None))
     assert finished["message"] == "第一段和第二段"
     assert finished["provider_request"] == "stream-1"
@@ -409,7 +520,11 @@ def verify_compatible_api(url, owner, fixture, worker_config, project, run_job):
                      "prompt": "兼容 API 项目聊天", "project": project})
     assert reply["actual_model"] == "fixture/chat" and reply["credential_source"] == "managed"
     assert fixture.requests[-1]["messages"][-1]["content"] == "兼容 API 项目聊天"
-    assert "tools" not in fixture.requests[-1]
+    assert [tool["function"]["name"] for tool in fixture.requests[-1]["tools"]] == ["get_device_info"]
+    before = len(fixture.requests)
+    run_job({"id": str(uuid4()), "kind": "chat", "prompt": "验证设备工具兼容",
+             "provider": "custom", "target": "center"})
+    assert ["tools" in request for request in fixture.requests[before:]] == [True, False]
     verify_live_replies(url, owner, fixture, worker_config, provider="custom")
     delete = Request(url + path, method="DELETE", headers={"Authorization": "Bearer " + owner})
     with HTTP.open(delete, timeout=10) as response:
@@ -417,6 +532,33 @@ def verify_compatible_api(url, owner, fixture, worker_config, project, run_job):
     assert "custom" not in caps("center")
     assert "custom" not in state()["connections"]
     print("PASS compatible API settings, model list, scoped credentials, chat, streaming and disconnect")
+
+
+def verify_project_conversation_tools(url, owner, fixture, project, other_project, run_job):
+    def chat(prompt, scope=None):
+        data = {"id": str(uuid4()), "kind": "chat", "prompt": prompt, "target": "center", "provider": "deepseek"}
+        return run_job({**data, "project": scope}) if scope else run_job(data)
+
+    active = chat("实验码 B613 普通测量", project)
+    archived = chat("实验码 B613 已归档的测量", project)
+    external = chat("实验码 B613 外项目记录", other_project)
+    moved = chat("实验码 B613 曾位于外项目", other_project)
+    adopted = chat("实验码 B613 归入项目以前")
+    chat("实验码 B613 独立记录")
+    api(url, f"/api/conversations/{archived['conversation']}/archive", owner, {"archived": True})
+    for item in (moved, adopted):
+        api(url, f"/api/conversations/{item['conversation']}/project", owner, {"project": project})
+    fixture.project_chats = {active["conversation"]: False, archived["conversation"]: True, adopted["conversation"]: False}
+    fixture.external_chat = external["conversation"]
+    fixture.adopted_chat = adopted["conversation"]
+    fixture.moved_chat = moved["conversation"]
+    reviewed = chat("看看这个项目之前做过什么", project)
+    assert reviewed["provider_request"] == "project-history-receipt" and "已读取" in reviewed["message"], reviewed
+    resumed = run_job({"id": str(uuid4()), "kind": "chat", "prompt": "继续已经归入项目的对话",
+                       "target": "center", "provider": "deepseek", "conversation": fixture.adopted_chat})
+    assert resumed["status"] == "done", resumed
+    chat("核对独立新对话的范围")
+    print("PASS project chat reads active, archived and adopted independent conversations with the scoped tool")
 
 
 def verify_dot(url, owner, fixture, project, other_project, run_job, restart):
@@ -707,6 +849,32 @@ def main():
             assert fixture.requests[-1]["messages"][-1]["content"].startswith(prompt)
             assert len(fixture.requests) == model_calls + 4
             print("PASS attachment device directions, with zero model calls for conversions and rejected routes")
+
+            device_query = {"kind": "chat", "target": "rpi4b", "provider": "deepseek"}
+            device_result = run_job({**device_query, "id": str(uuid4()),
+                                    "prompt": "你能访问当前设备吗？用命令行之类的确认当前是什么设备。"})
+            assert device_result["request_node"] == "rpi4b"
+            assert device_result["provider_request"] == "device-tool-receipt"
+            assert "通过设备工具核对 rpi4b" in device_result["message"]
+            unauthorized = run_job({**device_query, "id": str(uuid4()), "prompt": "验证设备工具只读取当前执行端"})
+            assert "仅接受空参数" in unauthorized["message"]
+
+            ticket = root / "device-only-tool.json"
+            ticket.write_text(json.dumps({"id":"rpi4b", "device":True, "attachments":False}))
+            rpc = [
+                {"id":1, "method":"tools/list"},
+                {"id":2, "method":"tools/call", "params":{"name":"get_device_info", "arguments":{}}},
+                {"id":3, "method":"tools/call", "params":{"name":"read_attachment", "arguments":{}}},
+            ]
+            bridge = subprocess.run([worker_bin, "attachment-mcp", str(ticket)],
+                                    input="".join(json.dumps({"jsonrpc":"2.0", **value}) + "\n" for value in rpc),
+                                    text=True, encoding="utf-8", capture_output=True,
+                                    timeout=15, check=True, creationflags=HIDDEN)
+            catalog, observed, denied = [json.loads(line)["result"] for line in bridge.stdout.splitlines()]
+            assert [tool["name"] for tool in catalog["tools"]] == ["get_device_info"]
+            assert json.loads(observed["content"][0]["text"])["device_id"] == "rpi4b"
+            assert denied["isError"] is True
+            print("PASS independent chat calls the selected execution device and the device-only Codex MCP bridge")
             archive_path = "/api/artifacts/" + result["id"] + "/pages.zip"
             archive = api(url, archive_path, owner, raw=True)
             with ZipFile(io.BytesIO(archive)) as z:
@@ -886,6 +1054,8 @@ def main():
             assert source["excerpt"] == excerpt and source["conversation"] == chat["conversation"]
             assert excerpt in json.dumps(fixture.requests[-1], ensure_ascii=False)
             print("PASS on-demand chat attachment reads, authorized original download, and archived cross-project reference")
+
+            verify_project_conversation_tools(url, owner, fixture, project, other_project, run_job)
 
             def restart_dot_center():
                 stop(hub)

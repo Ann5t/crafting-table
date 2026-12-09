@@ -17,11 +17,20 @@ use crate::{
 pub(crate) fn manifest(db: &Connection, job: &str) -> Result<Vec<Value>> {
     let mut files = select(
         db,
-        "SELECT source.id,source.filename,p.preview_sha IS NOT NULL
-         FROM jobs current JOIN jobs source ON source.conversation=current.conversation
-         LEFT JOIN job_image_previews p ON p.job=source.id
-         WHERE current.id=?1 AND source.filename IS NOT NULL AND source.created<=current.created
-         ORDER BY source.id=current.id DESC,source.created DESC,source.id LIMIT 8",
+        "WITH history AS (
+            SELECT source.id,source.filename,source.created FROM jobs current
+            JOIN jobs source ON source.conversation=current.conversation
+            WHERE current.id=?1 AND source.created<=current.created AND source.filename IS NOT NULL
+         ), files AS (
+            SELECT h.id,h.filename,p.preview_sha IS NOT NULL AS preview,h.id AS job,h.created,0 AS position
+            FROM history h LEFT JOIN job_image_previews p ON p.job=h.id
+            UNION ALL
+            SELECT a.id,a.filename,0,h.id,h.created,a.position FROM history h
+            JOIN job_extra_attachments a ON a.job=h.id
+         )
+         SELECT id,filename,preview FROM files
+         ORDER BY (job=?1 OR job=(SELECT original FROM job_retries WHERE retry=?1)) DESC,
+                  created DESC,job,position LIMIT 24",
         &[&job],
         |row| {
             Ok(json!({
@@ -47,6 +56,9 @@ fn open(store: &Store, db: &Connection, task: &LiveJob, id: &str) -> Result<Arti
     let attached = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs current JOIN jobs source ON source.conversation=current.conversation
           WHERE current.id=?1 AND source.id=?2 AND source.created<=current.created AND source.filename IS NOT NULL)
+         OR EXISTS(SELECT 1 FROM jobs current JOIN jobs source ON source.conversation=current.conversation
+          JOIN job_extra_attachments file ON file.job=source.id
+          WHERE current.id=?1 AND file.id=?2 AND source.created<=current.created)
          OR EXISTS(SELECT 1 FROM job_references WHERE job=?1 AND json_extract(snapshot,'$.kind')='chat'
           AND json_extract(snapshot,'$.id')=?2)",
         params![task.id, id],

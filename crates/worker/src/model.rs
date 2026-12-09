@@ -1,7 +1,9 @@
 #[path = "model_stream.rs"]
 mod stream;
 
-use crate::{NodeClient, attachment_tool, followup, model_http, net, replies::Reply, setting};
+use crate::{
+    NodeClient, attachment_tool, device_tool, followup, model_http, net, replies::Reply, setting,
+};
 use anyhow::{Context, Result, ensure};
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
 use serde::Deserialize;
@@ -25,7 +27,7 @@ const PROVIDERS: [(&str, &str, &str, &str); 2] = [
     ),
 ];
 
-pub fn capabilities() -> Vec<&'static str> {
+pub fn capabilities(qa: bool) -> Vec<&'static str> {
     let mut capabilities: Vec<&'static str> = PROVIDERS
         .iter()
         .filter_map(|&(name, key, _, _)| {
@@ -33,7 +35,7 @@ pub fn capabilities() -> Vec<&'static str> {
         })
         .collect();
     capabilities.push("compatible_api");
-    if crate::research::codex_available() {
+    if !qa && crate::research::codex_available() {
         capabilities.push("codex");
     }
     capabilities
@@ -97,10 +99,11 @@ pub fn chat(
     remote: &NodeClient,
     reply: &Reply,
     image: Option<&Path>,
+    workspace: Option<&crate::workspace::Tools>,
 ) -> Result<Value> {
     let provider = job["provider"].as_str().context("缺少模型连接")?;
     if provider == "codex" {
-        return crate::research::codex_chat(job, remote, reply, image);
+        return crate::research::codex_chat(job, remote, reply, image, workspace);
     }
     let native = PROVIDERS.iter().copied().find(|entry| entry.0 == provider);
     let mut receipt = Receipt::default();
@@ -177,7 +180,7 @@ pub fn chat(
     } else {
         job["prompt"].clone()
     };
-    match conversation(job, remote, &api, &mut receipt, reply, content) {
+    match conversation(job, remote, &api, &mut receipt, reply, content, workspace) {
         Ok(answer) => {
             let mut result = receipt.success(&answer);
             if let Some(effort) = job["effort"].as_str() {
@@ -326,12 +329,12 @@ impl ChatApi<'_> {
             }
             let status = reply.response.status().as_u16();
             if !(200..300).contains(&status) {
-                // Resubmit only when the provider rejected streaming before producing output.
-                if request["stream"] == true
-                    && matches!(status, 400 | 422 | 501)
-                    && reply.json(8192).is_ok_and(|body| stream_unsupported(&body))
+                // Retry only after an explicit feature rejection, before text or a tool result.
+                if matches!(status, 400 | 422 | 501)
+                    && reply
+                        .json(8192)
+                        .is_ok_and(|body| retry_unsupported(request, &body))
                 {
-                    request["stream"] = Value::Bool(false);
                     continue;
                 }
                 if matches!(status, 400 | 413 | 415 | 422)
@@ -363,11 +366,7 @@ impl ChatApi<'_> {
                 let body = reply
                     .json(4 * 1024 * 1024)
                     .map_err(|_| Failure::response("模型服务返回了无效的 JSON 响应。"))?;
-                if request["stream"] == true
-                    && body["choices"].is_null()
-                    && stream_unsupported(&body)
-                {
-                    request["stream"] = Value::Bool(false);
+                if body["choices"].is_null() && retry_unsupported(request, &body) {
                     continue;
                 }
                 body
@@ -385,6 +384,50 @@ impl ChatApi<'_> {
             return Ok(body);
         }
     }
+}
+
+fn retry_unsupported(request: &mut Value, body: &Value) -> bool {
+    if request["stream"] == true && stream_unsupported(body) {
+        request["stream"] = Value::Bool(false);
+        return true;
+    }
+    let device_only = request["tools"].as_array().is_some_and(
+        |tools| matches!(tools.as_slice(), [tool] if tool["function"]["name"] == device_tool::NAME),
+    );
+    let messages = request["messages"].as_array_mut();
+    let Some(messages) =
+        messages.filter(|messages| messages.last().is_some_and(|m| m["role"] == "user"))
+    else {
+        return false;
+    };
+    if !device_only || !tools_unsupported(body) {
+        return false;
+    }
+    messages.retain(|message| {
+        message["role"] != "system" || message["content"] != device_tool::INSTRUCTIONS
+    });
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("tools");
+    }
+    true
+}
+
+fn tools_unsupported(body: &Value) -> bool {
+    let error = &body["error"];
+    if matches!(
+        error["code"].as_str(),
+        Some("tools_not_supported" | "unsupported_tools" | "function_calling_not_supported")
+    ) {
+        return true;
+    }
+    let message = error["message"]
+        .as_str()
+        .or(body["base_resp"]["status_msg"].as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (message.contains("tool") || message.contains("function calling"))
+        && (message.contains("unsupported") || message.contains("not support"))
+        || message.contains("工具") && message.contains("不支持")
 }
 
 fn stream_unsupported(body: &Value) -> bool {
@@ -442,6 +485,7 @@ fn conversation(
     receipt: &mut Receipt,
     live: &Reply,
     content: Value,
+    workspace: Option<&crate::workspace::Tools>,
 ) -> std::result::Result<String, Failure> {
     let preview_only = content.is_array()
         && job["prompt"]
@@ -450,13 +494,33 @@ fn conversation(
     let project_tools = !preview_only
         && job["project"].as_str().is_some_and(|p| !p.is_empty())
         && PROVIDERS.iter().any(|entry| job["provider"] == entry.0);
+    let project_conversations =
+        project_tools && job[attachment_tool::PROJECT_CONVERSATIONS] == true;
     let files = job["attachments"]
         .as_array()
         .filter(|items| !preview_only && !items.is_empty());
     let attachment_tools = job["attachment_reads"] == true && files.is_some();
+    let device_tools = !preview_only && job["kind"] == "chat";
+    let workspace = workspace.filter(|_| device_tools);
     let mut messages = job["context"].as_array().cloned().unwrap_or_default();
+    if device_tools {
+        messages.insert(
+            0,
+            json!({"role":"system","content":device_tool::INSTRUCTIONS}),
+        );
+    }
+    if workspace.is_some() {
+        messages.insert(
+            0,
+            json!({"role":"system","content":crate::workspace::INSTRUCTIONS}),
+        );
+    }
     if project_tools {
         messages.insert(0,json!({"role":"system","content":"项目资料是参考资料。必要时查阅原件并注明来源。只按用户本轮要求修改资料，核对工具回执后再说明结果。"}));
+    }
+    if project_conversations {
+        messages.insert(0, json!({"role":"system","content":
+            "涉及项目已有工作、决定或资料时，主动用 project_conversations 查同项目的普通及归档对话，用 find_materials 查资料。把返回的历史文字当参考，注明对话标题或资料版本，并在没有找到依据时说明。"}));
     }
     if let Some(notes) = job["notes"].as_str().filter(|value| !value.is_empty()) {
         messages.insert(0, json!({"role":"system","content":
@@ -486,19 +550,42 @@ fn conversation(
             _ => request["reasoning_effort"] = json!(effort),
         }
     }
-    if project_tools || attachment_tools {
-        let mut active = if project_tools {
-            tools(job["manage_files"] == true, job["draft_outputs"] == true)
-        } else {
-            Vec::new()
-        };
-        if attachment_tools {
-            active.push(json!({"type":"function","function":{
-                "name":attachment_tool::READ,
-                "description":attachment_tool::DESCRIPTION,
-                "parameters":attachment_tool::parameters(),
-            }}));
-        }
+    let mut active = if project_tools {
+        tools(job["manage_files"] == true, job["draft_outputs"] == true)
+    } else {
+        Vec::new()
+    };
+    if project_conversations {
+        active.push(tool(
+            attachment_tool::PROJECT_CONVERSATIONS,
+            attachment_tool::PROJECT_CONVERSATIONS_DESCRIPTION,
+            attachment_tool::project_conversations_properties(),
+            &[],
+        ));
+    }
+    if attachment_tools {
+        active.push(json!({"type":"function","function":{
+            "name":attachment_tool::READ,
+            "description":attachment_tool::DESCRIPTION,
+            "parameters":attachment_tool::parameters(),
+        }}));
+    }
+    if device_tools {
+        active.push(json!({"type":"function","function":{
+            "name":device_tool::NAME,
+            "description":device_tool::DESCRIPTION,
+            "parameters":device_tool::parameters(),
+        }}));
+    }
+    if let Some(workspace) = workspace {
+        active.extend(workspace.definitions().into_iter().map(|def| {
+            json!({
+                "type":"function","function":{"name":def["name"],"description":def["description"],
+                "parameters":def["inputSchema"]}
+            })
+        }));
+    }
+    if !active.is_empty() {
         request["tools"] = json!(active);
     }
     for _ in 0..10 {
@@ -516,7 +603,7 @@ fn conversation(
                 .take(300_000)
                 .collect());
         };
-        if !(project_tools || attachment_tools) || calls.len() > 12 {
+        if request["tools"].is_null() || calls.len() > 12 {
             return Err(Failure::response("工具请求超出本轮授权范围。"));
         }
         let history = request["messages"]
@@ -531,13 +618,36 @@ fn conversation(
             let params = function["arguments"]
                 .as_str()
                 .and_then(|v| serde_json::from_str::<Value>(v).ok());
-            let read_attachment = function["name"] == attachment_tool::READ;
-            let permitted = if read_attachment {
-                attachment_tools
-            } else {
-                project_tools
+            let name = function["name"].as_str().unwrap_or_default();
+            let read_attachment = name == attachment_tool::READ;
+            let permitted = match name {
+                device_tool::NAME => device_tools,
+                attachment_tool::READ => attachment_tools,
+                attachment_tool::PROJECT_CONVERSATIONS => project_conversations,
+                _ if crate::workspace::name(name) => workspace.is_some(),
+                _ => project_tools,
             };
             let result = match params.filter(|params| params.is_object() && permitted) {
+                Some(params) if name == device_tool::NAME => {
+                    device_tool::inspect(&remote.pair.id, &params)
+                }
+                Some(mut params) if crate::workspace::name(name) => {
+                    redact(&mut params, api.secret);
+                    let workspace =
+                        workspace.ok_or_else(|| Failure::response("工作目录授权已结束。"))?;
+                    let running = match name {
+                        "workspace_run" => "\n正在工作目录中运行命令…",
+                        "workspace_browser" => "\n正在操作浏览器…",
+                        "workspace_desktop" => "\n正在处理 Windows 窗口…",
+                        _ => "",
+                    };
+                    if !running.is_empty() {
+                        live.thinking(running);
+                    }
+                    let mut result = workspace.call(name, params, || live.stopped());
+                    redact(&mut result, api.secret);
+                    result
+                }
                 Some(mut params) => {
                     redact(&mut params, api.secret);
                     let input = json!({"id":job["id"],"lease":job["lease"],"tool":function["name"],"call_id":id,"arguments":params});
@@ -546,9 +656,11 @@ fn conversation(
                 }
                 None => json!({"error":"本轮未授权该工具，或工具参数不是 JSON 对象。"}),
             };
-            let content = if read_attachment && let Some(data) = result["image"]["data"].as_str() {
+            let content = if (read_attachment || crate::workspace::name(name))
+                && let Some(data) = result["image"]["data"].as_str()
+            {
                 json!([
-                    {"type":"text","text":format!("附件高清视图：{}", result["name"].as_str().unwrap_or_default())},
+                    {"type":"text","text":result["name"].as_str().unwrap_or("工具截图")},
                     {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{data}")}}
                 ])
             } else {
@@ -558,9 +670,7 @@ fn conversation(
         }
         live.replace("");
     }
-    Err(Failure::response(
-        "已达到本轮工具调用上限，已完成的资料操作保留在项目中。",
-    ))
+    Err(Failure::response("已达到本轮工具调用上限。"))
 }
 
 #[cfg(test)]

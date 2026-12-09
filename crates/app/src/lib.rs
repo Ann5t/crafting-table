@@ -18,11 +18,14 @@ mod rich_chat;
 mod session;
 mod view;
 mod worker;
+#[path = "../../../shared/workspaces.rs"]
+mod workspaces;
 
 #[cfg(not(target_os = "android"))]
 pub use desktop::DesktopPlatform;
 pub use platform::{
-    FileDrop, FileDropHandler, InputFile, LocalRecord, Platform, PreviewBackHandler, Settings,
+    FileDrop, FileDropHandler, InputFile, LocalRecord, MAX_IMPORTED_FILES, Platform,
+    PreviewBackHandler, Settings,
 };
 
 slint::include_modules!();

@@ -9,8 +9,8 @@ import {
 
 export enum Action {
     connect, sign-out, refresh, rename-device, select-project, new-chat, select-chat, open-assistant, open-assistant-update, submit,
-    attach, clear-attachment, download-attachment, create-project, upload, open-material, download-material, cite-material,
-    remove-draft-reference, open-citation, open-material-reference, open-lead-material, open-output,
+    attach, take-photo, clear-attachment, download-attachment, create-project, delete-project, upload, open-material, download-material, cite-material,
+    remove-draft-reference, open-citation, open-citation-origin, open-material-reference, open-lead-material, open-output,
     save-reply-material, save-attachment-material, save-pages-material, save-output-material,
     rename-material, trash-material, restore-material, set-access,
     download-zip, download-page, save-models,
@@ -23,13 +23,24 @@ export enum Action {
     open-job, show-full-chat, preview-media, turn-preview, save-preview, stop-reply, retry-job,
     codex-login, codex-status, cloud-codex-login, cloud-codex-cancel, cloud-codex-open,
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
-    set-followup, enable-assistant-notifications, retry-elsewhere
+    choose-request-target, choose-workspace,
+    set-followup, enable-assistant-notifications, retry-elsewhere,
+    open-device-capabilities, toggle-device-capability, rename-device-capability
 }
 
 export enum Pane { conversation, materials, source, search, versions, timeline, sources, research, assign }
-export enum NameDialog { closed, project, material, device, model-key }
+export enum NameDialog { closed, project, material, device, capability, model-key, delete-project }
 export enum SettingsTab { center, models, devices }
 export enum MediaKind { none, pdf, image, pages, document, file }
+
+export struct ReferencePreview {
+    title: string,
+    detail: string,
+    excerpt: string,
+    url: string,
+    open-original: string,
+}
+
 export enum DictationStage { idle, setup, downloading, starting, recording, transcribing }
 
 export struct Entry {
@@ -43,6 +54,7 @@ export struct ModelGroup {
     active: bool,
     selected: int,
     models: [string],
+    can-fetch: bool,
 }
 
 export struct DocumentItem {
@@ -66,13 +78,27 @@ export struct DeviceItem {
     label: string,
     status: string,
     online: bool,
+    registered: bool,
+}
+
+export struct CapabilityItem {
+    id: string,
+    label: string,
+    alias: string,
+    status: string,
+    detail: string,
+    enabled: bool,
+    ready: bool,
 }
 
 component DeviceRow inherits HorizontalLayout {
     in property <DeviceItem> device;
     in property <bool> editable;
+    in property <bool> capabilities-available;
+    in property <bool> capabilities-open;
     in property <bool> busy;
     in property <bool> compact;
+    callback capabilities;
     callback rename;
     spacing: Theme.gap;
     cross-axis-alignment: center;
@@ -83,6 +109,16 @@ component DeviceRow inherits HorizontalLayout {
         overflow: elide;
     }
     Detail { text: root.device.status; color: root.device.online ? Theme.success : Theme.muted; }
+    if root.capabilities-available && root.device.registered : ActionButton {
+        label: "能力";
+        accessible-label: "查看 " + root.device.label + " 的能力";
+        accessible-expandable: true;
+        accessible-expanded: root.capabilities-open;
+        selected: root.capabilities-open;
+        framed: false;
+        enabled: !root.busy;
+        pressed => { root.capabilities(); }
+    }
     if root.editable : ActionButton {
         label: "改名";
         accessible-label: "改名 " + root.device.label;
@@ -90,6 +126,78 @@ component DeviceRow inherits HorizontalLayout {
         enabled: !root.busy;
         pressed => { root.rename(); }
         Tooltip { text: @markdown("改名"); }
+    }
+}
+
+component DeviceCapabilityPanel inherits Surface {
+    in property <[CapabilityItem]> items;
+    in property <bool> loaded;
+    in property <bool> busy;
+    in property <string> hardware;
+    in property <string> checked-time;
+    callback refresh;
+    callback toggle(CapabilityItem);
+    callback rename(CapabilityItem);
+
+    VerticalLayout {
+        padding: Theme.gap;
+        spacing: Theme.tight-gap;
+        HorizontalLayout {
+            spacing: Theme.tight-gap;
+            cross-axis-alignment: center;
+            Detail {
+                text: root.hardware;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+            }
+            ActionButton {
+                label: "刷新";
+                accessible-label: "刷新设备能力";
+                framed: false;
+                enabled: !root.busy;
+                pressed => { root.refresh(); }
+            }
+        }
+        if root.checked-time != "" : Detail {
+            text: root.checked-time;
+            wrap: word-wrap;
+        }
+        if !root.loaded || root.items.length == 0 : Detail {
+            text: root.busy ? "正在读取设备能力…" : root.loaded ? "尚无已上报的能力。" : "点刷新查看设备能力。";
+            wrap: word-wrap;
+        }
+        for item in root.items : VerticalLayout {
+            spacing: Theme.tight-gap;
+            Rule {}
+            HorizontalLayout {
+                spacing: Theme.tight-gap;
+                cross-axis-alignment: center;
+                Label {
+                    text: item.alias == "" ? item.label : item.alias;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                ActionButton {
+                    label: "改名";
+                    accessible-label: "修改能力名称 " + (item.alias == "" ? item.label : item.alias);
+                    icon-path: Icons.edit;
+                    framed: false;
+                    enabled: !root.busy;
+                    pressed => { root.rename(item); }
+                }
+                ActionButton {
+                    label: item.enabled ? "停用" : "启用";
+                    accessible-label: self.label + " " + (item.alias == "" ? item.label : item.alias);
+                    enabled: !root.busy;
+                    pressed => { root.toggle(item); }
+                }
+            }
+            Detail {
+                text: item.status + (item.detail == "" ? "" : " · " + item.detail);
+                color: item.ready ? Theme.success : Theme.muted;
+                wrap: word-wrap;
+            }
+        }
     }
 }
 
@@ -105,6 +213,12 @@ export struct PageFile {
     requested: bool,
 }
 
+export struct ExtraChatFile {
+    id: string,
+    name: string,
+    kind: MediaKind,
+}
+
 export struct TimelineItem {
     id: string,
     conversation: string,
@@ -115,6 +229,7 @@ export struct TimelineItem {
     detail: string,
     result: string,
     result-blocks: [MessageBlock],
+    workspace-log: string,
     live-reply: string,
     live-blocks: [MessageBlock],
     thinking: bool,
@@ -123,6 +238,7 @@ export struct TimelineItem {
     recovery-hint: string,
     attachment: string,
     attachment-excerpt: string,
+    extra-attachments: [ExtraChatFile],
     attachment-pending: bool,
     save-attachment: bool,
     save-reply: bool,
@@ -166,12 +282,26 @@ export struct ActivityItem {
     label: string,
 }
 
+export struct ConversationDrop {
+    id: string,
+    project: string,
+    x: length,
+    y: length,
+    serial: int,
+}
+
 export global ConversationTransfer {
     in-out property <bool> pointer-pressed;
     in-out property <length> pointer-x;
     in-out property <length> pointer-y;
     in-out property <string> drag-title;
     in-out property <bool> drag-from-project;
+    in-out property <bool> touch-held;
+    in-out property <string> touch-source-project;
+    in-out property <ConversationDrop> touch-release;
+    public pure function contains(x: length, y: length, left: length, top: length, width: length, height: length) -> bool {
+        return x >= left && x < left + width && y >= top && y < top + height;
+    }
     pure callback start(string, string) -> data-transfer;
     pure callback for-project(data-transfer, string) -> string;
 }
@@ -187,6 +317,14 @@ component ConversationRow inherits DragArea {
     in property <bool> archived;
     property <length> menu-x;
     property <length> menu-y;
+    property <length> archive-menu-width: max(148px, 8rem);
+    property <length> press-x;
+    property <length> press-y;
+    property <int> press-finger: -1;
+    property <bool> hold-pending;
+    property <bool> held;
+    property <bool> moved;
+    property <bool> touch-dragging;
     callback action(Action, string, int);
     allow-move: root.desktop && root.movable && !root.busy;
     data: ConversationTransfer.start(root.conversation.id, root.project);
@@ -197,6 +335,79 @@ component ConversationRow inherits DragArea {
     changed dragging => {
         ConversationTransfer.drag-title = root.dragging ? root.conversation.label : "";
         ConversationTransfer.drag-from-project = root.dragging && root.project != "";
+    }
+
+    Timer {
+        interval: 530ms;
+        running: root.hold-pending;
+        triggered => {
+            root.hold-pending = false;
+            root.held = true;
+            ConversationTransfer.touch-held = true;
+            ConversationTransfer.touch-source-project = root.project;
+        }
+    }
+
+    function show-archive-menu(x: length, y: length) {
+        root.menu-x = min(x, max(0px, root.width - root.archive-menu-width));
+        root.menu-y = y;
+        if archive-menu.is-open { archive-menu.close(); }
+        archive-menu.show();
+    }
+
+    function clear-touch() {
+        root.hold-pending = false;
+        root.moved = false;
+        root.press-finger = -1;
+        if root.held {
+            root.held = false;
+            root.touch-dragging = false;
+            ConversationTransfer.touch-held = false;
+            ConversationTransfer.drag-title = "";
+            ConversationTransfer.drag-from-project = false;
+        }
+    }
+
+    function track-touch(event: PointerEvent, x: length, y: length) {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left && root.press-finger < 0 {
+            root.press-finger = event.touch-finger-id;
+            root.press-x = x;
+            root.press-y = y;
+            root.moved = false;
+            root.hold-pending = root.history-available || root.movable;
+        } else if event.kind == PointerEventKind.cancel {
+            root.clear-touch();
+            root.moved = true;
+        } else if event.touch-finger-id == root.press-finger {
+            let window-x = root.absolute-position.x + x;
+            let window-y = root.absolute-position.y + y;
+            if event.kind == PointerEventKind.move {
+                root.moved = root.moved || abs(x - root.press-x) > 10px || abs(y - root.press-y) > 10px;
+                if root.moved { root.hold-pending = false; }
+                if root.held && root.movable && root.moved {
+                    root.touch-dragging = true;
+                    ConversationTransfer.drag-title = root.conversation.label;
+                    ConversationTransfer.drag-from-project = root.project != "";
+                    ConversationTransfer.pointer-x = window-x;
+                    ConversationTransfer.pointer-y = window-y;
+                }
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                if root.touch-dragging {
+                    ConversationTransfer.touch-release = {
+                        id: root.conversation.id, project: root.project, x: window-x, y: window-y,
+                        serial: ConversationTransfer.touch-release.serial + 1
+                    };
+                } else if !root.moved && abs(x - root.press-x) <= 10px && abs(y - root.press-y) <= 10px
+                           && ConversationTransfer.contains(x, y, 0px, 0px, root.width, root.height) {
+                    if root.held && root.history-available {
+                        root.show-archive-menu(x, root.height);
+                    } else if !root.held {
+                        root.action(Action.select-chat, root.conversation.id, 0);
+                    }
+                }
+                root.clear-touch();
+            }
+        }
     }
 
     row := ActionButton {
@@ -210,15 +421,14 @@ component ConversationRow inherits DragArea {
         side-padding: Theme.gap;
         align-left: true;
         tonal: root.dragging;
-        selected: root.selected || archive-menu.is-open;
+        selected: root.selected || root.held || archive-menu.is-open;
         context-menu-enabled: root.history-available;
         context-requested(x, y) => {
-            root.menu-x = x + Theme.tight-gap;
-            root.menu-y = y + Theme.tight-gap;
-            if archive-menu.is-open { archive-menu.close(); }
-            archive-menu.show();
+            root.show-archive-menu(x + Theme.tight-gap, y + Theme.tight-gap);
         }
-        pointer-pressed => { ConversationTransfer.pointer-pressed = root.allow-move; }
+        pointer-pressed => { if root.desktop { ConversationTransfer.pointer-pressed = root.allow-move; } }
+        pointer-activity(event, x, y) => { if !root.desktop { root.track-touch(event, x, y); } }
+        pointer-click-enabled: root.desktop;
         pressed => { root.action(Action.select-chat, root.conversation.id, 0); }
         if root.allow-move : Tooltip { text: @markdown("拖动可更改对话归属"); }
     }
@@ -226,7 +436,7 @@ component ConversationRow inherits DragArea {
     archive-menu := PopupWindow {
         x: root.menu-x;
         y: root.menu-y;
-        width: max(148px, 8rem);
+        width: root.archive-menu-width;
         height: archive-action.preferred-height + 2 * Theme.popup-inset;
         close-policy: close-on-click-outside;
         forward-focus: archive-action;
@@ -244,6 +454,55 @@ component ConversationRow inherits DragArea {
                     }
                 }
             }
+        }
+    }
+}
+
+component ConversationDropArea inherits DropArea {
+    in property <bool> desktop;
+    in property <bool> allowed;
+    in property <string> drop-project;
+    in property <length> list-x;
+    in property <length> list-y;
+    in property <length> list-width;
+    in property <length> list-height;
+    out property <bool> highlighted: self.has-drag || root.touch-over;
+    property <bool> touch-over;
+    property <bool> touch-drag: !root.desktop && ConversationTransfer.drag-title != "";
+    property <length> touch-x: ConversationTransfer.pointer-x;
+    property <length> touch-y: ConversationTransfer.pointer-y;
+    property <ConversationDrop> touch-release: ConversationTransfer.touch-release;
+    callback assign(string);
+
+    enabled: root.desktop && root.allowed;
+    can-drop(event) => {
+        ConversationTransfer.for-project(event.data, root.drop-project) != ""
+            ? DragAction.move : DragAction.none
+    }
+    dropped(event) => {
+        root.assign(ConversationTransfer.for-project(event.data, root.drop-project));
+        return DragAction.move;
+    }
+
+    function over(x: length, y: length) -> bool {
+        return ConversationTransfer.contains(x, y, root.list-x, root.list-y, root.list-width, root.list-height)
+            && ConversationTransfer.contains(x, y, root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+    }
+
+    function update-hover() {
+        root.touch-over = root.touch-drag && root.allowed && ConversationTransfer.touch-source-project != root.drop-project
+            && root.over(root.touch-x, root.touch-y);
+    }
+
+    changed touch-x => { root.update-hover(); }
+    changed touch-y => { root.update-hover(); }
+    changed touch-drag => { root.update-hover(); }
+    changed allowed => { root.update-hover(); }
+    changed touch-release => {
+        let release = root.touch-release;
+        if !root.desktop && root.allowed && release.id != "" && release.project != root.drop-project &&
+            root.over(release.x, release.y) {
+            root.assign(release.id);
         }
     }
 }
@@ -342,6 +601,7 @@ component Sidebar inherits Rectangle {
     callback open-search;
     callback toggle-history;
     property <length> inset: root.collapsed ? Theme.gap : Theme.inset;
+    property <length> row-gap: root.desktop ? Theme.tight-gap : 1px;
     background: Theme.canvas;
     clip: true;
 
@@ -366,9 +626,9 @@ component Sidebar inherits Rectangle {
         height: max(0px, root.height - self.y);
         padding-left: root.inset;
         padding-right: root.inset;
-        padding-top: Theme.gap;
-        padding-bottom: Theme.gap;
-        spacing: Theme.gap;
+        padding-top: root.desktop ? Theme.gap : Theme.tight-gap;
+        padding-bottom: root.desktop ? Theme.gap : Theme.tight-gap;
+        spacing: root.desktop ? Theme.gap : Theme.tight-gap;
         if root.connected && root.collapsed : ActionButton {
             label: "新建独立对话";
             icon-path: Icons.chat;
@@ -426,7 +686,7 @@ component Sidebar inherits Rectangle {
             navigation := VerticalLayout {
                 width: sidebar-list.visible-width;
                 height: sidebar-list.content-height;
-                spacing: Theme.tight-gap;
+                spacing: root.row-gap;
                 if root.history-archived : SectionTitle {
                     text: "归档对话";
                     color: Theme.brand;
@@ -440,20 +700,18 @@ component Sidebar inherits Rectangle {
                 }
                 for project[index] in root.projects : VerticalLayout {
                     spacing: 2px;
-                    destination := DropArea {
-                        enabled: root.desktop && !root.busy && (root.move-available || root.assign-independent);
+                    destination := ConversationDropArea {
+                        allowed: !root.busy && (root.move-available || root.assign-independent);
+                        desktop: root.desktop;
+                        drop-project: project.id;
+                        list-x: sidebar-list.absolute-position.x;
+                        list-y: sidebar-list.absolute-position.y;
+                        list-width: sidebar-list.visible-width;
+                        list-height: sidebar-list.visible-height;
                         min-height: project-row.min-height;
                         preferred-height: project-row.preferred-height;
                         vertical-stretch: 0;
-                        can-drop(event) => {
-                            ConversationTransfer.for-project(event.data, project.id) != ""
-                                ? DragAction.move : DragAction.none
-                        }
-                        dropped(event) => {
-                            root.action(Action.move-chat-to-project,
-                                ConversationTransfer.for-project(event.data, project.id), index);
-                            return DragAction.move;
-                        }
+                        assign(id) => { root.action(Action.move-chat-to-project, id, index); }
                         project-row := ActionButton {
                             width: parent.width;
                             height: parent.height;
@@ -463,13 +721,13 @@ component Sidebar inherits Rectangle {
                             enabled: !root.busy;
                             side-padding: Theme.gap;
                             align-left: true;
-                            selected: project.id == root.selected-project || destination.has-drag;
+                            selected: project.id == root.selected-project || destination.highlighted;
                             pressed => { root.action(Action.select-project, project.id, 0); }
                         }
                     }
                     if project.id == root.selected-project : VerticalLayout {
                         padding-left: Theme.inset;
-                        spacing: Theme.tight-gap;
+                        spacing: root.row-gap;
                         if root.history-archived && root.threads.length == 0 : Detail {
                             text: "暂无项目归档对话";
                             height: 28px;
@@ -488,31 +746,35 @@ component Sidebar inherits Rectangle {
                     }
                 }
                 if root.connected : WorkspaceDivider {}
-                if root.connected : independent-destination := DropArea {
-                    enabled: root.desktop && root.move-available && !root.busy;
+                if root.connected : independent-destination := ConversationDropArea {
+                    allowed: root.move-available && !root.busy;
+                    desktop: root.desktop;
+                    list-x: sidebar-list.absolute-position.x;
+                    list-y: sidebar-list.absolute-position.y;
+                    list-width: sidebar-list.visible-width;
+                    list-height: sidebar-list.visible-height;
                     min-height: independent-group.min-height;
                     preferred-height: independent-group.preferred-height;
                     vertical-stretch: 1;
-                    can-drop(event) => {
-                        ConversationTransfer.for-project(event.data, "") != "" ? DragAction.move : DragAction.none
-                    }
-                    dropped(event) => {
-                        root.action(Action.move-chat-to-independent, ConversationTransfer.for-project(event.data, ""), 0);
-                        return DragAction.move;
-                    }
-                    if self.has-drag : Rectangle {
+                    assign(id) => { root.action(Action.move-chat-to-independent, id, 0); }
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        visible: independent-destination.highlighted;
                         border-width: 1px;
                         border-color: Theme.focus;
                         border-radius: Theme.control-radius;
                     }
                     independent-group := VerticalLayout {
                         alignment: start;
-                        spacing: Theme.tight-gap;
+                        spacing: root.row-gap;
                         SidebarSectionHeader {
                             title: independent-destination.has-drag ? "松开移回独立对话" :
                                 ConversationTransfer.drag-from-project ? "拖到这里移回独立对话" : "独立对话";
                             title-color: ConversationTransfer.drag-from-project ? Theme.brand : Theme.muted;
-                            background: independent-destination.has-drag ? Theme.selected :
+                            background: independent-destination.highlighted ? Theme.selected :
                                 ConversationTransfer.drag-from-project ? Theme.rail : transparent;
                             add-label: "新独立对话";
                             add-accessible-label: "新建独立对话";
@@ -732,6 +994,19 @@ component TurnCard inherits VerticalLayout {
             open => { root.action(Action.preview-media, root.turn.id, 0); }
         }
     }
+    if root.turn.extra-attachments.length > 0 : FlexboxLayout {
+        alignment: end;
+        spacing-horizontal: Theme.tight-gap;
+        spacing-vertical: Theme.tight-gap;
+        for file in root.turn.extra-attachments : ActionButton {
+            label: file.name;
+            leading-icon: Icons.file;
+            framed: true;
+            max-width: min(root.width, 22rem);
+            enabled: !root.busy;
+            pressed => { root.action(Action.preview-media, file.id, 0); }
+        }
+    }
     if root.turn.status != "已完成" && root.turn.status != "已停止回复" &&
         root.turn.failure == "" && root.turn.live-reply == "" : Detail {
         text: root.turn.thinking ? "模型思考中" : root.turn.status;
@@ -748,6 +1023,28 @@ component TurnCard inherits VerticalLayout {
         blocks: root.turn.result != "" ? root.turn.result-blocks : root.turn.live-blocks;
         compact: root.compact;
         open-link(url) => { root.open-link(url); }
+    }
+    if root.turn.workspace-log != "" : execution-output := VerticalLayout {
+        property <bool> output-open;
+        spacing: Theme.tight-gap;
+        HorizontalLayout {
+            alignment: start;
+            ActionButton {
+                label: "执行输出";
+                trailing-icon: execution-output.output-open ? Icons.chevron-down : Icons.next;
+                selected: execution-output.output-open;
+                accessible-expandable: true;
+                accessible-expanded: execution-output.output-open;
+                pressed => { execution-output.output-open = !execution-output.output-open; }
+            }
+        }
+        if execution-output.output-open : Surface {
+            background: Theme.rail;
+            VerticalLayout {
+                padding: Theme.gap;
+                Body { text: root.turn.workspace-log; wrap: char-wrap; }
+            }
+        }
     }
     if root.turn.stop-reply : HorizontalLayout {
         alignment: start;
@@ -853,7 +1150,9 @@ component TurnCard inherits VerticalLayout {
         alignment: start;
         ActionButton {
             label: source.label;
+            accessible-label: "查看出处 " + source.label + " · " + source.detail;
             leading-icon: Icons.file;
+            max-width: root.width;
             enabled: !root.busy && source.id != "";
             pressed => { root.action(Action.open-material-reference, root.turn.id, source.source-index); }
         }
@@ -867,6 +1166,7 @@ component TurnCard inherits VerticalLayout {
                 label: root.dot-update ? "查看出处" : citation.title;
                 accessible-label: "查看出处 " + citation.title;
                 leading-icon: Icons.file;
+                max-width: root.width;
                 enabled: !root.busy;
                 pressed => { root.action(Action.open-citation, root.turn.id, index); }
             }
@@ -879,11 +1179,13 @@ component ConversationMenu inherits MenuButton {
     in property <bool> archived;
     in property <bool> move-available;
     in property <bool> project-chat-available;
+    in property <bool> project-delete-available;
     in property <string> followup-status;
     in property <bool> followup-paused;
     callback archive;
     callback move-chat;
     callback project-chat;
+    callback delete-project;
     callback toggle-followup;
 
     label: "对话菜单";
@@ -914,6 +1216,14 @@ component ConversationMenu inherits MenuButton {
         enabled: !root.busy;
         pressed => { root.menu-open = false; root.move-chat(); }
     }
+    if root.project-delete-available : ActionButton {
+        label: "删除项目";
+        leading-icon: Icons.trash;
+        align-left: true;
+        touch-target: root.touch-target;
+        enabled: !root.busy;
+        pressed => { root.menu-open = false; root.delete-project(); }
+    }
     if root.followup-status != "" : VerticalLayout {
         spacing: Theme.tight-gap;
         Rule {}
@@ -941,6 +1251,7 @@ component ConversationMenu inherits MenuButton {
 
 component OptionChips inherits FlexboxLayout {
     in property <[string]> choices;
+    in property <[bool]> configured;
     in property <int> selected-index;
     in property <int> limit: root.choices.length;
     in property <bool> enabled: true;
@@ -954,6 +1265,9 @@ component OptionChips inherits FlexboxLayout {
 
     for index in min(root.limit, root.choices.length) : ChoiceChip {
         label: root.choices[index];
+        property <bool> has-key: index < root.configured.length && root.configured[index];
+        leading-icon: self.has-key ? Icons.key : "";
+        accessible-label: self.has-key ? self.label + "，已保存密钥" : self.label;
         side-padding: Theme.gap + Theme.tight-gap;
         max-width: root.width;
         selected: index == root.selected-index;
@@ -964,13 +1278,15 @@ component OptionChips inherits FlexboxLayout {
 
 component ConversationOptions inherits ScrollView {
     in property <bool> compact;
-    in property <bool> keyboard-open;
     in property <bool> busy;
     in-out property <int> target;
     in property <int> provider-choice;
     in-out property <bool> manage;
     in property <bool> allow-manage;
     in property <[string]> targets;
+    in property <[string]> workspace-labels;
+    in-out property <int> workspace-choice;
+    in property <bool> workspace-terminal;
     in property <[ModelGroup]> model-groups;
     in property <bool> default-model-available;
     in property <string> default-model;
@@ -978,9 +1294,6 @@ component ConversationOptions inherits ScrollView {
     in property <[string]> effort-labels;
     in property <string> effort-status;
     in property <int> effort-choice;
-    in property <bool> codex-choice;
-    in-out property <string> codex-session;
-    property <bool> resume-open;
     property <bool> model-chooser-open;
     property <string> expanded-provider;
     property <bool> provider-toggled;
@@ -993,7 +1306,6 @@ component ConversationOptions inherits ScrollView {
     content-width: self.visible-width;
     content-height: form.preferred-height;
     horizontal-scrollbar-policy: always-off;
-    changed provider-choice => { root.resume-open = false; }
 
     form := VerticalLayout {
         width: root.visible-width;
@@ -1014,6 +1326,7 @@ component ConversationOptions inherits ScrollView {
                 accessible-label: "执行位置";
                 enabled: !root.busy;
                 prefer-above: true;
+                selected => { root.action(Action.choose-request-target, "", 0); }
             }
             FieldLabel {
                 row: root.compact ? 1 : 0;
@@ -1042,6 +1355,23 @@ component ConversationOptions inherits ScrollView {
                     }
                 }
             }
+        }
+        if root.workspace-labels.length > 0 : HorizontalLayout {
+            spacing: Theme.gap;
+            cross-axis-alignment: center;
+            FieldLabel { text: "工作目录"; }
+            ComboBox {
+                accessible-label: "工作目录";
+                model: root.workspace-labels;
+                current-index <=> root.workspace-choice;
+                enabled: !root.busy;
+                prefer-above: true;
+                selected => { root.action(Action.choose-workspace, "", 0); }
+            }
+        }
+        if root.workspace-choice > 0 && !root.workspace-terminal : Detail {
+            text: "可读写文件，需要在执行设备上启用隔离终端才能运行命令。";
+            wrap: word-wrap;
         }
         if root.model-chooser-open : VerticalLayout {
             spacing: Theme.tight-gap;
@@ -1090,9 +1420,16 @@ component ConversationOptions inherits ScrollView {
                             root.model-chooser-open = false;
                         }
                     }
-                    if group.models.length > model-list.preview-count : HorizontalLayout {
+                    if group.can-fetch || group.models.length > model-list.preview-count : HorizontalLayout {
                         alignment: start;
-                        ActionButton {
+                        spacing: Theme.gap;
+                        if group.can-fetch : ActionButton {
+                            label: "获取模型";
+                            accessible-label: "获取 " + group.label + " 模型";
+                            enabled: !root.busy;
+                            pressed => { root.action(Action.refresh-models, group.id, 0); }
+                        }
+                        if group.models.length > model-list.preview-count : ActionButton {
                             label: root.all-provider-models ? "收起列表" : "全部模型";
                             framed: false;
                             pressed => { root.all-provider-models = !root.all-provider-models; }
@@ -1116,38 +1453,6 @@ component ConversationOptions inherits ScrollView {
             }
         }
         if root.model-status != "" : Detail { text: root.model-status; wrap: word-wrap; }
-        if root.codex-choice : HorizontalLayout {
-            alignment: start;
-            ActionButton {
-                label: root.codex-session != "" ? "接续已有会话 · 已设置" : "接续已有 Codex 会话";
-                accessible-label: "接续已有 Codex 会话";
-                enabled: !root.busy;
-                selected: root.resume-open;
-                accessible-expandable: true;
-                accessible-expanded: root.resume-open;
-                pressed => { root.resume-open = !root.resume-open; }
-            }
-            if root.resume-open && root.codex-session != "" : ActionButton {
-                label: "取消接续";
-                enabled: !root.busy;
-                pressed => { root.codex-session = ""; root.resume-open = false; }
-            }
-        }
-        if root.codex-choice && root.resume-open : LineEdit {
-            text <=> root.codex-session;
-            enabled: !root.busy;
-            placeholder-text: "粘贴会话 UUID";
-            accessible-label: "要接续的 Codex 会话 UUID";
-            property <length> viewport-height: root.visible-height;
-            function show-focused-field() {
-                if root.keyboard-open && self.has-focus {
-                    root.content-y = min(-self.y,
-                        max(self.viewport-height - self.y - self.height, root.content-y));
-                }
-            }
-            changed viewport-height => { self.show-focused-field(); }
-            changed has-focus => { self.show-focused-field(); }
-        }
         if root.allow-manage : CheckBox {
             text: "允许此任务整理项目资料";
             enabled: !root.busy;
@@ -1159,20 +1464,22 @@ component ConversationOptions inherits ScrollView {
 component Composer inherits Surface {
     in-out property <string> draft;
     in property <string> placeholder: "写消息";
-    in-out property <string> codex-session;
-    in property <bool> codex-choice;
     in-out property <int> target;
     in property <int> provider-choice;
     in property <int> effort-choice;
     in property <bool> custom-effort;
     in-out property <bool> manage;
     in property <bool> allow-manage;
-    in property <string> attachment;
+    in property <[string]> draft-attachments;
+    in property <bool> camera-available;
     in property <bool> attachments-available;
     in property <bool> file-messages;
     in property <bool> file-hovered;
     in property <[string]> references;
     in property <[string]> targets;
+    in property <[string]> workspace-labels;
+    in-out property <int> workspace-choice;
+    in property <bool> workspace-terminal;
     in property <[ModelGroup]> model-groups;
     in property <bool> default-model-available;
     in property <string> default-model;
@@ -1183,6 +1490,7 @@ component Composer inherits Surface {
     in property <bool> compact;
     in property <bool> mobile;
     in property <length> page-width;
+    in property <length> available-height;
     in property <bool> keyboard-open;
     in property <bool> desktop-shortcuts;
     in property <bool> ime-composing;
@@ -1193,29 +1501,37 @@ component Composer inherits Surface {
     in property <bool> dictation-error;
     property <bool> dictating: root.dictation-stage == DictationStage.starting ||
         root.dictation-stage == DictationStage.recording || root.dictation-stage == DictationStage.transcribing;
-    property <bool> can-send: !root.busy && !root.dictating && (root.draft != "" || (root.file-messages && root.attachment != ""));
-    property <bool> custom-dispatch: root.target > 0 || root.provider-choice > 0 || root.custom-effort ||
-        root.codex-session != "" || root.manage;
+    property <bool> can-send: !root.busy && !root.dictating && (root.draft != "" || (root.file-messages && root.draft-attachments.length > 0));
+    property <bool> custom-dispatch: root.target > 0 || root.provider-choice > 0 || root.custom-effort || root.manage;
     property <bool> dictation-details: root.dictation-available &&
         (root.dictation-status != "" || root.dictation-stage != DictationStage.idle);
     property <bool> editor-focused;
+    property <bool> editor-expanded;
     property <length> editor-font: 1rem * Theme.body-text-scale;
     property <length> composer-padding: root.mobile ? 2px : Theme.gap;
     property <length> editor-inset: Theme.gap;
     property <length> editor-width: max(0px, root.page-width - 2 * root.composer-padding);
     property <length> mobile-tools: root.attachments-available ? 2 * Theme.touch-height : Theme.touch-height;
-    property <bool> mobile-multiline: root.mobile && root.draft != "" &&
-        short-draft.preferred-height > reference-line.preferred-height + 1px;
+    property <length> mobile-actions: 2 * Theme.touch-height;
+    // Keep the same editor and editing area during IME composition, including uncommitted text.
+    property <bool> mobile-multiline: root.mobile && (root.editor-focused || root.editor-expanded ||
+        (root.draft != "" && short-draft.preferred-height > reference-line.preferred-height + 1px));
     property <length> draft-min-height: max(Theme.control-height,
         reference-line.preferred-height + 2 * root.editor-inset);
-    property <int> draft-lines: root.mobile ? (root.keyboard-open ? 2 : 3) : (root.options ? 2 : 5);
+    property <int> draft-lines: root.mobile ? 3 : (root.options ? 2 : 5);
     property <length> draft-max-height: root.draft-lines * reference-line.preferred-height + 2 * root.editor-inset;
     property <length> draft-height: (wide-draft.preferred-height + 2 * root.editor-inset).clamp(
         root.draft-min-height, max(root.draft-min-height, root.draft-max-height));
+    property <length> mobile-height-limit: max(Theme.touch-height,
+        root.available-height * (root.editor-expanded ? 0.58 : 0.36));
+    property <length> mobile-editor-height: min(root.mobile-height-limit,
+        root.editor-expanded ? 8 * reference-line.preferred-height + 2 * root.editor-inset :
+        root.editor-focused ? root.draft-max-height : root.draft-height);
     in property <length> options-height-limit;
     in-out property <bool> options;
     property <bool> can-load-models: root.options && !root.busy;
     property <bool> manage-references;
+    property <bool> attachment-menu-open;
     callback action(Action, string, int);
     callback draft-edited(string);
     callback dictation-toggle;
@@ -1230,6 +1546,7 @@ component Composer inherits Surface {
     changed can-load-models => {
         if root.can-load-models { root.action(Action.load-request-models, "", 0); }
     }
+    changed draft => { if root.draft == "" && !root.editor-focused { root.editor-expanded = false; } }
     // The measurements use the page width so draft growth cannot resize the tool buttons.
     Rectangle {
         width: 0px;
@@ -1243,7 +1560,7 @@ component Composer inherits Surface {
             visible: false;
             text: root.draft;
             font-size: root.editor-font;
-            width: max(1px, root.editor-width - root.mobile-tools - Theme.touch-height - 2 * Theme.tight-gap);
+            width: max(1px, root.editor-width - root.mobile-tools - root.mobile-actions - 2 * Theme.tight-gap);
             wrap: word-wrap;
         }
         wide-draft := Text {
@@ -1294,27 +1611,54 @@ component Composer inherits Surface {
             max-height: root.draft-height;
             vertical-stretch: 0;
         }
-        if root.draft-status != "" && !root.keyboard-open : Detail {
+        if root.draft-status != "" && !root.keyboard-open && !(root.mobile && root.editor-focused) : Detail {
             text: root.draft-status;
             wrap: word-wrap;
             overflow: elide;
         }
-        if root.attachment != "" : Surface {
-            background: Theme.rail;
-            border-width: 0px;
-            HorizontalLayout {
-                padding-left: Theme.inset;
-                padding-right: 3px;
-                spacing: Theme.gap;
-                cross-axis-alignment: center;
-                Icon { shape: Icons.paperclip; ink: Theme.muted; width: 17px; height: 17px; }
-                Label { text: root.attachment; horizontal-stretch: 1; overflow: elide; }
-                ActionButton {
-                    label: "移除附件";
-                    icon-path: Icons.close;
-                    enabled: !root.busy;
-                    pressed => { root.action(Action.clear-attachment, "", 0); }
-                    Tooltip { text: @markdown("移除附件"); }
+        if root.attachment-menu-open && root.camera-available : HorizontalLayout {
+            alignment: start;
+            spacing: Theme.tight-gap;
+            ActionButton {
+                label: "拍照";
+                framed: true;
+                pressed => { root.attachment-menu-open = false; root.action(Action.take-photo, "", 0); }
+            }
+            ActionButton {
+                label: "选文件";
+                leading-icon: Icons.file;
+                framed: true;
+                pressed => { root.attachment-menu-open = false; root.action(Action.attach, "", 0); }
+            }
+        }
+        if root.draft-attachments.length > 0 : ScrollView {
+            property <length> row-height: Theme.target-height(1rem, root.mobile) + Theme.tight-gap;
+            property <length> attachment-height: min(root.draft-attachments.length, root.keyboard-open ? 2 : 3) * self.row-height;
+            height: root.mobile ? min(self.attachment-height,
+                max(self.row-height, 0.21 * root.available-height)) : self.attachment-height;
+            vertical-scrollbar-policy: as-needed;
+            horizontal-scrollbar-policy: always-off;
+            VerticalLayout {
+                spacing: Theme.tight-gap;
+                for name[index] in root.draft-attachments : Surface {
+                    background: Theme.rail;
+                    border-width: 0px;
+                    HorizontalLayout {
+                        padding-left: Theme.inset;
+                        padding-right: 3px;
+                        spacing: Theme.gap;
+                        cross-axis-alignment: center;
+                        Icon { shape: Icons.paperclip; ink: Theme.muted; width: 17px; height: 17px; }
+                        Label { text: name; horizontal-stretch: 1; overflow: elide; }
+                        ActionButton {
+                            label: "移除附件 " + name;
+                            icon-path: Icons.close;
+                            touch-target: root.mobile;
+                            enabled: !root.busy;
+                            pressed => { root.action(Action.clear-attachment, "", index); }
+                            Tooltip { text: @markdown("移除附件"); }
+                        }
+                    }
                 }
             }
         }
@@ -1346,6 +1690,10 @@ component Composer inherits Surface {
                 }
             }
         }
+        if root.workspace-choice > 0 : Detail {
+            text: "工作目录 · " + root.workspace-labels[root.workspace-choice];
+            overflow: elide;
+        }
         if !root.mobile && root.options : Surface {
             background: Theme.canvas;
             border-width: 0px;
@@ -1356,13 +1704,15 @@ component Composer inherits Surface {
                 width: max(1px, parent.width - 2 * Theme.gap);
                 height: max(1px, parent.height - 2 * Theme.gap);
                 compact: root.compact;
-                keyboard-open: root.keyboard-open;
                 busy: root.busy;
                 target <=> root.target;
                 provider-choice: root.provider-choice;
                 manage <=> root.manage;
                 allow-manage: root.allow-manage;
                 targets: root.targets;
+                workspace-labels: root.workspace-labels;
+                workspace-choice <=> root.workspace-choice;
+                workspace-terminal: root.workspace-terminal;
                 model-groups: root.model-groups;
                 default-model-available: root.default-model-available;
                 default-model: root.default-model;
@@ -1370,8 +1720,6 @@ component Composer inherits Surface {
                 effort-labels: root.effort-labels;
                 effort-status: root.effort-status;
                 effort-choice: root.effort-choice;
-                codex-choice: root.codex-choice;
-                codex-session <=> root.codex-session;
                 action(op, id, arg) => { root.action(op, id, arg); }
             }
         }
@@ -1450,13 +1798,13 @@ component Composer inherits Surface {
             }
         }
         if root.mobile : Rectangle {
-            height: Theme.touch-height + (root.mobile-multiline ? root.draft-height : 0px);
+            height: Theme.touch-height + (root.mobile-multiline ? root.mobile-editor-height : 0px);
             vertical-stretch: 0;
             mobile-editor := TextEdit {
                 x: root.mobile-multiline ? 0px : root.mobile-tools;
                 y: 0px;
-                width: root.mobile-multiline ? parent.width : max(1px, parent.width - self.x - Theme.touch-height);
-                height: root.mobile-multiline ? root.draft-height : Theme.touch-height;
+                width: root.mobile-multiline ? parent.width : max(1px, parent.width - self.x - root.mobile-actions);
+                height: root.mobile-multiline ? root.mobile-editor-height : Theme.touch-height;
                 text <=> root.draft;
                 borderless: true;
                 inset: root.mobile-multiline ? root.editor-inset : Theme.tight-gap;
@@ -1478,7 +1826,14 @@ component Composer inherits Surface {
                 icon-disc: 34px;
                 touch-target: true;
                 enabled: !root.busy;
-                pressed => { root.action(Action.attach, "", 0); }
+                selected: root.attachment-menu-open;
+                pressed => {
+                    if root.camera-available {
+                        root.attachment-menu-open = !root.attachment-menu-open;
+                    } else {
+                        root.action(Action.attach, "", 0);
+                    }
+                }
             }
             ActionButton {
                 x: root.mobile-tools - Theme.touch-height;
@@ -1493,6 +1848,24 @@ component Composer inherits Surface {
                 accessible-expandable: true;
                 accessible-expanded: root.options;
                 pressed => { root.options = !root.options; }
+            }
+            ActionButton {
+                x: parent.width - root.mobile-actions;
+                y: parent.height - self.height;
+                width: Theme.touch-height;
+                height: Theme.touch-height;
+                label: root.editor-expanded ? "收起编辑框" : "展开编辑框";
+                icon-path: root.editor-expanded ? Icons.editor-collapse : Icons.editor-expand;
+                icon-disc: 34px;
+                touch-target: true;
+                focus-on-click: false;
+                enabled: !root.busy;
+                accessible-expandable: true;
+                accessible-expanded: root.editor-expanded;
+                pressed => {
+                    root.editor-expanded = !root.editor-expanded;
+                    if !mobile-editor.has-focus { mobile-editor.focus(); }
+                }
             }
             ActionButton {
                 x: parent.width - self.width;
@@ -1552,8 +1925,24 @@ component PageHeader inherits GridLayout {
     }
 }
 
+component WorkspaceSwipe inherits SwipeGestureHandler {
+    in-out property <bool> nav-open;
+    handle-swipe-right: !root.nav-open;
+    handle-swipe-left: root.nav-open;
+    swiped => {
+        let dx = self.current-position.x - self.pressed-position.x;
+        let dy = self.current-position.y - self.pressed-position.y;
+        if abs(dx) >= 52px && abs(dx) > 1.4 * abs(dy) {
+            root.nav-open = dx > 0px;
+        }
+    }
+
+    HorizontalLayout { @children }
+}
+
 export component MainWindow inherits Window {
-    title: Theme.app-name;
+    in property <bool> qa;
+    title: root.qa ? "工作台验收" : Theme.app-name;
     icon: @image-url("mark.png");
     background: Theme.canvas;
     default-font-family: root.platform-font-family;
@@ -1595,6 +1984,12 @@ export component MainWindow inherits Window {
     in property <bool> assistant-notification-control;
     in property <[DeviceItem]> execution-devices;
     in property <[DeviceItem]> client-devices;
+    in property <bool> device-capabilities-available;
+    in-out property <string> capability-device;
+    in property <[CapabilityItem]> capability-rows;
+    in property <bool> capability-loaded;
+    in property <string> capability-hardware;
+    in property <string> capability-checked;
     in property <bool> history-available;
     in property <bool> selected-thread-archived;
     in property <bool> search-has-more;
@@ -1610,6 +2005,7 @@ export component MainWindow inherits Window {
     in property <int> request-effort-choice;
     in property <bool> file-messages;
     in property <[string]> model-settings-labels: ["DeepSeek API", "MiniMax API"];
+    in property <[bool]> model-settings-configured;
     in property <[string]> default-model-labels;
     in property <int> default-model-choice;
     in property <string> default-effort;
@@ -1618,11 +2014,9 @@ export component MainWindow inherits Window {
     in property <int> default-effort-choice;
     in property <string> default-effort-status;
     in property <bool> custom-model;
-    in property <bool> model-catalog-available;
     in property <string> model-catalog-status;
     in property <bool> model-managed;
     in property <bool> model-configured;
-    in property <bool> codex-choice;
     in property <bool> codex-local-login;
     in property <bool> codex-checking;
     in property <string> codex-status-text;
@@ -1655,6 +2049,7 @@ export component MainWindow inherits Window {
     in property <bool> research-needs-input;
     in property <bool> research-can-run;
     in property <string> selected-project;
+    in property <bool> project-delete-available;
     in property <string> selected-thread;
     in property <string> focused-job;
     in property <string> focused-version-sha;
@@ -1662,7 +2057,8 @@ export component MainWindow inherits Window {
     in property <string> project-name: "独立对话";
     in property <string> conversation-name;
     in property <string> connection-label: "未连接中枢";
-    in property <string> attachment;
+    in property <[string]> draft-attachments;
+    in property <bool> camera-available;
     in property <string> draft-status;
     in property <[string]> draft-references;
     in property <string> notice;
@@ -1707,7 +2103,6 @@ export component MainWindow inherits Window {
     in property <string> dictation-status;
     in property <bool> dictation-error;
     in-out property <string> override-model;
-    in-out property <string> codex-session;
     in-out property <int> assign-choice;
     in-out property <int> operation-choice;
     in-out property <int> research-target-choice;
@@ -1718,7 +2113,9 @@ export component MainWindow inherits Window {
     in-out property <string> timeline-note-title;
     in-out property <string> timeline-note-detail;
     in-out property <bool> preview-open;
+    in-out property <ReferencePreview> preview-reference;
     in-out property <image> preview-image;
+    in property <float> preview-pdf-aspect: 0.707;
     in property <string> preview-title;
     in property <int> preview-position;
     in property <int> preview-count;
@@ -1728,6 +2125,9 @@ export component MainWindow inherits Window {
     in property <MediaKind> preview-kind;
     in property <bool> file-hovered;
     in property <bool> ime-composing;
+    out property <bool> can-drop-material: root.connected && root.pane == Pane.materials &&
+        !root.trash-open && !root.busy && !root.settings-open && !root.nav-open &&
+        !root.preview-open && root.name-dialog == NameDialog.closed && root.selected-project != "";
     out property <bool> can-drop-attachment: root.showing-composer && root.attachments-available &&
         !root.busy && !(root.use-window-insets && root.composer-options-open);
     in property <string> focused-notice;
@@ -1738,6 +2138,9 @@ export component MainWindow inherits Window {
         (root.assistant-unread-conversation != root.selected-thread || root.pane != Pane.conversation ||
          !root.follow-latest || root.focused-job != "");
     in-out property <int> target-choice;
+    in property <[string]> workspace-labels;
+    in-out property <int> workspace-choice;
+    in property <bool> workspace-terminal;
     in-out property <int> provider-choice;
     in-out property <bool> manage-files;
     in-out property <bool> follow-latest: true;
@@ -1749,8 +2152,13 @@ export component MainWindow inherits Window {
     animate desktop-sidebar-width { duration: 160ms; easing: ease-out; }
     property <length> chat-inset: root.compact ? Theme.inset : Theme.page-inset;
     property <length> turn-gap: 1rem * (Theme.mobile ? 1 : 1.25);
-    property <length> chat-width: max(0px, root.content-width -
+    property <length> workspace-width: max(0px, root.content-width -
         (root.compact ? 0px : root.desktop-sidebar-width + Theme.divider-width));
+    property <bool> showing-reference: root.preview-open && root.preview-reference.title != "";
+    property <length> reference-panel-width: root.showing-reference && !root.compact && root.workspace-width >= 710px ?
+        clamp(root.workspace-width * 0.4, 280px, 480px) : 0px;
+    out property <bool> reference-covers-chat: root.showing-reference && root.reference-panel-width == 0px;
+    property <length> chat-width: root.workspace-width - root.reference-panel-width;
     property <length> chat-page-width: min(Theme.page-width, max(0px, root.chat-width - 2 * root.chat-inset));
     property <bool> showing-project: root.connected && !root.settings-open &&
         !root.showing-navigation && !root.dot-open && root.selected-project != "" &&
@@ -1759,7 +2167,7 @@ export component MainWindow inherits Window {
     property <bool> show-local-codex;
     out property <bool> showing-composer: root.connected && !root.settings-open && !root.showing-navigation &&
         root.pane == Pane.conversation && (!root.history-archived || root.selected-thread != "") &&
-        !root.preview-open && !root.about-open && root.name-dialog == NameDialog.closed;
+        (!root.preview-open || root.reference-panel-width > 0px) && !root.about-open && root.name-dialog == NameDialog.closed;
     property <bool> can-assign-conversation: root.use-window-insets && root.assign-available && root.selected-thread != "" &&
         (root.projects.length > 0 || root.selected-project != "");
     property <bool> has-conversation-actions: !root.dot-open && root.focused-job == "" &&
@@ -1771,9 +2179,11 @@ export component MainWindow inherits Window {
     property <bool> can-followup: root.followup-status != "" && !root.history-archived && root.focused-job == "";
     property <bool> can-jump-to-latest: !root.follow-latest && root.focused-job == "" && root.turns.length > 0;
     property <bool> chat-actions-open;
+    property <bool> project-actions-open;
     property <bool> composer-options-open;
     property <bool> about-open;
     property <image> empty-preview;
+    property <ReferencePreview> empty-reference;
     callback background-ready;
     callback preview-visibility-changed(bool);
     callback show-web-source(string);
@@ -1791,6 +2201,12 @@ export component MainWindow inherits Window {
     function request-new-project() {
         root.item-name = "";
         root.name-dialog = NameDialog.project;
+    }
+
+    function request-delete-project() {
+        root.rename-id = root.selected-project;
+        root.item-name = root.project-name;
+        root.name-dialog = NameDialog.delete-project;
     }
 
     function choose-search-scope(current-project: bool) {
@@ -1818,8 +2234,12 @@ export component MainWindow inherits Window {
             root.action(Action.rename-material, root.rename-id, 0);
         } else if root.name-dialog == NameDialog.device {
             root.action(Action.rename-device, root.rename-id, root.rename-client ? 1 : 0);
+        } else if root.name-dialog == NameDialog.capability {
+            root.action(Action.rename-device-capability, root.rename-id, 0);
         } else if root.name-dialog == NameDialog.model-key {
             root.action(Action.clear-model-key, "", 0);
+        } else if root.name-dialog == NameDialog.delete-project {
+            root.action(Action.delete-project, root.rename-id, 0);
         }
     }
 
@@ -1837,12 +2257,19 @@ export component MainWindow inherits Window {
 
     function close-options() {
         root.chat-actions-open = false;
+        root.project-actions-open = false;
         root.composer-options-open = false;
+    }
+
+    function close-reference() {
+        if root.showing-reference { root.preview-open = false; }
     }
 
     changed settings-open => {
         root.close-options();
+        if root.settings-open { root.close-reference(); }
         if !root.settings-open {
+            root.capability-device = "";
             root.model-key = "";
             root.model-base-url = "";
             root.show-all-models = false;
@@ -1853,6 +2280,9 @@ export component MainWindow inherits Window {
     }
 
     changed settings-tab => {
+        if root.settings-tab != SettingsTab.devices {
+            root.capability-device = "";
+        }
         if root.settings-tab != SettingsTab.models {
             root.model-key = "";
             root.model-base-url = "";
@@ -1867,19 +2297,36 @@ export component MainWindow inherits Window {
     }
 
     changed selected-thread => {
+        root.close-reference();
         root.close-options();
         root.dictation-cancel();
     }
 
-    changed selected-project => { root.close-options(); root.dictation-cancel(); }
+    changed selected-project => {
+        root.close-reference();
+        root.close-options();
+        root.dictation-cancel();
+    }
     changed showing-composer => { if !root.showing-composer { root.dictation-cancel(); } }
-    changed pane => { root.close-options(); }
-    changed nav-open => { root.close-options(); }
+    changed pane => { root.close-reference(); root.close-options(); }
+    changed connected => { if !root.connected { root.close-reference(); } }
+    changed nav-open => {
+        root.close-options();
+        if root.nav-open { root.close-reference(); }
+        if !root.nav-open {
+            ConversationTransfer.touch-held = false;
+            ConversationTransfer.drag-title = "";
+            ConversationTransfer.drag-from-project = false;
+        }
+    }
     changed chat-actions-open => {
-        if root.chat-actions-open { root.composer-options-open = false; }
+        if root.chat-actions-open { root.composer-options-open = false; root.project-actions-open = false; }
+    }
+    changed project-actions-open => {
+        if root.project-actions-open { root.chat-actions-open = false; root.composer-options-open = false; }
     }
     changed composer-options-open => {
-        if root.composer-options-open { root.chat-actions-open = false; }
+        if root.composer-options-open { root.chat-actions-open = false; root.project-actions-open = false; }
     }
 
     changed name-dialog => { if root.name-dialog != NameDialog.closed { root.close-options(); } }
@@ -1890,14 +2337,22 @@ export component MainWindow inherits Window {
             root.close-options();
         } else {
             root.preview-image = root.empty-preview;
+            root.preview-reference = root.empty-reference;
         }
     }
 
-    HorizontalLayout {
+    WorkspaceSwipe {
         x: root.content-insets.left;
         y: root.content-insets.top;
-        width: root.content-width;
+        width: root.content-width - root.reference-panel-width;
         height: root.content-height;
+        enabled: root.use-window-insets && root.compact && root.connected &&
+            !root.keyboard-open && !root.ime-composing && !root.file-hovered && !root.busy &&
+            !ConversationTransfer.touch-held &&
+            !root.settings-open && !root.preview-open && !root.about-open &&
+            !root.composer-options-open && !root.chat-actions-open &&
+            root.name-dialog == NameDialog.closed && (root.nav-open || root.pane == Pane.conversation);
+        nav-open <=> root.nav-open;
         if !root.compact : Sidebar {
             width: root.desktop-sidebar-width;
             collapsed <=> root.sidebar-collapsed;
@@ -1972,11 +2427,13 @@ export component MainWindow inherits Window {
                     archived: root.selected-thread-archived;
                     move-available: root.turns.length > 0 && root.has-conversation-actions && root.can-assign-conversation;
                     project-chat-available: root.showing-project;
+                    project-delete-available: root.showing-project && root.project-delete-available;
                     followup-status: root.can-followup ? root.followup-status : "";
                     followup-paused: root.followup-paused;
                     archive => { root.action(Action.archive-conversation, root.selected-thread, root.selected-thread-archived ? 0 : 1); }
                     move-chat => { root.move-current-conversation(); }
                     project-chat => { root.action(Action.new-chat, root.selected-project, 0); }
+                    delete-project => { root.request-delete-project(); }
                     toggle-followup => { root.action(Action.set-followup, root.selected-thread, root.followup-paused ? 0 : 1); }
                 }
                 if root.showing-project && !root.phone-chat : ActionButton {
@@ -1987,6 +2444,14 @@ export component MainWindow inherits Window {
                     enabled: !root.busy;
                     pressed => { root.action(Action.new-chat, root.selected-project, 0); }
                 }
+                if root.showing-project && !root.phone-chat && root.project-delete-available : ConversationMenu {
+                    label: "项目菜单";
+                    hint: @markdown("项目菜单");
+                    menu-open <=> root.project-actions-open;
+                    busy: root.busy;
+                    project-delete-available: true;
+                    delete-project => { root.request-delete-project(); }
+                }
                 if root.settings-open && root.connected : ActionButton {
                     label: root.compact ? "返回" : "返回工作区";
                     accessible-label: "返回工作区";
@@ -1994,6 +2459,15 @@ export component MainWindow inherits Window {
                     leading-icon: root.compact ? "" : Icons.back;
                     framed: false;
                     pressed => { root.settings-open = false; root.nav-open = false; }
+                }
+            }
+            if root.qa : Rectangle {
+                background: Theme.selected;
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: Theme.tight-gap;
+                    padding-left: Theme.inset;
+                    Detail { text: "验收环境"; color: Theme.brand; }
                 }
             }
             if root.notice != "" || root.reconnecting : Rectangle {
@@ -2036,18 +2510,21 @@ export component MainWindow inherits Window {
                                     label: "中枢连接";
                                     framed: false;
                                     selected: root.settings-tab == SettingsTab.center;
+                                    primary: self.selected;
                                     pressed => { root.settings-tab = SettingsTab.center; }
                                 }
                                 ActionButton {
                                     label: "模型连接";
                                     framed: false;
                                     selected: root.settings-tab == SettingsTab.models;
+                                    primary: self.selected;
                                     pressed => { root.settings-tab = SettingsTab.models; }
                                 }
                                 if root.device-overview-available : ActionButton {
                                     label: "设备";
                                     framed: false;
                                     selected: root.settings-tab == SettingsTab.devices;
+                                    primary: self.selected;
                                     pressed => { root.settings-tab = SettingsTab.devices; }
                                 }
                             }
@@ -2145,12 +2622,38 @@ export component MainWindow inherits Window {
                         if root.connected && root.settings-tab == SettingsTab.devices : VerticalLayout {
                             spacing: Theme.gap;
                             SectionTitle { text: "执行设备"; }
-                            for device in root.execution-devices : DeviceRow {
-                                device: device;
-                                editable: root.device-names-available;
-                                busy: root.busy;
-                                compact: root.compact;
-                                rename => { root.edit-device(device, false); }
+                            for device in root.execution-devices : VerticalLayout {
+                                spacing: Theme.tight-gap;
+                                DeviceRow {
+                                    device: device;
+                                    editable: root.device-names-available;
+                                    capabilities-available: root.device-capabilities-available;
+                                    capabilities-open: root.capability-device == device.id;
+                                    busy: root.busy;
+                                    compact: root.compact;
+                                    rename => { root.edit-device(device, false); }
+                                    capabilities => {
+                                        if root.capability-device == device.id {
+                                            root.capability-device = "";
+                                        } else {
+                                            root.action(Action.open-device-capabilities, device.id, 0);
+                                        }
+                                    }
+                                }
+                                if root.device-capabilities-available && device.id == root.capability-device : DeviceCapabilityPanel {
+                                    items: root.capability-rows;
+                                    hardware: root.capability-hardware;
+                                    checked-time: root.capability-checked;
+                                    loaded: root.capability-loaded;
+                                    busy: root.busy;
+                                    refresh => { root.action(Action.open-device-capabilities, device.id, 0); }
+                                    toggle(item) => { root.action(Action.toggle-device-capability, item.id, item.enabled ? 0 : 1); }
+                                    rename(item) => {
+                                        root.rename-id = item.id;
+                                        root.item-name = item.alias;
+                                        root.name-dialog = NameDialog.capability;
+                                    }
+                                }
                             }
                             if root.client-devices.length > 0 : Rule {}
                             if root.client-devices.length > 0 : SectionTitle { text: "客户端"; }
@@ -2168,6 +2671,7 @@ export component MainWindow inherits Window {
                             SectionTitle { text: "服务商"; }
                             OptionChips {
                                 choices: root.model-settings-labels;
+                                configured: root.model-settings-configured;
                                 selected-index: root.default-provider;
                                 enabled: !root.busy;
                                 selected(index) => { root.action(Action.choose-default-provider, "", index); }
@@ -2223,10 +2727,26 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.default-provider != 2 : Detail { text: root.model-status; wrap: word-wrap; }
+                            if root.model-status != "" : Detail { text: root.model-status; wrap: word-wrap; }
                             if root.model-managed && root.default-provider != 2 : VerticalLayout {
                                 alignment: start;
                                 spacing: 7px;
+                                HorizontalLayout {
+                                    spacing: Theme.gap;
+                                    cross-axis-alignment: center;
+                                    FieldLabel { text: "API 密钥"; horizontal-stretch: 1; }
+                                    if root.model-configured : Icon {
+                                        width: 16px;
+                                        height: 16px;
+                                        shape: Icons.check;
+                                        ink: Theme.success;
+                                    }
+                                    Detail {
+                                        text: root.model-configured ? "已保存" : "未保存";
+                                        color: root.model-configured ? Theme.success : Theme.muted;
+                                        font-weight: 600;
+                                    }
+                                }
                                 if root.model-custom-endpoint : LineEdit {
                                     text <=> root.model-base-url;
                                     placeholder-text: root.model-saved-base-url != "" ? root.model-saved-base-url : "API 基础地址，如 https://example.com/v1";
@@ -2336,12 +2856,6 @@ export component MainWindow inherits Window {
                                     label: "设为默认";
                                     enabled: !root.busy && root.model-can-save;
                                     pressed => { root.action(Action.save-models, "", 1); }
-                                }
-                                if root.model-catalog-available : ActionButton {
-                                    label: "更新模型";
-                                    framed: true;
-                                    enabled: !root.busy;
-                                    pressed => { root.action(Action.refresh-models, "", 0); }
                                 }
                             }
                             Rule {}
@@ -2579,6 +3093,7 @@ export component MainWindow inherits Window {
                                 compact: root.compact;
                                 mobile: root.use-window-insets;
                                 page-width: root.chat-page-width;
+                                available-height: root.content-height;
                                 keyboard-open: root.keyboard-open;
                                 desktop-shortcuts: !root.use-window-insets;
                                 options <=> root.composer-options-open;
@@ -2595,8 +3110,6 @@ export component MainWindow inherits Window {
                                 options-height-limit: root.keyboard-open ? 122px : max(142px, root.content-height * 0.41);
                                 draft <=> root.draft;
                                 placeholder: "写消息";
-                                codex-session <=> root.codex-session;
-                                codex-choice: root.codex-choice;
                                 target <=> root.target-choice;
                                 provider-choice: root.provider-choice;
                                 model-groups: root.request-model-groups;
@@ -2609,11 +3122,15 @@ export component MainWindow inherits Window {
                                 effort-choice: root.request-effort-choice;
                                 manage <=> root.manage-files;
                                 allow-manage: root.allow-manage && root.selected-project != "";
-                                attachment: root.attachment;
+                                draft-attachments: root.draft-attachments;
+                                camera-available: root.camera-available;
                                 attachments-available: root.attachments-available;
                                 file-hovered: root.file-hovered && root.can-drop-attachment;
                                 references: root.draft-references;
                                 targets: root.target-labels;
+                                workspace-labels: root.workspace-labels;
+                                workspace-choice <=> root.workspace-choice;
+                                workspace-terminal: root.workspace-terminal;
                                 model-status: root.request-model-status;
                                 busy: root.busy;
                                 action(op, id, arg) => { root.action(op, id, arg); }
@@ -2624,7 +3141,8 @@ export component MainWindow inherits Window {
                 if root.pane == Pane.materials : WorkspacePanel {
                     compact: root.compact;
                     PageHeader {
-                        title: root.trash-open ? "回收站" : "项目资料";
+                        title: root.file-hovered && root.can-drop-material ? "放开上传资料" :
+                            root.trash-open ? "回收站" : "项目资料";
                         ActionButton {
                             label: root.trash-open ? "返回资料" : "回收站";
                             icon-path: root.compact ? (root.trash-open ? Icons.back : Icons.trash) : "";
@@ -3134,16 +3652,30 @@ export component MainWindow inherits Window {
     }
 
     if root.preview-open : Modal {
-        x: root.content-insets.left;
+        x: root.content-insets.left + (root.reference-panel-width > 0px ?
+            root.content-width - root.reference-panel-width : 0px);
         y: root.content-insets.top;
-        width: root.content-width;
+        width: root.reference-panel-width > 0px ? root.reference-panel-width : root.content-width;
         height: root.content-height;
+        edge-to-edge: root.showing-reference;
+        dismiss-on-backdrop: !root.showing-reference;
         property <bool> pictured: root.preview-image.width > 0 && !root.preview-loading && root.preview-error == "";
         property <length> image-width: root.preview-image.width * 1px;
         property <length> image-height: root.preview-image.height * 1px;
-        panel-width: root.preview-kind == MediaKind.file ? 420px :
+        property <bool> pdf: root.preview-kind == MediaKind.pdf;
+        property <float> page-aspect: root.preview-pdf-aspect.clamp(0.05, 20);
+        property <length> max-panel-width: min(760px, self.width - 2 * self.panel-inset);
+        property <length> max-panel-height: min(680px, self.height - 2 * self.panel-inset);
+        property <length> page-insets: 2 * Theme.inset;
+        property <length> page-chrome: self.page-insets + 2 * Theme.gap +
+            2 * Theme.target-height(1rem, Theme.mobile);
+        property <length> page-height: max(0px, min(self.max-panel-height - self.page-chrome,
+            (self.max-panel-width - self.page-insets) / self.page-aspect));
+        panel-width: root.showing-reference ? self.width : root.preview-kind == MediaKind.file ? 420px :
+            self.pdf ? max(290px, self.page-height * self.page-aspect + self.page-insets) :
             self.pictured ? min(760px, max(350px, self.image-width + 2 * Theme.inset)) : 680px;
-        panel-height: root.preview-kind == MediaKind.file ? max(151px, 9rem) :
+        panel-height: root.showing-reference ? self.height : root.preview-kind == MediaKind.file ? max(151px, 9rem) :
+            self.pdf ? self.page-height + self.page-chrome :
             self.pictured ? min(680px, max(170px, self.image-height + 4 * Theme.inset +
                 (root.preview-count > 1 ? 2 * Theme.touch-height : Theme.touch-height))) : 655px;
         dismiss => { root.preview-open = false; }
@@ -3157,38 +3689,85 @@ export component MainWindow inherits Window {
             }
             return accept;
         }
+        if root.reference-panel-width > 0px : Rectangle {
+            width: Theme.divider-width;
+            height: parent.height;
+            background: Theme.line;
+        }
         VerticalLayout {
             padding: Theme.inset;
             spacing: Theme.gap;
             HorizontalLayout {
                 spacing: Theme.gap;
                 cross-axis-alignment: center;
+                if root.reference-covers-chat : ActionButton {
+                    label: "返回对话";
+                    icon-path: Icons.back;
+                    framed: false;
+                    touch-target: true;
+                    pressed => { root.preview-open = false; }
+                }
                 SectionTitle {
                     text: root.preview-title;
                     horizontal-stretch: 1;
                     overflow: elide;
                 }
-                ActionButton {
+                if root.preview-kind != MediaKind.none : ActionButton {
                     label: root.preview-kind == MediaKind.pages ? "下载此文件" : "下载原件";
-                    leading-icon: Icons.download;
+                    leading-icon: root.showing-reference ? "" : Icons.download;
+                    icon-path: root.showing-reference ? Icons.download : "";
                     framed: false;
+                    touch-target: root.reference-covers-chat;
                     enabled: !root.busy;
                     pressed => { root.action(Action.save-preview, "", 0); }
+                    if root.showing-reference && !root.reference-covers-chat : Tooltip {
+                        text: @markdown("下载原件");
+                    }
                 }
-                ActionButton {
-                    label: "关闭预览";
+                if !root.reference-covers-chat : ActionButton {
+                    label: root.showing-reference ? "关闭出处" : "关闭预览";
                     icon-path: Icons.close;
                     pressed => { root.preview-open = false; }
-                    Tooltip { text: @markdown("关闭预览"); }
+                    Tooltip { text: root.showing-reference ? @markdown("关闭出处") : @markdown("关闭预览"); }
                 }
             }
-            if root.preview-kind != MediaKind.file : Rectangle {
+            if root.showing-reference : Detail {
+                text: root.preview-reference.detail;
+                wrap: word-wrap;
+            }
+            if root.showing-reference : Rule {}
+            if root.preview-kind == MediaKind.none : ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: excerpt.preferred-height;
+                excerpt := VerticalLayout {
+                    width: parent.visible-width;
+                    height: self.preferred-height;
+                    spacing: Theme.gap;
+                    if root.preview-loading || root.preview-error != "" : Detail {
+                        text: root.preview-loading ? "正在加载出处…" : root.preview-error;
+                        wrap: word-wrap;
+                    }
+                    if root.preview-reference.excerpt != "" : Body {
+                        text: root.preview-reference.excerpt;
+                        wrap: word-wrap;
+                    }
+                    if root.preview-reference.url != "" : Detail {
+                        text: root.preview-reference.url;
+                        wrap: char-wrap;
+                    }
+                }
+            }
+            if root.preview-kind != MediaKind.file && root.preview-kind != MediaKind.none : Rectangle {
                 vertical-stretch: 1;
                 border-radius: Theme.control-radius;
-                background: Theme.rail;
+                background: root.preview-kind == MediaKind.pdf ||
+                    (root.showing-reference && root.preview-kind == MediaKind.image) ? transparent : Theme.rail;
                 if !root.preview-loading && root.preview-error == "" && root.preview-kind != MediaKind.document : Image {
-                    property <float> scale: min(1, parent.width / max(1px, self.source.width * 1px),
+                    property <float> fit-scale: min(parent.width / max(1px, self.source.width * 1px),
                         parent.height / max(1px, self.source.height * 1px));
+                    property <float> scale: root.preview-kind == MediaKind.pdf ? self.fit-scale : min(1, self.fit-scale);
                     width: self.source.width * 1px * self.scale;
                     height: self.source.height * 1px * self.scale;
                     x: (parent.width - self.width) / 2;
@@ -3231,7 +3810,24 @@ export component MainWindow inherits Window {
                 Icon { width: Theme.icon-size; height: Theme.icon-size; shape: Icons.file; }
                 Detail { text: "下载后可在设备上打开。"; horizontal-alignment: center; }
             }
-            if root.preview-count > 1 : HorizontalLayout {
+            if root.preview-reference.url != "" || root.preview-reference.open-original != "" : HorizontalLayout {
+                alignment: start;
+                ActionButton {
+                    label: root.preview-reference.url != "" ? "在浏览器打开" : root.preview-reference.open-original;
+                    leading-icon: root.preview-reference.url == "" ? Icons.file : "";
+                    trailing-icon: root.preview-reference.url != "" ? Icons.next : "";
+                    enabled: !root.busy;
+                    touch-target: root.reference-covers-chat;
+                    pressed => {
+                        if root.preview-reference.url != "" {
+                            root.open-message-link(root.preview-reference.url);
+                        } else {
+                            root.action(Action.open-citation-origin, "", 0);
+                        }
+                    }
+                }
+            }
+            if root.preview-count > 1 || root.preview-kind == MediaKind.pdf : HorizontalLayout {
                 alignment: center;
                 spacing: 10px;
                 cross-axis-alignment: center;
@@ -3246,9 +3842,10 @@ export component MainWindow inherits Window {
                     }
                 }
                 Detail {
-                    width: 74px;
+                    width: max(74px, 5rem);
                     horizontal-alignment: center;
-                    text: root.preview-position + " / " + root.preview-count;
+                    text: root.preview-loading && root.preview-count < 2 ? "…" :
+                        root.preview-position + " / " + root.preview-count;
                 }
                 ActionButton {
                     label: root.preview-kind == MediaKind.pdf ? "下一页" : "下一张";
@@ -3272,26 +3869,36 @@ export component MainWindow inherits Window {
         panel-width: 352px;
         panel-height: name-content.preferred-height;
         dismiss-on-backdrop: false;
-        focus-container: root.name-dialog == NameDialog.model-key;
+        focus-container: root.name-dialog == NameDialog.model-key || root.name-dialog == NameDialog.delete-project;
         dismiss => { if !root.busy { root.name-dialog = NameDialog.closed; } }
         name-content := DialogBody {
             row-gap: Theme.gap;
             Title {
                 text: root.name-dialog == NameDialog.project ? "新建项目" :
                     root.name-dialog == NameDialog.model-key ? "清除模型密钥" :
-                    root.name-dialog == NameDialog.device ? "修改设备名称" : "重命名资料";
+                    root.name-dialog == NameDialog.delete-project ? "删除项目" :
+                    root.name-dialog == NameDialog.device ? "修改设备名称" :
+                    root.name-dialog == NameDialog.capability ? "修改能力显示名" : "重命名资料";
                 wrap: word-wrap;
             }
             if root.name-dialog == NameDialog.model-key : Body {
                 text: "中心将清除这项连接保存的 API 密钥。";
             }
-            if root.name-dialog != NameDialog.model-key : LineEdit {
+            if root.name-dialog == NameDialog.delete-project : Body {
+                text: "删除「" + root.item-name + "」？项目须清空后才能删除。";
+                wrap: word-wrap;
+            }
+            if root.name-dialog != NameDialog.model-key && root.name-dialog != NameDialog.delete-project : LineEdit {
                 init => { self.focus(); }
                 text <=> root.item-name;
                 accessible-label: "名称";
-                placeholder-text: "输入名称";
+                placeholder-text: root.name-dialog == NameDialog.capability ? "留空使用默认名称" : "输入名称";
                 enabled: !root.busy;
-                accepted => { if !root.busy && root.item-name != "" { root.confirm-name(); } }
+                accepted => {
+                    if !root.busy && (root.item-name != "" || root.name-dialog == NameDialog.capability) {
+                        root.confirm-name();
+                    }
+                }
             }
             HorizontalLayout {
                 property <length> action-width: max(64px, 3.5rem);
@@ -3305,11 +3912,14 @@ export component MainWindow inherits Window {
                     pressed => { root.name-dialog = NameDialog.closed; }
                 }
                 ActionButton {
-                    label: root.name-dialog == NameDialog.model-key ? "清除" : "保存";
+                    label: root.name-dialog == NameDialog.delete-project ? "删除" :
+                        root.name-dialog == NameDialog.model-key ? "清除" : "保存";
                     min-width: parent.action-width;
                     primary: true;
-                    danger: root.name-dialog == NameDialog.model-key;
-                    enabled: !root.busy && (root.name-dialog == NameDialog.model-key || root.item-name != "");
+                    danger: root.name-dialog == NameDialog.model-key || root.name-dialog == NameDialog.delete-project;
+                    enabled: !root.busy && (root.name-dialog == NameDialog.model-key ||
+                        root.name-dialog == NameDialog.delete-project || root.name-dialog == NameDialog.capability ||
+                        root.item-name != "");
                     pressed => { root.confirm-name(); }
                 }
             }
@@ -3346,13 +3956,15 @@ export component MainWindow inherits Window {
             ConversationOptions {
                 vertical-stretch: 1;
                 compact: root.compact;
-                keyboard-open: root.keyboard-open;
                 busy: root.busy;
                 target <=> root.target-choice;
                 provider-choice: root.provider-choice;
                 manage <=> root.manage-files;
                 allow-manage: root.allow-manage && root.selected-project != "";
                 targets: root.target-labels;
+                workspace-labels: root.workspace-labels;
+                workspace-choice <=> root.workspace-choice;
+                workspace-terminal: root.workspace-terminal;
                 model-groups: root.request-model-groups;
                 default-model-available: root.request-default-available;
                 default-model: root.request-default-model;
@@ -3360,8 +3972,6 @@ export component MainWindow inherits Window {
                 effort-labels: root.request-effort-labels;
                 effort-status: root.request-effort-status;
                 effort-choice: root.request-effort-choice;
-                codex-choice: root.codex-choice;
-                codex-session <=> root.codex-session;
                 action(op, id, arg) => { root.action(op, id, arg); }
             }
         }

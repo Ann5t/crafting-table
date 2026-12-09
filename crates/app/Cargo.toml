@@ -34,6 +34,7 @@ slint = { version = "=1.19.1", default-features = false, features = ["backend-wi
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["unstable-fontique-012"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(windows)'.dependencies]

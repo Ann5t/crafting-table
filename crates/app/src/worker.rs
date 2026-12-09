@@ -1,6 +1,7 @@
 use crate::api::{
-    CloudCodex, Connection, Error, ExternalSources, MaterialHistory, ModelCatalog, Models,
-    PreparedFile, ProjectTimeline, ReferenceInput, SearchPage, State, StateUpdate, UploadField,
+    CapabilityChange, CloudCodex, Connection, DeviceCapabilities, Error, ExternalSources,
+    MaterialHistory, ModelCatalog, Models, PreparedFile, ProjectTimeline, ReferenceInput,
+    SearchPage, State, StateUpdate, UploadField,
 };
 use crate::image_upload::{self, Originals};
 use crate::{InputFile, LocalRecord, Platform, Settings};
@@ -21,19 +22,19 @@ pub(crate) struct Draft {
     pub project: Option<String>,
     pub conversation: Option<String>,
     pub target: String,
+    pub workspace_id: Option<String>,
     pub provider: String,
     pub model: String,
     pub effort: String,
-    pub attachment: Option<DraftAttachment>,
+    pub attachments: Vec<DraftAttachment>,
     pub manage_files: bool,
-    pub codex_session: Option<String>,
     pub research: Option<ResearchOrder>,
     pub references: Vec<ReferenceInput>,
 }
 
 impl Draft {
     pub fn retry_key(&self) -> Option<String> {
-        if self.attachment.is_some() || self.research.is_some() || !self.references.is_empty() {
+        if !self.attachments.is_empty() || self.research.is_some() || !self.references.is_empty() {
             return None;
         }
         let request = serde_json::to_vec(&(
@@ -44,7 +45,8 @@ impl Draft {
             &self.provider,
             &self.model,
             self.manage_files,
-            &self.codex_session,
+            // Preserve the retry key for drafts already staged without a manual session.
+            Option::<&str>::None,
         ))
         .ok()?;
         let mut digest = Sha256::new();
@@ -52,6 +54,10 @@ impl Draft {
         if !self.effort.is_empty() {
             digest.update([1]);
             digest.update(&self.effort);
+        }
+        if let Some(workspace) = &self.workspace_id {
+            digest.update([2]);
+            digest.update(workspace);
         }
         Some(format!("{:x}", digest.finalize()))
     }
@@ -61,6 +67,7 @@ impl Draft {
 pub(crate) struct DraftAttachment(Arc<StagedAttachment>);
 
 struct StagedAttachment {
+    id: String,
     name: String,
     file: Mutex<PreparedFile>,
     image_preview: Option<Value>,
@@ -69,6 +76,7 @@ struct StagedAttachment {
 impl DraftAttachment {
     pub fn new(file: PreparedFile, image_preview: Option<Value>) -> Self {
         Self(Arc::new(StagedAttachment {
+            id: Uuid::new_v4().to_string(),
             name: file.name.clone(),
             file: Mutex::new(file),
             image_preview,
@@ -119,33 +127,38 @@ pub(crate) enum ExternalSourceChange {
 
 pub(crate) enum AttachmentInput {
     Picker,
+    Camera,
     #[cfg(not(target_os = "android"))]
-    Path(PathBuf),
-    Stream(InputFile),
+    Paths(Vec<PathBuf>),
+    Streams(Vec<InputFile>),
 }
 
 impl AttachmentInput {
-    fn open(self, platform: &dyn Platform) -> Result<Option<InputFile>, Error> {
+    fn open(self, platform: &dyn Platform, multiple: bool) -> Result<Vec<InputFile>, Error> {
         match self {
-            Self::Picker => Ok(platform.pick_input()?),
-            Self::Stream(file) => Ok(Some(file)),
+            Self::Picker => Ok(platform.pick_inputs(multiple)?),
+            Self::Camera => Ok(platform.take_photo()?.into_iter().collect()),
+            Self::Streams(files) => Ok(files),
             #[cfg(not(target_os = "android"))]
-            Self::Path(path) => {
-                let error = "无法读取拖入的文件。";
-                if !path.metadata().is_ok_and(|metadata| metadata.is_file()) {
-                    return Err("请选择一个文件。".into());
-                }
-                let file = File::open(&path).map_err(|_| error)?;
-                let name = path
-                    .file_name()
-                    .ok_or(error)?
-                    .to_string_lossy()
-                    .into_owned();
-                Ok(Some(InputFile {
-                    name,
-                    read: Box::new(file),
-                }))
-            }
+            Self::Paths(paths) => paths
+                .into_iter()
+                .map(|path| {
+                    let error = "无法读取拖入的文件。";
+                    if !path.metadata().is_ok_and(|metadata| metadata.is_file()) {
+                        return Err("请选择一个文件。".into());
+                    }
+                    let file = File::open(&path).map_err(|_| error)?;
+                    let name = path
+                        .file_name()
+                        .ok_or(error)?
+                        .to_string_lossy()
+                        .into_owned();
+                    Ok(InputFile {
+                        name,
+                        read: Box::new(file),
+                    })
+                })
+                .collect(),
         }
     }
 }
@@ -157,16 +170,21 @@ pub(crate) enum Command {
     Connect(Settings),
     SignOut(String),
     Refresh(Option<String>, Option<String>),
-    Attach(AttachmentInput),
+    Attach {
+        input: AttachmentInput,
+        limit: usize,
+    },
     Submit(Box<Submission>),
     CreateProject {
         name: String,
         id: String,
     },
+    DeleteProject(String),
     Upload {
         project: String,
         previous: Option<(String, u64)>,
         streaming: bool,
+        input: AttachmentInput,
     },
     Download {
         path: Vec<String>,
@@ -202,6 +220,10 @@ pub(crate) enum Command {
         client: bool,
         id: String,
         name: String,
+    },
+    DeviceCapabilities {
+        device: String,
+        change: Option<CapabilityChange>,
     },
     SaveChatMaterial {
         project: String,
@@ -243,6 +265,7 @@ pub(crate) enum Command {
     PdfPreview {
         path: Vec<String>,
         page: u16,
+        thumbnail: bool,
     },
     StopReply(String),
     RetryJob {
@@ -284,12 +307,17 @@ pub(crate) enum Event {
     },
     SignedOut(Option<String>),
     Snapshot(StateUpdate),
-    Attached(DraftAttachment),
+    Attached(Vec<DraftAttachment>),
+    MaterialsUploaded {
+        count: usize,
+        issue: Option<Error>,
+    },
     Submitted {
         id: String,
         conversation: String,
     },
     CreatedProject(String),
+    DeletedProject(String),
     MaterialHistory {
         project: String,
         id: String,
@@ -345,6 +373,10 @@ pub(crate) enum Event {
     Downloaded,
     ModelsSaved,
     DeviceRenamed,
+    DeviceCapabilities {
+        report: DeviceCapabilities,
+        changed: bool,
+    },
     Cancelled,
 }
 
@@ -387,7 +419,7 @@ impl<'a> Worker<'a> {
             Command::Restore { url } => self.restore(url),
             Command::Connect(mut settings) => {
                 let connection = Connection::new(&settings)?;
-                let state = connection.verify(self.client_id.as_deref())?;
+                let state = connection.verify(self.client_id.as_deref(), self.platform.is_qa())?;
                 settings.url = settings.url.trim().to_owned();
                 let url = settings.url.clone();
                 let warning = self.platform.store_settings(&settings).err();
@@ -442,7 +474,7 @@ impl<'a> Worker<'a> {
                 return Err("请输入所填中心地址对应的管理凭据。".into());
             }
             let connection = Connection::new(&settings)?;
-            let state = connection.verify(self.client_id.as_deref())?;
+            let state = connection.verify(self.client_id.as_deref(), self.platform.is_qa())?;
             return Ok(self.linked(connection, state, url, true, None));
         }
         if !saved {
@@ -456,7 +488,7 @@ impl<'a> Worker<'a> {
             });
         }
         match Connection::new(&settings).and_then(|connection| {
-            let state = connection.verify(self.client_id.as_deref())?;
+            let state = connection.verify(self.client_id.as_deref(), self.platform.is_qa())?;
             Ok((connection, state))
         }) {
             Ok((connection, state)) => Ok(self.linked(connection, state, url, saved, None)),
@@ -528,6 +560,10 @@ impl<'a> Worker<'a> {
                 )?;
                 Ok(Event::DeviceRenamed)
             }
+            Command::DeviceCapabilities { device, change } => Ok(Event::DeviceCapabilities {
+                report: connection.device_capabilities(&device, change.as_ref())?,
+                changed: change.is_some(),
+            }),
             Command::SaveChatMaterial { project, job, part } => {
                 connection.post(
                     &["api", "projects", &project, "materials", "from-chat"],
@@ -535,17 +571,25 @@ impl<'a> Worker<'a> {
                 )?;
                 Ok(Event::Changed("已加入项目资料。"))
             }
-            Command::Attach(input) => {
-                let Some(source) = input.open(self.platform)? else {
+            Command::Attach { input, limit } => {
+                let sources = input.open(self.platform, true)?;
+                if sources.is_empty() {
                     return Ok(Event::Cancelled);
-                };
+                }
+                if sources.len() > limit {
+                    return Err(format!("这条消息还可添加 {limit} 份附件。").into());
+                }
                 progress("正在读取所选附件…");
-                let file = PreparedFile::new(self.platform, source)?;
-                let image_preview = self
-                    .originals
-                    .as_ref()
-                    .and_then(|_| image_upload::preview(&file));
-                Ok(Event::Attached(DraftAttachment::new(file, image_preview)))
+                let mut attachments = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let file = PreparedFile::new(self.platform, source)?;
+                    let image_preview = self
+                        .originals
+                        .as_ref()
+                        .and_then(|_| image_upload::preview(&file));
+                    attachments.push(DraftAttachment::new(file, image_preview));
+                }
+                Ok(Event::Attached(attachments))
             }
             Command::Submit(submission) => {
                 let fields = &submission.draft;
@@ -560,11 +604,11 @@ impl<'a> Worker<'a> {
                     "model": fields.model,
                     "manage_files": fields.manage_files
                 });
+                if let Some(workspace) = &fields.workspace_id {
+                    value["workspace_id"] = json!(workspace);
+                }
                 if !fields.effort.is_empty() {
                     value["effort"] = json!(fields.effort);
-                }
-                if let Some(session) = &fields.codex_session {
-                    value["session"] = json!(session);
                 }
                 if let Some(research) = &fields.research {
                     value["operation"] = json!(research.operation);
@@ -576,7 +620,23 @@ impl<'a> Worker<'a> {
                 if !fields.references.is_empty() {
                     value["references"] = json!(fields.references);
                 }
-                if let Some(attachment) = &fields.attachment {
+                if fields.attachments.len() > 1 {
+                    progress("正在上传附件并提交消息…");
+                    let mut files = fields
+                        .attachments
+                        .iter()
+                        .map(|attachment| {
+                            let file = attachment
+                                .0
+                                .file
+                                .lock()
+                                .map_err(|_| "该附件已不可用，请重新选择。")?
+                                .duplicate()?;
+                            Ok((attachment.0.id.as_str(), file))
+                        })
+                        .collect::<Result<Vec<_>, Error>>()?;
+                    connection.post_attachments(self.platform, value, &mut files)?;
+                } else if let Some(attachment) = fields.attachments.first() {
                     let mut file = attachment
                         .0
                         .file
@@ -626,41 +686,67 @@ impl<'a> Worker<'a> {
                 connection.post(&["api", "projects"], &json!({"id": id, "name": name}))?;
                 Ok(Event::CreatedProject(id))
             }
+            Command::DeleteProject(id) => {
+                connection.delete_project(&id)?;
+                Ok(Event::DeletedProject(id))
+            }
             Command::Upload {
                 project,
                 previous,
                 streaming,
+                input,
             } => {
-                let Some(source) = self.platform.pick_input()? else {
+                let sources = input.open(self.platform, previous.is_none())?;
+                let total = sources.len();
+                if total == 0 {
                     return Ok(Event::Cancelled);
-                };
-                progress("正在读取所选资料…");
-                let mut file = PreparedFile::material(self.platform, source, streaming)?;
-                let id = previous
-                    .as_ref()
-                    .map_or_else(|| Uuid::new_v4().to_string(), |(id, _)| id.clone());
-                let revision = previous.as_ref().map(|(_, revision)| *revision);
-                progress("正在上传资料…");
-                if streaming {
-                    connection.put_material(&project, &id, revision, file)?;
-                } else {
-                    let value = match revision {
-                        Some(revision) => {
-                            json!({"action":"replace","id":id,"revision":revision,"name":file.name})
+                }
+                if total > crate::MAX_IMPORTED_FILES {
+                    return Err(
+                        format!("一次最多上传 {} 份资料。", crate::MAX_IMPORTED_FILES).into(),
+                    );
+                }
+                let mut issue = None;
+                let mut count = 0;
+                progress("正在上传所选资料…");
+                for source in sources {
+                    let result = (|| -> Result<(), Error> {
+                        let mut file = PreparedFile::material(self.platform, source, streaming)?;
+                        let (id, revision) = previous.as_ref().map_or_else(
+                            || (Uuid::new_v4().to_string(), None),
+                            |(id, revision)| (id.clone(), Some(*revision)),
+                        );
+                        if streaming {
+                            connection.put_material(&project, &id, revision, file)
+                        } else {
+                            let value = match revision {
+                                Some(revision) => {
+                                    json!({"action":"replace","id":id,"revision":revision,"name":file.name})
+                                }
+                                None => json!({"action":"upload","id":id,"name":file.name}),
+                            };
+                            connection.post_file(
+                                self.platform,
+                                &["api", "projects", &project, "materials"],
+                                value,
+                                UploadField::Material,
+                                &mut file,
+                            )
                         }
-                        None => json!({"action":"upload","id":id,"name":file.name}),
-                    };
-                    connection.post_file(
-                        self.platform,
-                        &["api", "projects", &project, "materials"],
-                        value,
-                        UploadField::Material,
-                        &mut file,
-                    )?;
+                    })();
+                    match result {
+                        Ok(()) => count += 1,
+                        Err(error) if previous.is_some() || error.unauthorized() => {
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            issue.get_or_insert(error);
+                        }
+                    }
                 }
                 Ok(match previous {
                     Some((id, _)) => Event::MaterialReplaced { project, id },
-                    None => Event::Changed("资料已上传。"),
+                    None => Event::MaterialsUploaded { count, issue },
                 })
             }
             Command::Download { path, name } => {
@@ -836,9 +922,13 @@ impl<'a> Worker<'a> {
                 let image = connection.image_preview(&path)?;
                 Ok(Event::Preview { pages: None, image })
             }
-            Command::PdfPreview { path, page } => {
+            Command::PdfPreview {
+                path,
+                page,
+                thumbnail,
+            } => {
                 let path: Vec<_> = path.iter().map(String::as_str).collect();
-                let (image, pages) = connection.pdf_preview(&path, page)?;
+                let (image, pages) = connection.pdf_preview(&path, page, thumbnail)?;
                 Ok(Event::Preview { pages, image })
             }
             Command::StopReply(job) => {

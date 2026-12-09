@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::HashMap};
 
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd, utils::TextMergeStream};
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_render::{RenderOptions, render_to_png};
 use ratex_types::{color::Color, math_style::MathStyle};
@@ -9,7 +9,7 @@ use slint::{Image, Model, ModelRc, SharedString, StyledText};
 use crate::{
     MessageBlock, MessageBlockKind, MessageCell, MessageSpan, MessageTableRow,
     api::decode_preview,
-    view::{rows, safe_source_url},
+    view::{parse_source_url, rows},
 };
 
 const MARKDOWN: Options = Options::ENABLE_TABLES
@@ -67,7 +67,7 @@ pub(crate) fn render(
     let mut prose = Inline::default();
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut quotes = 0;
-    let mut events = Parser::new_ext(&normalized, MARKDOWN);
+    let mut events = TextMergeStream::new(Parser::new_ext(&normalized, MARKDOWN));
     while let Some(event) = events.next() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
@@ -109,6 +109,7 @@ pub(crate) fn render(
                 blocks.push(MessageBlock {
                     kind: MessageBlockKind::Code,
                     text: StyledText::from_plain_text(&code),
+                    code_needs_fallback: !code.is_ascii(),
                     ..Default::default()
                 });
             }
@@ -262,6 +263,27 @@ impl Inline {
         }
     }
 
+    fn linkify(&mut self, mut text: &str) {
+        if self.marks.iter().any(|mark| matches!(mark, Mark::Link(_))) {
+            self.literal(text);
+            return;
+        }
+        while let Some((start, end, add_scheme)) = bare_link(text) {
+            self.literal(&text[..start]);
+            let label = &text[start..end];
+            let address = if add_scheme {
+                Cow::Owned(format!("https://{label}"))
+            } else {
+                Cow::Borrowed(label)
+            };
+            self.open(Mark::Link(link_destination(&address)));
+            self.literal(label);
+            self.close();
+            text = &text[end..];
+        }
+        self.literal(text);
+    }
+
     fn open(&mut self, mark: Mark) {
         self.markup.push_str(mark.start());
         self.marks.push(mark);
@@ -279,17 +301,15 @@ impl Inline {
             Event::Start(Tag::Emphasis) => self.open(Mark::Italic),
             Event::Start(Tag::Strikethrough) => self.open(Mark::Strike),
             Event::Start(Tag::Link { dest_url, .. }) => {
-                let url = safe_source_url(&dest_url)
-                    .and_then(|value| reqwest::Url::parse(value).ok())
-                    .map(|url| url.to_string().replace('<', "%3C").replace('>', "%3E"));
-                self.open(Mark::Link(url));
+                self.open(Mark::Link(link_destination(&dest_url)));
             }
             Event::End(
                 TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link,
             ) => {
                 self.close();
             }
-            Event::Text(text) | Event::InlineHtml(text) | Event::Html(text) => self.literal(&text),
+            Event::Text(text) => self.linkify(&text),
+            Event::InlineHtml(text) | Event::Html(text) => self.literal(&text),
             Event::Code(text) => {
                 self.plain.push_str(&text);
                 let fence = "\x60".repeat(
@@ -344,6 +364,61 @@ impl Inline {
         self.marks.clear();
         std::mem::take(&mut self.spans)
     }
+}
+
+fn link_destination(address: &str) -> Option<String> {
+    let url = parse_source_url(address)?;
+    Some(
+        url.as_str()
+            .replace('&', "&amp;")
+            .replace('<', "%3C")
+            .replace('>', "%3E"),
+    )
+}
+
+// Match a URL in prose without taking the surrounding sentence punctuation.
+fn bare_link(text: &str) -> Option<(usize, usize, bool)> {
+    for (start, _) in text.match_indices(['h', 'H', 'w', 'W']) {
+        if text[..start].ends_with(|ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '@'))
+        {
+            continue;
+        }
+        let tail = &text[start..];
+        let Some(prefix) = ["https://", "http://", "www."].into_iter().find(|prefix| {
+            tail.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        }) else {
+            continue;
+        };
+        let body = &tail[prefix.len()..];
+        let mut parentheses = 0;
+        let mut brackets = 0;
+        let end = body
+            .char_indices()
+            .find_map(|(offset, ch)| {
+                match ch {
+                    '(' => parentheses += 1,
+                    '[' => brackets += 1,
+                    ')' if parentheses > 0 => parentheses -= 1,
+                    ']' if brackets > 0 => brackets -= 1,
+                    ')' | ']' | '<' | '>' | '"' | '\'' | '{' | '}' | '，' | '。' | '！' | '？'
+                    | '；' | '：' | '、' | '（' | '）' | '【' | '】' | '《' | '》' | '〈'
+                    | '〉' | '「' | '」' | '『' | '』' | '“' | '”' | '‘' | '’' | '…' =>
+                    {
+                        return Some(offset);
+                    }
+                    _ if ch.is_whitespace() || ch.is_control() => return Some(offset),
+                    _ => {}
+                }
+                None
+            })
+            .unwrap_or(body.len());
+        let body = body[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if !body.is_empty() {
+            return Some((start, start + prefix.len() + body.len(), prefix == "www."));
+        }
+    }
+    None
 }
 
 struct Formulas {
@@ -525,6 +600,20 @@ fn closing_offsets<'a>(source: &'a str, delimiter: &'a str) -> impl Iterator<Ite
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::platform::{
+        Platform, WindowAdapter, WindowEvent,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    };
+    use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel};
+    use std::rc::Rc;
+
+    struct TestWindow(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for TestWindow {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
 
     const SAMPLE: &str = r"# 验收标题
 
@@ -581,6 +670,17 @@ let math = r\$\frac{1}{2}\$;
     }
 
     #[test]
+    fn code_blocks_keep_directory_tree_glyphs_and_select_the_bundled_font() {
+        let markdown = "```\n项目资料/\n├── 本地.md\n└── 图片/\n```";
+        let block = render(markdown, None).row_data(0).unwrap();
+        assert!(block.code_needs_fallback);
+        assert_eq!(
+            block.text,
+            StyledText::from_plain_text("项目资料/\n├── 本地.md\n└── 图片/")
+        );
+    }
+
+    #[test]
     fn streamed_math_closes_in_place_and_reuses_its_rendered_image() {
         let first = render(r"目前 \(E=mc^", None);
         assert_eq!(first.row_count(), 1);
@@ -608,6 +708,46 @@ let math = r\$\frac{1}{2}\$;
     }
 
     #[test]
+    fn prose_links_keep_parameters_and_exclude_surrounding_punctuation() {
+        let source = "\
+打开（https://example.org/guide_(v2)?k_v=12&amp;lang=zh#start），\
+再看 [发布说明][ref]、<https://example.org/download> 和 www.example.net。
+
+[ref]: https://example.org/release";
+        let expected = "\
+打开（[https://example.org/guide_(v2)?k_v=12&amp;lang=zh#start](<https://example.org/guide_(v2)?k_v=12&amp;lang=zh#start>)），\
+再看 [发布说明](https://example.org/release)、[https://example.org/download](https://example.org/download) \
+和 [www.example.net](https://www.example.net/)。";
+        let actual = render(source, None);
+        assert_eq!(actual.row_count(), 1);
+        assert_eq!(
+            actual.row_data(0).unwrap().spans.row_data(0).unwrap().text,
+            StyledText::from_markdown(expected).unwrap(),
+        );
+    }
+
+    #[test]
+    fn urls_in_code_or_with_embedded_credentials_stay_as_text() {
+        let markdown = "\x60https://example.org\x60，https://user:password@example.org\n\n\
+                        \x60\x60\x60\nhttps://example.org\n\x60\x60\x60";
+        let actual = render(markdown, None);
+        let first = actual.row_data(0).unwrap().spans.row_data(0).unwrap().text;
+        assert_eq!(
+            first,
+            StyledText::from_markdown(
+                "\x60https://example.org\x60，https://user:password@example.org"
+            )
+            .unwrap(),
+        );
+        let code = actual.row_data(1).unwrap();
+        assert_eq!(code.kind, MessageBlockKind::Code);
+        assert_eq!(
+            code.text,
+            StyledText::from_plain_text("https://example.org")
+        );
+    }
+
+    #[test]
     fn questionable_markup_does_not_create_an_unsafe_link_or_hide_following_text() {
         let blocks = render(
             "[本地](file:///private) [脚本](javascript:alert) 正文",
@@ -628,21 +768,79 @@ let math = r\$\frac{1}{2}\$;
     }
 
     #[test]
-    fn shared_native_layout_draws_inline_and_display_math_at_phone_and_desktop_widths() {
-        use slint::platform::{
-            Platform, WindowAdapter, WindowEvent,
-            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-        };
-        use slint::{ComponentHandle, PhysicalSize, Rgb8Pixel};
-        use std::rc::Rc;
+    fn chat_links_dispatch_by_click_in_desktop_and_mobile_layouts() {
+        use slint::{LogicalPosition, platform::PointerEventButton};
+        use std::cell::RefCell;
 
-        struct TestWindow(Rc<MinimalSoftwareWindow>);
-        impl Platform for TestWindow {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-                Ok(self.0.clone())
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestWindow(window.clone()))).unwrap();
+        let ui = crate::MainWindow::new().unwrap();
+        ui.set_connected(true);
+        ui.set_settings_open(false);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        ui.on_open_message_link({
+            let actions = actions.clone();
+            move |url| actions.borrow_mut().push(url)
+        });
+        ui.show().unwrap();
+        for (mobile, width) in [(false, 1080), (true, 400)] {
+            ui.set_use_window_insets(mobile);
+            window.set_size(PhysicalSize::new(width, 640));
+            // Exercise the same native callback from the user bubble and a live assistant reply.
+            let prompt = "https://example.org/start";
+            let reply = "[显示说明](https://example.org/guide/?page=1&lang=zh)";
+            ui.set_turns(rows(vec![crate::TimelineItem {
+                id: "links".into(),
+                prompt: prompt.into(),
+                prompt_blocks: render(prompt, None),
+                live_reply: reply.into(),
+                live_blocks: render(reply, None),
+                ..Default::default()
+            }]));
+            ui.window().request_redraw();
+            let mut pixels = vec![Rgb8Pixel::default(); width as usize * 640];
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width as usize);
+            });
+
+            let mut links = Vec::new();
+            for y in 55..300 {
+                let row = &pixels[y * width as usize..(y + 1) * width as usize];
+                // Links have a solid underline in the theme's link color.
+                if links
+                    .last()
+                    .is_none_or(|(_, previous_y)| y > previous_y + 20)
+                    && let Some((x, _)) = row.windows(10).enumerate().find(|(x, run)| {
+                        *x > if mobile { 10 } else { 300 }
+                            && run.iter().all(|p| (p.r, p.g, p.b) == (0x2e, 0x51, 0x41))
+                    })
+                {
+                    links.push((x, y));
+                }
             }
+            assert_eq!(
+                links.len(),
+                2,
+                "expected two visible links, mobile={mobile}: {links:?}"
+            );
+            for (x, y) in links {
+                let position = LogicalPosition::new(x as f32 + 7., y as f32 - 4.);
+                let button = PointerEventButton::Left;
+                ui.window()
+                    .dispatch_event(WindowEvent::PointerPressed { position, button });
+                ui.window()
+                    .dispatch_event(WindowEvent::PointerReleased { position, button });
+            }
+            assert_eq!(
+                actions.take(),
+                [prompt, "https://example.org/guide/?page=1&lang=zh"].map(SharedString::from),
+                "clicked links, mobile={mobile}",
+            );
         }
+    }
 
+    #[test]
+    fn shared_native_layout_draws_inline_and_display_math_at_phone_and_desktop_widths() {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(TestWindow(window.clone()))).unwrap();
         let ui = crate::MainWindow::new().unwrap();
@@ -685,6 +883,49 @@ let math = r\$\frac{1}{2}\$;
                     && p.g > p.b.saturating_add(45)
                     && p.g > p.r.saturating_add(45)),
                 "bracket-delimited display formula at width {width}"
+            );
+        }
+
+        let raman = r"入射光和散射光的波数差叫作**拉曼位移**，通常用 \(\mathrm{cm}^{-1}\) 表示。位移的大小对应分子或晶格的振动能级差，因此一组拉曼峰可以像指纹一样帮助识别物质。例如，金刚石的典型拉曼峰位于约 \(\textcolor{blue}{1332\,\mathrm{cm}^{-1}}\)。";
+        ui.set_follow_latest(false);
+        ui.set_conversation_offset(0.);
+        ui.set_use_window_insets(true);
+        ui.set_turns(rows(vec![crate::TimelineItem {
+            id: "landscape-formula".into(),
+            status: "已完成".into(),
+            detail: "Linux AMD64 · 中枢 · 测试模型".into(),
+            result: raman.into(),
+            result_blocks: render(raman, None),
+            ..Default::default()
+        }]));
+        for (width, height, scale) in [(1368, 640, 1.8), (1080, 520, 1.5), (960, 480, 1.5)] {
+            ui.window().dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+            window.set_size(PhysicalSize::new(width, height));
+            let mut pixels = vec![Rgb8Pixel::default(); (width * height) as usize];
+            ui.window().request_redraw();
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width as usize);
+            });
+
+            let mut viewport = pixels.chunks_exact(width as usize).enumerate();
+            let formula_bottom = viewport
+                .clone()
+                .rposition(|(_, row)| {
+                    row.iter().any(|p| {
+                        p.b > 170 && p.b > p.r.saturating_add(45) && p.b > p.g.saturating_add(45)
+                    })
+                })
+                .expect("the last inline formula is visible");
+            let metadata_top = viewport
+                .position(|(y, row)| {
+                    y > 48 && row.iter().any(|p| (p.r, p.g, p.b) == (0x61, 0x68, 0x5e))
+                })
+                .expect("the execution metadata is visible below the message");
+            assert!(
+                formula_bottom < metadata_top,
+                "the formula at row {formula_bottom} overlaps metadata at {metadata_top} in {width} × {height}"
             );
         }
     }

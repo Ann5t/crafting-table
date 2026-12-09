@@ -34,26 +34,26 @@ pub(crate) struct DraftReference {
 /// Attachment files and one-time options stay available while the app is open.
 #[derive(Default)]
 pub(crate) struct ComposerDraft {
-    pub attachment: Option<DraftAttachment>,
+    pub attachments: Vec<DraftAttachment>,
     pub references: Vec<DraftReference>,
     pub target: Option<String>,
+    pub workspace_id: Option<String>,
     pub provider: i32,
     pub model: String,
     pub effort: String,
-    pub codex_session: String,
     pub manage_files: bool,
     pub pending: Option<Submission>,
 }
 
 impl ComposerDraft {
     fn is_empty(&self) -> bool {
-        self.attachment.is_none()
+        self.attachments.is_empty()
             && self.references.is_empty()
             && self.target.is_none()
+            && self.workspace_id.is_none()
             && self.provider == 0
             && self.model.is_empty()
             && self.effort.is_empty()
-            && self.codex_session.is_empty()
             && !self.manage_files
             && self.pending.is_none()
     }
@@ -419,7 +419,7 @@ mod tests {
         drafts.stash_composer(
             first.clone(),
             ComposerDraft {
-                attachment: Some(original.clone()),
+                attachments: vec![original.clone()],
                 references: vec![DraftReference {
                     input: ReferenceInput {
                         kind: "material".into(),
@@ -439,7 +439,7 @@ mod tests {
         drafts.stash_composer(
             blank.clone(),
             ComposerDraft {
-                attachment: Some(later.clone()),
+                attachments: vec![later.clone()],
                 ..ComposerDraft::default()
             },
         );
@@ -461,7 +461,7 @@ mod tests {
         };
         assert_eq!(drafts.text(&moved), "Summarize this.");
         let restored = drafts.take_composer(&moved).unwrap();
-        assert!(restored.attachment.as_ref() == Some(&original));
+        assert!(restored.attachments == [original]);
         assert_eq!(restored.references[0].input.revision, Some(2));
         assert_eq!(restored.target.as_deref(), Some("device-id"));
         assert_eq!(restored.provider, 2);
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(restored.effort, "high");
         assert!(drafts.take_composer(&moved).is_none());
         let restored_blank = drafts.take_composer(&blank).unwrap();
-        assert!(restored_blank.attachment.as_ref() == Some(&later));
+        assert!(restored_blank.attachments == [later]);
         drafts.finish();
     }
 
@@ -504,7 +504,7 @@ mod tests {
             Ok(())
         }
 
-        fn pick_input(&self) -> Result<Option<crate::InputFile>, String> {
+        fn pick_inputs(&self, _multiple: bool) -> Result<Vec<crate::InputFile>, String> {
             unreachable!()
         }
 

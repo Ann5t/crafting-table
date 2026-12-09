@@ -1,4 +1,6 @@
-use super::{App, JsonInput, SMALL_JSON, download, payload, preview_permit, render_preview};
+use super::{
+    App, JsonInput, PreviewQuery, SMALL_JSON, download, payload, preview_permit, render_preview,
+};
 use crate::{
     discovery,
     error::{Problem, Result},
@@ -9,8 +11,9 @@ use crate::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
+    http::StatusCode,
     response::Response,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,6 +21,7 @@ use serde_json::Value;
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/api/conversations/{id}/project", post(associate))
+        .route("/api/projects/{p}", delete(delete_project))
         .route("/api/projects/{p}/timeline", get(timeline).post(note))
         .route("/api/projects/{p}/sources", get(sources).post(edit_source))
         .route(
@@ -38,6 +42,13 @@ pub(super) fn routes() -> Router<App> {
             get(version_text),
         )
         .layer(DefaultBodyLimit::max(SMALL_JSON))
+}
+
+async fn delete_project(State(app): State<App>, Path(id): Path<String>) -> Result<StatusCode> {
+    app.store
+        .run(move |_, db| crate::library::delete_empty_project(db, &id))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn associate(
@@ -117,6 +128,7 @@ async fn version(
 async fn version_preview(
     State(app): State<App>,
     Path((project, id, revision, page)): Path<(String, String, i64, u16)>,
+    Query(query): Query<PreviewQuery>,
 ) -> Result<Response> {
     if page == 0 {
         return Err(Problem::missing("未找到该预览页。"));
@@ -129,7 +141,7 @@ async fn version_preview(
     if !previews::is_pdf(&artifact) {
         return Err(Problem::missing("该版本没有 PDF 预览。可下载原件查看。"));
     }
-    render_preview(artifact, page, false, permit).await
+    render_preview(artifact, page, query.thumbnail, permit).await
 }
 
 async fn version_text(

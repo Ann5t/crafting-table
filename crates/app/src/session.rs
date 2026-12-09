@@ -1,6 +1,6 @@
 use crate::api::{
-    CloudCodex, Error, MaterialHistory, ModelCatalog, Models, ProjectEvent, ReferenceInput,
-    SearchHit, Source, State, StateUpdate, connection_code,
+    CapabilityChange, CloudCodex, Error, MaterialHistory, ModelCatalog, Models, ProjectEvent,
+    ReferenceInput, SearchHit, Source, State, StateUpdate, connection_code,
 };
 use crate::drafts::{Attempt, ComposerDraft, DraftReference, Drafts, Location};
 use crate::media::{self, Gallery, MediaItem};
@@ -8,16 +8,16 @@ use crate::model_providers::{self, COMPATIBLE_API, PROVIDERS, Route};
 use crate::replies::Replies;
 use crate::view::{
     device_options, effort_name, model_name, page_name, provider_name, render,
-    render_external_sources, render_history, render_materials, render_model_connection,
-    render_search, render_timeline, rows, safe_source_url,
+    render_device_capabilities, render_external_sources, render_history, render_materials,
+    render_model_connection, render_search, render_timeline, rows, safe_source_url,
 };
 use crate::worker::{
     AttachmentInput, Command, Draft, DraftAttachment, Event, ExternalSourceChange,
     ModelConnectionChange, ResearchOrder, SearchQuery, Submission, Worker,
 };
 use crate::{
-    Action, ConversationTransfer, FileDrop, MainWindow, ModelGroup, NameDialog, Pane, Platform,
-    Settings, SettingsTab,
+    Action, ConversationTransfer, FileDrop, InputFile, MAX_IMPORTED_FILES, MainWindow, MediaKind,
+    ModelGroup, NameDialog, Pane, Platform, ReferencePreview, Settings, SettingsTab,
 };
 use slint::{ComponentHandle, DataTransfer, Image, SharedString, Timer, TimerMode};
 use std::cell::RefCell;
@@ -126,8 +126,10 @@ enum Flight {
     User,
     Poll,
     ModelCatalog(&'static str),
+    FetchModels,
     CloudCodex,
     Preview(u64),
+    PreviewThumbnail(u64),
     Thumbnail,
 }
 
@@ -150,7 +152,7 @@ struct Session {
     pending_submission: Option<Submission>,
     submit_after_draft: Option<(u64, Box<Submission>)>,
     submitted_job: Option<String>,
-    attachment: Option<DraftAttachment>,
+    attachments: Vec<DraftAttachment>,
     draft_references: Vec<DraftReference>,
     pending_project: Option<(String, String)>,
     last_url: String,
@@ -158,6 +160,7 @@ struct Session {
     search_hits: Vec<SearchHit>,
     search_offset: Option<u64>,
     targets: Vec<String>,
+    workspaces: Vec<(String, String)>,
     model_catalogs: BTreeMap<&'static str, Option<ModelCatalog>>,
     cloud_codex: CloudCodex,
     next_cloud_poll: Instant,
@@ -171,13 +174,24 @@ struct Session {
     timeline_next_offset: Option<u32>,
     pending_timeline: Option<TimelineDraft>,
     gallery: Option<Gallery>,
+    preview_origin: Option<Origin>,
     preview_version: u64,
     pending_thumbnail: Option<MediaItem>,
-    pending_drop: Option<(i64, Location)>,
+    pending_drop: Option<(i64, ImportTarget)>,
+    pending_share: Vec<InputFile>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ImportTarget {
+    Chat(Location),
+    Project(String),
 }
 
 pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
+    let qa = platform.is_qa();
+    ui.set_qa(qa);
+    ui.set_camera_available(platform.supports_camera());
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_assistant_notification_control(cfg!(target_os = "android"));
     ui.set_codex_local_login(platform.supports_local_codex());
@@ -186,7 +200,14 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     }
     #[cfg(target_os = "android")]
     {
-        ui.set_platform_font_family("Noto Sans CJK SC".into());
+        let cjk = "Noto Sans CJK SC";
+        // Slint renders inline Markdown code with generic monospace instead of the window font.
+        let mut fonts = slint::fontique_012::shared_collection();
+        if let Some(family) = fonts.family_id(cjk) {
+            use slint::fontique_012::fontique::GenericFamily;
+            fonts.append_generic_families(GenericFamily::Monospace, std::iter::once(family));
+        }
+        ui.set_platform_font_family(cjk.into());
         ui.set_use_window_insets(true);
         ui.global::<crate::Theme>().set_mobile(true);
         let preview_platform = Arc::clone(&platform);
@@ -257,7 +278,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         pending_submission: None,
         submit_after_draft: None,
         submitted_job: None,
-        attachment: None,
+        attachments: Vec::new(),
         draft_references: Vec::new(),
         pending_project: None,
         last_url: String::new(),
@@ -265,6 +286,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         search_hits: Vec::new(),
         search_offset: None,
         targets: Vec::new(),
+        workspaces: Vec::new(),
         model_catalogs: BTreeMap::new(),
         cloud_codex: CloudCodex::default(),
         next_cloud_poll: Instant::now(),
@@ -278,9 +300,11 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         timeline_next_offset: None,
         pending_timeline: None,
         gallery: None,
+        preview_origin: None,
         preview_version: 0,
         pending_thumbnail: None,
         pending_drop: None,
+        pending_share: Vec::new(),
     }));
 
     let timer = Rc::new(Timer::default());
@@ -318,27 +342,6 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     let deadline = timer.clone();
     ui.on_action(move |action, id, arg| {
         if let Some(ui) = weak.upgrade() {
-            if action == Action::OpenCitation
-                && let Some(url) = owner
-                    .borrow()
-                    .state
-                    .jobs
-                    .iter()
-                    .find(|job| job.id == id.as_str())
-                    .and_then(|job| selected(&job.references, arg))
-                    .and_then(|source| source.url.as_deref())
-                    .filter(|url| url.starts_with("https://"))
-                    .and_then(safe_source_url)
-            {
-                if cfg!(target_os = "android") {
-                    if let Err(error) = codex_platform.open_browser(url) {
-                        notice(&ui, &error, true);
-                    }
-                } else {
-                    ui.invoke_show_web_source(url.into());
-                }
-                return;
-            }
             if action == Action::CloudCodexOpen {
                 if !ui.get_cloud_codex_code().is_empty()
                     && let Err(error) =
@@ -369,7 +372,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         }
     });
     #[cfg(all(windows, target_arch = "x86_64"))]
-    let dictation = crate::dictation::bind(&ui, {
+    let dictation = crate::dictation::bind(&ui, qa, {
         let session = session.clone();
         move || session.borrow().draft_location()
     });
@@ -420,6 +423,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         for event in dropped.try_iter() {
             session.file_drop(&ui, event);
         }
+        session.receive_shared_files(&ui);
         session.receive_replies(&ui);
         session.drafts.flush_due();
         session.resume_submission(&ui);
@@ -452,6 +456,7 @@ fn watch_desktop_events(ui: &MainWindow, session: Rc<RefCell<Session>>, timer: R
 
     let weak = ui.as_weak();
     let mut mouse_move = None;
+    let dropped_paths = Rc::new(RefCell::new(Vec::new()));
     ui.window().on_winit_window_event(move |_, event| {
         if let Some(ui) = weak.upgrade() {
             match event {
@@ -502,9 +507,27 @@ fn watch_desktop_events(ui: &MainWindow, session: Rc<RefCell<Session>>, timer: R
                 WindowEvent::HoveredFile(_) => ui.set_file_hovered(true),
                 WindowEvent::HoveredFileCancelled => ui.set_file_hovered(false),
                 WindowEvent::DroppedFile(path) => {
-                    let mut session = session.borrow_mut();
-                    session.attach_dropped(&ui, Ok(AttachmentInput::Path(path.clone())));
-                    session.arm_timer(&ui, &timer);
+                    let mut paths = dropped_paths.borrow_mut();
+                    if paths.is_empty() {
+                        let weak = ui.as_weak();
+                        let paths = dropped_paths.clone();
+                        let session = session.clone();
+                        let timer = timer.clone();
+                        let original_target = session.borrow().import_target(&ui);
+                        Timer::single_shot(Duration::from_millis(35), move || {
+                            let paths = std::mem::take(&mut *paths.borrow_mut());
+                            if let Some(ui) = weak.upgrade() {
+                                let mut session = session.borrow_mut();
+                                if session.import_target(&ui) == original_target {
+                                    session.attach_dropped(&ui, Ok(AttachmentInput::Paths(paths)));
+                                    session.arm_timer(&ui, &timer);
+                                }
+                            }
+                        });
+                    }
+                    if paths.len() <= MAX_IMPORTED_FILES {
+                        paths.push(path.clone());
+                    }
                 }
                 _ => {}
             }
@@ -561,42 +584,95 @@ impl Session {
         self.replies_refresh |= self.replies.receive(&self.state, ui);
     }
 
+    fn import_target(&self, ui: &MainWindow) -> Option<ImportTarget> {
+        if ui.get_can_drop_material() {
+            Some(ImportTarget::Project(self.project.clone()))
+        } else if ui.get_can_drop_attachment() {
+            self.draft_location().map(ImportTarget::Chat)
+        } else {
+            None
+        }
+    }
+
     fn file_drop(&mut self, ui: &MainWindow, event: FileDrop) {
         match event {
             FileDrop::Hover(active) => ui.set_file_hovered(active),
             FileDrop::Started(ticket) => {
-                self.pending_drop = self
-                    .draft_location()
-                    .filter(|_| ui.get_can_drop_attachment())
-                    .map(|location| (ticket, location));
+                self.pending_drop = self.import_target(ui).map(|target| (ticket, target));
             }
-            FileDrop::Finished(ticket, file) => {
+            FileDrop::Finished(ticket, files) => {
                 if self
                     .pending_drop
                     .as_ref()
                     .is_some_and(|(id, _)| *id == ticket)
-                    && self.pending_drop.take().map(|(_, location)| location)
-                        == self.draft_location()
                 {
-                    self.attach_dropped(ui, file.map(AttachmentInput::Stream));
+                    let original = self.pending_drop.take().map(|(_, target)| target);
+                    if original == self.import_target(ui) {
+                        self.attach_dropped(ui, files.map(AttachmentInput::Streams));
+                    } else {
+                        notice(ui, "放入前对话或项目已经切换。请在目标页面重新拖入。", true);
+                    }
+                } else if !ui.get_busy() {
+                    notice(ui, "打开对话或项目资料后再拖入文件。", true);
                 }
             }
+            FileDrop::Shared(Ok(mut files)) => {
+                if self.pending_share.len() + files.len() > MAX_IMPORTED_FILES {
+                    notice(ui, "请先处理已分享的文件。一次最多接收 12 份。", true);
+                } else {
+                    self.pending_share.append(&mut files);
+                    if !ui.get_showing_composer() {
+                        notice(ui, "已收到分享的文件。打开一段对话即可添加。", false);
+                    } else if self.pending_share.len() + self.attachments.len() > MAX_IMPORTED_FILES
+                    {
+                        notice(ui, "已收到分享的文件。移除部分已有附件后即可添加。", false);
+                    }
+                }
+            }
+            FileDrop::Shared(Err(error)) => notice(ui, &error, true),
         }
     }
 
-    fn attach_dropped(&mut self, ui: &MainWindow, file: Result<AttachmentInput, String>) {
+    fn receive_shared_files(&mut self, ui: &MainWindow) {
+        if self.pending_share.is_empty()
+            || !ui.get_can_drop_attachment()
+            || self.draft_location().is_none()
+        {
+            return;
+        }
+        let limit = MAX_IMPORTED_FILES.saturating_sub(self.attachments.len());
+        if self.pending_share.len() > limit {
+            return;
+        }
+        let input = AttachmentInput::Streams(std::mem::take(&mut self.pending_share));
+        self.dispatch(ui, Command::Attach { input, limit }, Flight::User);
+    }
+
+    fn attach_dropped(&mut self, ui: &MainWindow, files: Result<AttachmentInput, String>) {
         ui.set_file_hovered(false);
-        if !ui.get_can_drop_attachment() {
+        let Some(target) = self.import_target(ui) else {
             return;
-        }
-        if !ui.get_attachment().is_empty() {
-            notice(ui, "一次可添加一个附件，请先移除当前附件。", true);
-            return;
-        }
-        match file {
-            Ok(input) => self.dispatch(ui, Command::Attach(input), Flight::User),
-            Err(error) => notice(ui, &error, true),
-        }
+        };
+        let input = match files {
+            Ok(input) => input,
+            Err(error) => {
+                notice(ui, &error, true);
+                return;
+            }
+        };
+        let command = match target {
+            ImportTarget::Chat(_) => Command::Attach {
+                input,
+                limit: MAX_IMPORTED_FILES.saturating_sub(self.attachments.len()),
+            },
+            ImportTarget::Project(project) => Command::Upload {
+                project,
+                previous: None,
+                streaming: self.state.supports("streamed_materials"),
+                input,
+            },
+        };
+        self.dispatch(ui, command, Flight::User);
     }
 
     fn load_thumbnail(&mut self, ui: &MainWindow) {
@@ -614,15 +690,43 @@ impl Session {
         }
     }
 
+    fn open_gallery(&mut self, ui: &MainWindow, gallery: Gallery) {
+        self.preview_origin = None;
+        ui.set_preview_reference(ReferencePreview::default());
+        self.gallery = Some(gallery);
+        self.request_preview(ui);
+    }
+
     fn request_preview(&mut self, ui: &MainWindow) {
         if let Some(gallery) = &self.gallery {
             self.preview_version = self.preview_version.wrapping_add(1);
-            let command = gallery.request(ui, self.state.supports("attachment_preview"));
+            if !ui.get_preview_open() {
+                ui.set_preview_pdf_aspect(0.707);
+            }
+            let thumbnail = gallery.is_pdf() && self.state.supports("progressive_pdf_preview");
+            let command = gallery.request(ui, self.state.supports("attachment_preview"), thumbnail);
             ui.set_preview_open(true);
             if let Some(command) = command {
-                self.dispatch(ui, command, Flight::Preview(self.preview_version));
+                let flight = if thumbnail {
+                    Flight::PreviewThumbnail(self.preview_version)
+                } else {
+                    Flight::Preview(self.preview_version)
+                };
+                self.dispatch(ui, command, flight);
             }
         }
+    }
+
+    fn sharpen_pdf(&mut self, ui: &MainWindow) -> bool {
+        if self.deferred.is_none()
+            && let Some(command) = self.gallery.as_ref().and_then(|gallery| {
+                gallery.command(self.state.supports("attachment_preview"), false)
+            })
+        {
+            self.dispatch(ui, command, Flight::Preview(self.preview_version));
+            return true;
+        }
+        false
     }
 
     fn can_poll(&self, ui: &MainWindow) -> bool {
@@ -684,9 +788,13 @@ impl Session {
         }
     }
 
-    fn set_attachment(&mut self, ui: &MainWindow, attachment: Option<DraftAttachment>) {
-        ui.set_attachment(attachment.as_ref().map_or("", DraftAttachment::name).into());
-        self.attachment = attachment;
+    fn render_draft_attachments(&self, ui: &MainWindow) {
+        ui.set_draft_attachments(rows(
+            self.attachments
+                .iter()
+                .map(|file| file.name().into())
+                .collect(),
+        ));
     }
 
     fn stash_composer(&mut self, ui: &MainWindow) {
@@ -694,7 +802,7 @@ impl Session {
             return;
         };
         let target = self.target_id(ui).map(str::to_owned);
-        let codex_session = ui.get_codex_session().to_string();
+        let workspace_id = self.workspace_id(ui).map(str::to_owned);
         let manage_files = ui.get_manage_files();
         // These controls bind directly to the UI, so compare their current choices before
         // retaining a request ID for a send whose acknowledgment may have been lost.
@@ -704,12 +812,8 @@ impl Session {
                 return false;
             }
             let unchanged = draft.target == target.as_deref().unwrap_or("auto")
-                && draft.manage_files == (manage_files && ui.get_allow_manage())
-                && draft
-                    .codex_session
-                    .as_deref()
-                    .unwrap_or("")
-                    .eq_ignore_ascii_case(codex_session.trim());
+                && draft.workspace_id == workspace_id
+                && draft.manage_files == (manage_files && ui.get_allow_manage());
             if !unchanged {
                 self.drafts.clear_attempt(&location);
             }
@@ -718,13 +822,13 @@ impl Session {
         self.drafts.stash_composer(
             location,
             ComposerDraft {
-                attachment: self.attachment.take(),
+                attachments: std::mem::take(&mut self.attachments),
                 references: std::mem::take(&mut self.draft_references),
                 target,
+                workspace_id,
                 provider: ui.get_provider_choice(),
                 model: ui.get_override_model().to_string(),
                 effort: ui.get_request_effort().to_string(),
-                codex_session,
                 manage_files,
                 pending,
             },
@@ -742,13 +846,15 @@ impl Session {
         self.pending_submission = draft.pending;
         self.draft_references = draft.references;
         self.render_draft_references(ui);
-        self.set_attachment(ui, draft.attachment);
+        self.attachments = draft.attachments;
+        self.render_draft_attachments(ui);
         ui.set_provider_choice(draft.provider);
         ui.set_override_model(draft.model.into());
         ui.set_request_effort(draft.effort.into());
-        ui.set_codex_session(draft.codex_session.into());
         ui.set_manage_files(draft.manage_files);
+        ui.set_workspace_choice(0);
         self.update_dispatch_options(ui, draft.target.as_deref());
+        self.update_workspaces(ui, draft.workspace_id.as_deref());
         self.render_draft_status(ui);
     }
 
@@ -805,6 +911,52 @@ impl Session {
                     name: name.to_owned(),
                 }
             }
+            Action::OpenDeviceCapabilities => {
+                if !self.state.supports("device_capabilities")
+                    || !self
+                        .state
+                        .devices
+                        .iter()
+                        .any(|device| device.id == id && device.registered)
+                {
+                    return;
+                }
+                notice(ui, "", false);
+                if ui.get_capability_device() != id {
+                    ui.set_capability_device(id.into());
+                    ui.set_capability_checked("".into());
+                    ui.set_capability_hardware("".into());
+                    ui.set_capability_rows(rows(Vec::new()));
+                    ui.set_capability_loaded(false);
+                }
+                Command::DeviceCapabilities {
+                    device: id.to_owned(),
+                    change: None,
+                }
+            }
+            Action::ToggleDeviceCapability | Action::RenameDeviceCapability => {
+                let device = ui.get_capability_device();
+                if device.is_empty() || !self.state.supports("device_capabilities") {
+                    return;
+                }
+                let editing_name = action == Action::RenameDeviceCapability;
+                let alias = ui.get_item_name();
+                let alias = alias.trim();
+                if editing_name
+                    && (alias.chars().count() > 48 || alias.chars().any(char::is_control))
+                {
+                    notice(ui, "能力名称最多可填写 48 个字符。", true);
+                    return;
+                }
+                Command::DeviceCapabilities {
+                    device: device.to_string(),
+                    change: Some(CapabilityChange {
+                        capability: id.to_owned(),
+                        enabled: (!editing_name).then_some(arg == 1),
+                        alias: editing_name.then(|| alias.to_owned()),
+                    }),
+                }
+            }
             Action::OpenAssistant => {
                 self.open_assistant(ui);
                 return;
@@ -840,10 +992,24 @@ impl Session {
                 self.open_chat(ui, None, id);
                 return;
             }
-            Action::Attach => Command::Attach(AttachmentInput::Picker),
+            Action::Attach | Action::TakePhoto => Command::Attach {
+                input: if action == Action::TakePhoto {
+                    AttachmentInput::Camera
+                } else {
+                    AttachmentInput::Picker
+                },
+                limit: MAX_IMPORTED_FILES.saturating_sub(self.attachments.len()),
+            },
             Action::ClearAttachment => {
+                let Ok(index) = usize::try_from(arg) else {
+                    return;
+                };
+                if index >= self.attachments.len() {
+                    return;
+                }
                 let target = self.target_id(ui).map(str::to_owned);
-                self.set_attachment(ui, None);
+                self.attachments.remove(index);
+                self.render_draft_attachments(ui);
                 self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
                 return;
@@ -867,11 +1033,10 @@ impl Session {
                 ui.set_provider_choice(arg);
                 ui.set_override_model("".into());
                 ui.set_request_effort("".into());
-                ui.set_codex_session("".into());
                 self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
                 self.request_model_catalogs = true;
-                self.load_model_catalog(ui, false);
+                self.load_model_catalog(ui);
                 return;
             }
             Action::ChooseRequestModel => {
@@ -889,14 +1054,21 @@ impl Session {
                     return;
                 };
                 let target = self.target_id(ui).map(str::to_owned);
-                if id != prior {
-                    ui.set_codex_session("".into());
-                }
                 ui.set_provider_choice(index as i32 + 1);
                 ui.set_override_model(model.as_str().into());
                 ui.set_request_effort("".into());
                 self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
+                return;
+            }
+            Action::ChooseRequestTarget => {
+                self.invalidate_submission();
+                self.update_workspaces(ui, Some(crate::workspaces::CONVERSATION_DIRECTORY));
+                return;
+            }
+            Action::ChooseWorkspace => {
+                self.invalidate_submission();
+                self.render_workspace_terminal(ui);
                 return;
             }
             Action::ChooseRequestEffort => {
@@ -918,7 +1090,7 @@ impl Session {
             }
             Action::LoadRequestModels => {
                 self.request_model_catalogs = true;
-                self.load_model_catalog(ui, false);
+                self.load_model_catalog(ui);
                 return;
             }
             Action::Submit => {
@@ -958,19 +1130,24 @@ impl Session {
                 ui.set_name_dialog(NameDialog::Closed);
                 Command::CreateProject { name, id }
             }
+            Action::DeleteProject => {
+                if !self.state.supports("project_delete") || id.is_empty() {
+                    return;
+                }
+                ui.set_name_dialog(NameDialog::Closed);
+                Command::DeleteProject(id.to_owned())
+            }
             Action::Upload => Command::Upload {
                 project: self.project.clone(),
                 previous: None,
                 streaming: self.state.supports("streamed_materials"),
+                input: AttachmentInput::Picker,
             },
             Action::OpenMaterial => {
                 if let Some((name, path)) = self.material_file(id) {
-                    self.gallery = Some(Gallery::stored_file(
-                        name,
-                        path,
-                        self.state.supports("material_preview"),
-                    ));
-                    self.request_preview(ui);
+                    let gallery =
+                        Gallery::stored_file(name, path, self.state.supports("material_preview"));
+                    self.open_gallery(ui, gallery);
                 }
                 return;
             }
@@ -1037,8 +1214,7 @@ impl Session {
             },
             Action::PreviewMedia => {
                 if let Some(gallery) = Gallery::open(ui, id, arg) {
-                    self.gallery = Some(gallery);
-                    self.request_preview(ui);
+                    self.open_gallery(ui, gallery);
                 }
                 return;
             }
@@ -1090,10 +1266,18 @@ impl Session {
                 }
             }
             Action::DownloadAttachment => {
-                let Some(job) = self.state.jobs.iter().find(|job| job.id == id) else {
+                let Some(name) = self.state.jobs.iter().find_map(|job| {
+                    if job.id == id {
+                        job.filename.as_ref()
+                    } else {
+                        job.extra_attachments
+                            .iter()
+                            .find(|file| file.id == id)
+                            .map(|file| &file.name)
+                    }
+                }) else {
                     return;
                 };
-                let Some(name) = &job.filename else { return };
                 Command::Download {
                     path: vec![
                         "api".into(),
@@ -1141,7 +1325,7 @@ impl Session {
                 ui.set_default_effort_edited(false);
                 self.next_cloud_poll = Instant::now();
                 self.render_connection(ui);
-                self.load_model_catalog(ui, false);
+                self.load_model_catalog(ui);
                 return;
             }
             Action::ChooseDefaultModel => {
@@ -1173,7 +1357,19 @@ impl Session {
                 return;
             }
             Action::RefreshModels => {
-                self.load_model_catalog(ui, arg == 0);
+                let Some(provider) = model_providers::get(id).map(|definition| definition.id)
+                else {
+                    return;
+                };
+                if !self.can_fetch_models(provider) || !self.provider_ready(provider) {
+                    return;
+                }
+                let command = if provider == "codex" {
+                    Command::ReadCloudCodex
+                } else {
+                    Command::ReadModels(provider)
+                };
+                self.dispatch(ui, command, Flight::FetchModels);
                 return;
             }
             Action::CloudCodexLogin => {
@@ -1221,6 +1417,7 @@ impl Session {
                     project: self.project.clone(),
                     previous: Some((id.clone(), revision)),
                     streaming: self.state.supports("streamed_materials"),
+                    input: AttachmentInput::Picker,
                 }
             }
             Action::PreviewVersion | Action::DownloadVersion | Action::ResearchWithVersion => {
@@ -1246,22 +1443,14 @@ impl Session {
                     self.begin_research(ui, Some(file));
                     return;
                 }
-                let path = vec![
-                    "api".into(),
-                    "projects".into(),
-                    self.project.clone(),
-                    "materials".into(),
-                    material.clone(),
-                    "versions".into(),
-                    revision.to_string(),
-                ];
+                let path = material_path(&self.project, material, Some(revision));
                 if action == Action::PreviewVersion {
-                    self.gallery = Some(Gallery::stored_file(
+                    let gallery = Gallery::stored_file(
                         &version.name,
                         path,
                         self.state.supports("material_preview"),
-                    ));
-                    self.request_preview(ui);
+                    );
+                    self.open_gallery(ui, gallery);
                     return;
                 }
                 Command::Download {
@@ -1308,12 +1497,12 @@ impl Session {
             }
             Action::OpenOutput => {
                 if let Some((file, path)) = self.output_version(id, arg) {
-                    self.gallery = Some(Gallery::stored_file(
+                    let gallery = Gallery::stored_file(
                         &file.name,
                         path,
                         self.state.supports("material_preview"),
-                    ));
-                    self.request_preview(ui);
+                    );
+                    self.open_gallery(ui, gallery);
                 }
                 return;
             }
@@ -1322,13 +1511,21 @@ impl Session {
                     && let Some(project) = job.project.as_ref().or(job.dot_project.as_ref())
                     && let Some(source) = selected(&job.sources, arg)
                 {
-                    let (project, material, sha, revision) = (
-                        project.clone(),
-                        source.id.clone(),
-                        source.sha.clone(),
-                        source.revision,
-                    );
-                    self.open_material(ui, project, material, sha, revision);
+                    let origin = Origin {
+                        kind: "material".into(),
+                        id: source.id.clone(),
+                        project: project.clone(),
+                        conversation: String::new(),
+                        sha: source.sha.clone(),
+                        revision: source.revision,
+                        archived: false,
+                    };
+                    let preview = ReferencePreview {
+                        title: source.name.as_str().into(),
+                        detail: format!("资料 · {}", crate::view::source_detail(source)).into(),
+                        ..Default::default()
+                    };
+                    self.open_reference(ui, origin, preview);
                 }
                 return;
             }
@@ -1345,6 +1542,38 @@ impl Session {
                         revision: source.revision,
                         archived: false,
                     };
+                    let preview = ReferencePreview {
+                        title: if source.title.is_empty() {
+                            "出处".into()
+                        } else {
+                            source.title.as_str().into()
+                        },
+                        detail: crate::view::citation_detail(source).into(),
+                        excerpt: source.excerpt.as_str().into(),
+                        url: source
+                            .url
+                            .as_deref()
+                            .filter(|url| url.starts_with("https://"))
+                            .and_then(safe_source_url)
+                            .unwrap_or_default()
+                            .into(),
+                        open_original: match source.kind.as_str() {
+                            "chat" | "artifact" => "打开原对话",
+                            "notice" | "decision" => "打开原记录",
+                            _ => "",
+                        }
+                        .into(),
+                    };
+                    self.open_reference(ui, origin, preview);
+                }
+                return;
+            }
+            Action::OpenCitationOrigin => {
+                if ui.get_preview_open()
+                    && !ui.get_preview_reference().open_original.is_empty()
+                    && let Some(origin) = self.preview_origin.take()
+                {
+                    ui.set_preview_open(false);
                     self.open_origin(ui, origin);
                 }
                 return;
@@ -1547,9 +1776,13 @@ impl Session {
     }
 
     fn submission(&mut self, ui: &MainWindow) -> Option<Submission> {
-        let attachment = self.attachment.clone();
+        let attachments = self.attachments.clone();
+        if attachments.len() > 1 && !self.state.supports("attachment_batches") {
+            notice(ui, "中枢升级后可在一条消息里发送多份附件。", true);
+            return None;
+        }
         let prompt = ui.get_draft().to_string();
-        if (prompt.trim().is_empty() && attachment.is_none()) || prompt.chars().count() > 12_000 {
+        if (prompt.trim().is_empty() && attachments.is_empty()) || prompt.chars().count() > 12_000 {
             notice(ui, "问题需包含 1 到 12000 个字符。", true);
             return None;
         }
@@ -1558,41 +1791,27 @@ impl Session {
             return None;
         }
         let target = self.target_id(ui).unwrap_or("auto").to_owned();
+        let workspace_id = self
+            .workspace_id(ui)
+            .filter(|_| !prompt.trim().is_empty())
+            .map(str::to_owned);
         let provider = composer_provider(ui.get_provider_choice());
         let model = ui.get_override_model().trim().to_owned();
         if model.chars().count() > 120 {
             notice(ui, "模型 ID 长度不能超过 120 个字符。", true);
             return None;
         }
-        let codex_session = ui.get_codex_session();
-        let use_codex =
-            provider == "codex" || (provider.is_empty() && self.state.default == "codex");
-        let codex_session = if use_codex && !codex_session.trim().is_empty() {
-            match Uuid::parse_str(codex_session.trim()) {
-                Ok(id) => Some(id.to_string()),
-                Err(_) => {
-                    notice(
-                        ui,
-                        "请输入已绑定的 Codex 会话 UUID，或留空开启新会话。",
-                        true,
-                    );
-                    return None;
-                }
-            }
-        } else {
-            None
-        };
         let draft = Draft {
             prompt,
             project: nonempty(&self.project),
             conversation: nonempty(&self.conversation),
             target,
+            workspace_id,
             provider: provider.to_owned(),
             model,
             effort: ui.get_request_effort().to_string(),
-            attachment,
+            attachments,
             manage_files: ui.get_manage_files() && ui.get_allow_manage(),
-            codex_session,
             research: None,
             references: self
                 .draft_references
@@ -1626,14 +1845,68 @@ impl Session {
         selected(&self.targets, ui.get_target_choice().checked_sub(1)?).map(String::as_str)
     }
 
+    fn workspace_id(&self, ui: &MainWindow) -> Option<&str> {
+        let index = ui.get_workspace_choice().checked_sub(1)?;
+        selected(&self.workspaces, index).map(|(id, _)| id.as_str())
+    }
+
+    fn update_workspaces(&mut self, ui: &MainWindow, preserve: Option<&str>) {
+        let device = self
+            .target_id(ui)
+            .and_then(|target| self.state.devices.iter().find(|device| device.id == target))
+            .filter(|_| {
+                self.state.supports("workspace_tools")
+                    && !self
+                        .state
+                        .dot
+                        .as_ref()
+                        .is_some_and(|dot| dot.conversation == self.conversation)
+            });
+        self.workspaces = device
+            .into_iter()
+            .flat_map(|device| &device.caps)
+            .filter_map(|cap| crate::workspaces::directory(cap))
+            .take(crate::workspaces::MAX_DIRECTORIES + 1)
+            .map(|(id, name)| (id.to_owned(), name.to_owned()))
+            .collect();
+        let options = if self.workspaces.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(SharedString::from("关闭工作目录"))
+                .chain(
+                    self.workspaces
+                        .iter()
+                        .map(|(_, name)| SharedString::from(name.as_str())),
+                )
+                .collect()
+        };
+        ui.set_workspace_labels(rows(options));
+        let choice = preserve.and_then(|id| self.workspaces.iter().position(|item| item.0 == id));
+        ui.set_workspace_choice(combo_index(choice));
+        self.render_workspace_terminal(ui);
+    }
+
+    fn render_workspace_terminal(&self, ui: &MainWindow) {
+        let current_chat = self.workspace_id(ui) == Some(crate::workspaces::CONVERSATION_DIRECTORY);
+        let available = self
+            .target_id(ui)
+            .and_then(|target| self.state.devices.iter().find(|device| device.id == target))
+            .is_some_and(|device| {
+                device.supports(crate::workspaces::TERMINAL)
+                    || (current_chat && device.supports(crate::workspaces::WINDOWS_TERMINAL))
+            });
+        ui.set_workspace_terminal(available);
+    }
+
     fn update_dispatch_options(&mut self, ui: &MainWindow, preserve: Option<&str>) {
+        let workspace = self.workspace_id(ui).map(str::to_owned);
         let selected_provider = composer_provider(ui.get_provider_choice());
         let capability = if selected_provider.is_empty() {
             &self.state.default
         } else {
             selected_provider
         };
-        let has_attachment = !ui.get_attachment().is_empty();
+        let has_attachment = !self.attachments.is_empty();
         self.targets = self
             .state
             .devices
@@ -1652,7 +1925,7 @@ impl Session {
             keep.and_then(|index| i32::try_from(index + 1).ok())
                 .unwrap_or(0),
         );
-        ui.set_codex_choice(capability == "codex");
+        self.update_workspaces(ui, workspace.as_deref());
     }
 
     fn model_connection_change(
@@ -1817,6 +2090,14 @@ impl Session {
         }
     }
 
+    fn can_fetch_models(&self, provider: &str) -> bool {
+        if provider == "codex" {
+            self.state.supports("cloud_codex") && self.cloud_codex.worker == "ready"
+        } else {
+            self.state.supports("model_catalog")
+        }
+    }
+
     fn render_request_models(&self, ui: &MainWindow) {
         let chosen = composer_provider(ui.get_provider_choice());
         let override_model = ui.get_override_model();
@@ -1850,7 +2131,8 @@ impl Session {
                     ""
                 };
                 let choices = self.request_models(provider, current);
-                if choices.is_empty() {
+                let can_fetch = self.can_fetch_models(provider);
+                if choices.is_empty() && !can_fetch {
                     return None;
                 }
                 let saved = self.state.models.get(provider);
@@ -1858,6 +2140,7 @@ impl Session {
                     id: provider.into(),
                     label: provider_name(provider).into(),
                     active: connection == provider,
+                    can_fetch,
                     selected: if overridden {
                         choices.iter().position(|id| id == current).unwrap_or(0) as i32
                     } else {
@@ -1909,7 +2192,7 @@ impl Session {
                 .map_or(0, |index| 2 + index as i32),
         });
         let status = if matches!(self.active, Some(Flight::ModelCatalog(_))) {
-            "正在更新可选模型…"
+            "正在获取可选模型…"
         } else if groups.is_empty() {
             "请在「设置 → 模型连接」接入服务并选择模型。"
         } else if !usable {
@@ -1984,7 +2267,6 @@ impl Session {
         } else {
             choice.unwrap_or(0)
         } as i32);
-        ui.set_model_catalog_available(provider != "codex" && self.state.supports("model_catalog"));
         let status = if provider == "codex" {
             if self.cloud_codex.worker == "ready" && self.cloud_codex.models.is_empty() {
                 "正在等待云端 Codex 的模型列表。"
@@ -2007,9 +2289,9 @@ impl Session {
                 Some(None)
                     if self.active == Some(Flight::ModelCatalog(provider)) || ui.get_busy() =>
                 {
-                    "正在更新模型…"
+                    "正在获取模型…"
                 }
-                Some(None) => "模型列表暂未更新，可以继续使用当前模型。",
+                Some(None) => "暂未获取到模型列表，可以继续使用当前模型。",
                 None => "",
             }
         };
@@ -2075,7 +2357,7 @@ impl Session {
         }
     }
 
-    fn load_model_catalog(&mut self, ui: &MainWindow, retry: bool) {
+    fn load_model_catalog(&mut self, ui: &MainWindow) {
         if !ui.get_connected() || !self.state.supports("model_catalog") {
             return;
         }
@@ -2090,18 +2372,13 @@ impl Session {
             return;
         }
         if self.cloud_codex_visible(ui) {
-            if retry {
-                self.next_cloud_poll = Instant::now();
-            }
             self.poll_cloud_codex(ui);
             return;
         }
         let settings_provider = in_settings
             .then(|| setting_provider(ui.get_default_provider()))
             .filter(|provider| *provider != "codex");
-        let provider = if retry {
-            settings_provider.filter(|provider| self.active != Some(Flight::ModelCatalog(provider)))
-        } else if self.active.is_some() {
+        let provider = if self.active.is_some() {
             None
         } else {
             settings_provider
@@ -2120,12 +2397,11 @@ impl Session {
         };
         let Some(provider) = provider else { return };
         self.model_catalogs.entry(provider).or_insert(None);
-        let flight = if retry {
-            Flight::User
-        } else {
-            Flight::ModelCatalog(provider)
-        };
-        self.dispatch(ui, Command::ReadModels(provider), flight);
+        self.dispatch(
+            ui,
+            Command::ReadModels(provider),
+            Flight::ModelCatalog(provider),
+        );
         self.render_connection(ui);
         self.render_request_models(ui);
     }
@@ -2134,17 +2410,11 @@ impl Session {
         let file = self.state.materials.iter().find(|material| {
             material.id == id && material.project == self.project && material.status == "active"
         })?;
-        let mut path = vec![
-            "api".into(),
-            "projects".into(),
-            self.project.clone(),
-            "materials".into(),
-            id.to_owned(),
-        ];
-        if self.state.supports("material_history") {
-            path.extend(["versions".into(), file.revision.to_string()]);
-        }
-        Some((&file.name, path))
+        let revision = self
+            .state
+            .supports("material_history")
+            .then_some(file.revision);
+        Some((&file.name, material_path(&self.project, id, revision)))
     }
 
     fn material_download(&self, id: &str) -> Option<Command> {
@@ -2161,15 +2431,7 @@ impl Session {
         let project = job.project.as_ref().or(job.dot_project.as_ref())?;
         Some((
             file,
-            vec![
-                "api".into(),
-                "projects".into(),
-                project.clone(),
-                "materials".into(),
-                file.id.clone(),
-                "versions".into(),
-                file.revision.unwrap_or(1).to_string(),
-            ],
+            material_path(project, &file.id, Some(file.revision.unwrap_or(1))),
         ))
     }
 
@@ -2319,12 +2581,12 @@ impl Session {
             project: nonempty(&self.project),
             conversation: nonempty(&self.conversation),
             target,
+            workspace_id: None,
             provider: String::new(),
             model: String::new(),
             effort: String::new(),
-            attachment: None,
+            attachments: Vec::new(),
             manage_files: false,
-            codex_session: None,
             research: Some(ResearchOrder {
                 operation: operation.capability,
                 input,
@@ -2410,6 +2672,7 @@ impl Session {
     }
 
     fn open_chat(&mut self, ui: &MainWindow, project: Option<String>, conversation: &str) {
+        ui.set_preview_open(false);
         let project = self
             .state
             .conversation_project(conversation)
@@ -2477,6 +2740,71 @@ impl Session {
             archived: hit.archived,
         };
         self.open_origin(ui, origin);
+    }
+
+    fn open_reference(&mut self, ui: &MainWindow, origin: Origin, mut preview: ReferencePreview) {
+        self.gallery = None;
+        self.preview_version = self.preview_version.wrapping_add(1);
+        ui.set_preview_title(preview.title.clone());
+        ui.set_preview_kind(MediaKind::None);
+        ui.set_preview_count(0);
+        ui.set_preview_position(0);
+        ui.set_preview_text("".into());
+        ui.set_preview_error("".into());
+        ui.set_preview_image(Image::default());
+        ui.set_preview_pdf_aspect(0.707);
+        ui.set_preview_loading(false);
+
+        let mut command = None;
+        if origin.kind == "material" {
+            if origin.revision.is_none() && origin.sha.is_empty() {
+                ui.set_preview_error("这条引用没有保存可核对的版本信息。".into());
+            } else if self.state.supports("material_history") {
+                command = Some(Command::MaterialHistory {
+                    project: origin.project.clone(),
+                    id: origin.id.clone(),
+                });
+                ui.set_preview_loading(true);
+            } else {
+                preview.open_original = "打开资料页".into();
+                ui.set_preview_error("当前中枢无法核对这条引用的资料版本。".into());
+            }
+        }
+        ui.set_preview_reference(preview);
+        self.preview_origin = Some(origin);
+        ui.set_preview_open(true);
+        if let Some(command) = command {
+            self.dispatch(ui, command, Flight::Preview(self.preview_version));
+        }
+    }
+
+    fn receive_reference_history(
+        &mut self,
+        ui: &MainWindow,
+        request: u64,
+        project: &str,
+        id: &str,
+        history: &MaterialHistory,
+    ) {
+        if request != self.preview_version || !ui.get_preview_open() {
+            return;
+        }
+        let Some(origin) = self.preview_origin.as_ref().filter(|origin| {
+            origin.kind == "material" && origin.project == project && origin.id == id
+        }) else {
+            return;
+        };
+        let Some(version) = history.cited_version(origin.revision, &origin.sha) else {
+            ui.set_preview_loading(false);
+            ui.set_preview_error("引用的资料版本已不可用。".into());
+            return;
+        };
+        self.gallery = Some(Gallery::stored_file(
+            &version.name,
+            material_path(project, id, Some(version.revision)),
+            self.state.supports("material_preview"),
+        ));
+        self.request_preview(ui);
     }
 
     fn open_origin(&mut self, ui: &MainWindow, origin: Origin) {
@@ -2670,12 +2998,18 @@ impl Session {
     }
 
     fn dispatch(&mut self, ui: &MainWindow, mut command: Command, flight: Flight) {
+        if let Flight::Preview(version) | Flight::PreviewThumbnail(version) = flight
+            && (version != self.preview_version || !ui.get_preview_open())
+        {
+            return;
+        }
         if !matches!(
             flight,
             Flight::Poll
                 | Flight::ModelCatalog(_)
                 | Flight::CloudCodex
                 | Flight::Preview(_)
+                | Flight::PreviewThumbnail(_)
                 | Flight::Thumbnail
         ) {
             ui.set_busy(true);
@@ -2685,11 +3019,19 @@ impl Session {
                 Command::Submit(_) => "正在提交任务…",
                 Command::Upload { .. } => "请选择要上传的资料。",
                 Command::SaveChatMaterial { .. } => "正在加入资料…",
-                Command::Attach(AttachmentInput::Picker) => "请选择要添加的附件。",
-                Command::Attach(_) => "正在读取拖入的附件…",
+                Command::Attach {
+                    input: AttachmentInput::Picker,
+                    ..
+                } => "请选择要添加的附件。",
+                Command::Attach {
+                    input: AttachmentInput::Camera,
+                    ..
+                } => "打开相机…",
+                Command::Attach { .. } => "正在读取收到的文件…",
                 Command::Download { .. } | Command::DownloadReference { .. } => "正在准备文件…",
                 Command::Search { .. } => "正在搜索…",
-                Command::ReadModels(_) => "正在更新模型…",
+                Command::ReadModels(_) | Command::ReadCloudCodex => "正在获取模型…",
+                Command::DeleteProject(_) => "正在删除项目…",
                 Command::StartCloudCodex => "正在发起云端登录…",
                 Command::CancelCloudCodex(_) => "正在取消云端登录…",
                 _ => "正在处理…",
@@ -2821,9 +3163,26 @@ impl Session {
             Ok(Event::Snapshot(update)) => {
                 ui.set_reconnecting(false);
                 ui.set_connection_label("中枢已连接".into());
+                let selected_project_existed = self
+                    .state
+                    .projects
+                    .iter()
+                    .any(|project| project.id == self.project);
                 if self.apply_state(ui, update) {
                     self.replies.prune(&self.state);
                     self.follow_moved_conversation(ui);
+                    if selected_project_existed
+                        && !self.project.is_empty()
+                        && !self
+                            .state
+                            .projects
+                            .iter()
+                            .any(|project| project.id == self.project)
+                    {
+                        ui.set_history_archived(false);
+                        self.clear_search(ui);
+                        self.open_chat(ui, Some(String::new()), "");
+                    }
                     let target = self.target_id(ui).map(str::to_owned);
                     self.report_submitted_job(ui);
                     self.update_dispatch_options(ui, target.as_deref());
@@ -2837,17 +3196,27 @@ impl Session {
                     notice(ui, "已同步。", false);
                 }
             }
-            Ok(Event::Attached(attachment)) => {
+            Ok(Event::Attached(mut attachments)) => {
                 let target = self.target_id(ui).map(str::to_owned);
-                self.set_attachment(ui, Some(attachment));
+                self.attachments.append(&mut attachments);
+                self.render_draft_attachments(ui);
                 self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
                 notice(ui, "", false);
             }
+            Ok(Event::MaterialsUploaded { count, issue }) => {
+                let partial = issue.is_some();
+                let detail = match issue {
+                    Some(error) => format!("已上传 {count} 份。部分文件未上传。{}", error.message),
+                    None => format!("已上传 {count} 份资料。"),
+                };
+                notice(ui, &detail, partial);
+                self.next_poll = Instant::now();
+            }
             Ok(Event::Submitted { id, conversation }) => {
-                let composer = self
-                    .pending_submission
-                    .take()
+                let submitted = self.pending_submission.take();
+                let composer = submitted
+                    .as_ref()
                     .is_some_and(|item| item.draft.research.is_none());
                 if composer && let Some(location) = self.draft_location() {
                     self.drafts.edit(location, "");
@@ -2859,6 +3228,18 @@ impl Session {
                     }
                     self.conversation = conversation;
                     self.reveal_draft(ui);
+                    if let Some(draft) = submitted.as_ref().map(|item| &item.draft)
+                        && let Some(workspace) = draft.workspace_id.as_deref()
+                    {
+                        let provider = PROVIDERS
+                            .iter()
+                            .position(|provider| provider.id == draft.provider);
+                        ui.set_provider_choice(combo_index(provider));
+                        ui.set_override_model(draft.model.as_str().into());
+                        ui.set_request_effort(draft.effort.as_str().into());
+                        self.update_dispatch_options(ui, Some(&draft.target));
+                        self.update_workspaces(ui, Some(workspace));
+                    }
                 }
                 if !ui.get_focused_job().is_empty() {
                     ui.set_focused_job("".into());
@@ -2870,7 +3251,7 @@ impl Session {
                 notice(
                     ui,
                     if composer {
-                        "等待回复…"
+                        "消息已发送。"
                     } else {
                         "任务已提交。"
                     },
@@ -2885,12 +3266,26 @@ impl Session {
                 notice(ui, "项目已创建。", false);
                 self.next_poll = Instant::now();
             }
+            Ok(Event::DeletedProject(id)) => {
+                self.state.projects.retain(|project| project.id != id);
+                self.clear_search(ui);
+                if self.project == id {
+                    ui.set_history_archived(false);
+                    self.open_chat(ui, Some(String::new()), "");
+                } else {
+                    self.render(ui);
+                }
+                notice(ui, "项目已删除。", false);
+                self.next_poll = Instant::now();
+            }
             Ok(Event::MaterialHistory {
                 project,
                 id,
                 history,
             }) => {
-                if project == self.project {
+                if let Flight::Preview(request) = flight {
+                    self.receive_reference_history(ui, request, &project, &id, &history);
+                } else if project == self.project {
                     let material = self
                         .state
                         .materials
@@ -2910,8 +3305,8 @@ impl Session {
                     render_history(ui, &history, self.state.supports("material_preview"));
                     self.material_history = Some((id, history));
                     ui.set_pane(Pane::Versions);
+                    notice(ui, "", false);
                 }
-                notice(ui, "", false);
             }
             Ok(Event::MaterialReplaced { project, id }) => {
                 self.dispatch(ui, Command::MaterialHistory { project, id }, Flight::User);
@@ -2950,11 +3345,15 @@ impl Session {
                 let image = Image::from_rgba8(image);
                 if let Some(item) = thumbnail {
                     media::show_thumbnail(ui, &item, image, pages);
-                } else if flight == Flight::Preview(self.preview_version)
+                } else if (flight == Flight::Preview(self.preview_version)
+                    || flight == Flight::PreviewThumbnail(self.preview_version))
                     && ui.get_preview_open()
                     && let Some(gallery) = &mut self.gallery
                 {
                     gallery.received(ui, image, pages);
+                    if flight == Flight::PreviewThumbnail(self.preview_version) {
+                        self.sharpen_pdf(ui);
+                    }
                 }
             }
             Ok(Event::AttachmentText(text)) => {
@@ -3078,11 +3477,27 @@ impl Session {
                 self.next_poll = Instant::now();
             }
             Ok(Event::ModelCatalog { provider, catalog }) => {
-                self.model_catalogs.insert(provider, Some(catalog));
+                let (message, alert) = match catalog.source.as_str() {
+                    "provider" => (format!("已获取 {} 个模型。", catalog.ids.len()), false),
+                    "rejected" => ("服务商拒绝了密钥，请在模型连接中检查。".into(), true),
+                    "official" | "unconfigured" => {
+                        ("保存 API 密钥后可获取服务商的模型列表。".into(), false)
+                    }
+                    _ => ("暂未获取到服务商的模型列表。".into(), true),
+                };
+                let keep_previous = catalog.source == "fallback"
+                    && self
+                        .model_catalogs
+                        .get(provider)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|previous| previous.source == "provider");
+                if !keep_previous {
+                    self.model_catalogs.insert(provider, Some(catalog));
+                }
                 self.render_connection(ui);
                 self.render_request_models(ui);
-                if flight == Flight::User {
-                    notice(ui, "", false);
+                if flight == Flight::FetchModels {
+                    notice(ui, &message, alert);
                 }
             }
             Ok(Event::CloudCodex(status)) => {
@@ -3091,7 +3506,14 @@ impl Session {
                     + Duration::from_secs(if self.cloud_codex.pending() { 2 } else { 6 });
                 self.render_connection(ui);
                 self.render_request_models(ui);
-                if flight == Flight::User {
+                if flight == Flight::FetchModels {
+                    let count = self.cloud_codex.models.len();
+                    if count > 0 {
+                        notice(ui, &format!("已获取 {count} 个模型。"), false);
+                    } else {
+                        notice(ui, "暂未获取到云端 Codex 模型。", true);
+                    }
+                } else if flight == Flight::User {
                     notice(ui, "", false);
                 }
             }
@@ -3114,14 +3536,32 @@ impl Session {
                 notice(ui, "设备名称已保存。", false);
                 self.next_poll = Instant::now();
             }
+            Ok(Event::DeviceCapabilities { report, changed }) => {
+                if ui.get_capability_device() == report.device.as_str() {
+                    render_device_capabilities(ui, report);
+                }
+                if changed {
+                    if ui.get_name_dialog() == NameDialog::Capability {
+                        ui.set_name_dialog(NameDialog::Closed);
+                    }
+                    self.next_poll = Instant::now();
+                }
+                notice(ui, "", false);
+            }
             Ok(Event::Cancelled) => notice(ui, "", false),
             Err(error) => {
                 if error.unauthorized() && flight != Flight::Connect {
                     self.disconnect(ui);
                     notice(ui, &error.message, true);
                     self.deferred = None;
-                } else if matches!(flight, Flight::Preview(_)) {
-                    if flight == Flight::Preview(self.preview_version) && ui.get_preview_open() {
+                } else if matches!(flight, Flight::Preview(_) | Flight::PreviewThumbnail(_)) {
+                    if (flight == Flight::Preview(self.preview_version)
+                        || flight == Flight::PreviewThumbnail(self.preview_version))
+                        && ui.get_preview_open()
+                        && ui.get_preview_image().size().width == 0
+                        && (flight == Flight::Preview(self.preview_version)
+                            || !self.sharpen_pdf(ui))
+                    {
                         ui.set_preview_loading(false);
                         ui.set_preview_error(error.message.into());
                     }
@@ -3144,7 +3584,7 @@ impl Session {
         if let Some((command, flight)) = self.deferred.take() {
             self.dispatch(ui, command, flight);
         } else if !self.replies_refresh && Instant::now() < self.next_poll {
-            self.load_model_catalog(ui, false);
+            self.load_model_catalog(ui);
         }
     }
 
@@ -3154,6 +3594,7 @@ impl Session {
         (conversation == self.conversation
             && !ui.get_settings_open()
             && !ui.get_nav_open()
+            && !ui.get_reference_covers_chat()
             && ui.get_pane() == Pane::Conversation
             && (focused.is_empty() && ui.get_follow_latest() || focused.as_str() == update))
             .then_some(update)
@@ -3231,6 +3672,13 @@ impl Session {
             "stopped" => ("已停止回复。", false),
             "error" => ("执行失败。可以在原对话查看原因。", true),
             "uncertain" => ("执行端失联，结果待确认。", true),
+            "queued" | "running" => {
+                if job.conversation == self.conversation && ui.get_notice() == "消息已发送。"
+                {
+                    notice(ui, "", false);
+                }
+                return;
+            }
             _ => return,
         };
         self.submitted_job = None;
@@ -3287,6 +3735,7 @@ impl Session {
         self.replies_refresh = false;
         self.state = State::default();
         self.gallery = None;
+        self.preview_origin = None;
         self.pending_thumbnail = None;
         self.model_catalogs.clear();
         self.cloud_codex = CloudCodex::default();
@@ -3307,6 +3756,8 @@ impl Session {
         self.clear_search(ui);
         ui.set_connected(false);
         ui.set_reconnecting(false);
+        ui.set_capability_device("".into());
+        ui.set_capability_rows(rows(Vec::new()));
         ui.set_settings_open(true);
         ui.set_settings_tab(SettingsTab::Center);
         ui.set_nav_open(false);
@@ -3328,6 +3779,20 @@ impl Session {
         ui.set_search_in_project(false);
         render_search(ui, &self.state, &[], false);
     }
+}
+
+fn material_path(project: &str, id: &str, revision: Option<u64>) -> Vec<String> {
+    let mut path = vec![
+        "api".into(),
+        "projects".into(),
+        project.into(),
+        "materials".into(),
+        id.into(),
+    ];
+    if let Some(revision) = revision {
+        path.extend(["versions".into(), revision.to_string()]);
+    }
+    path
 }
 
 fn nonempty(value: &str) -> Option<String> {

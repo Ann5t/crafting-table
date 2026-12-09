@@ -1,7 +1,7 @@
 use std::{
     fs::File,
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
@@ -38,7 +38,15 @@ pub(crate) async fn render(
             task::spawn_blocking(move || pdf_input(artifact.blob).map(|file| (file, permit)))
                 .await
                 .map_err(Problem::internal)??;
-        let info = poppler("pdfinfo", &["-"], file.try_clone()?).await?;
+        // Poppler buffers stdin for "-" but seeks directly when given a file.
+        // The descriptor names the already opened original, even if the library
+        // entry is concurrently purged.
+        let input = if cfg!(target_os = "linux") && Path::new("/proc/self/fd").is_dir() {
+            "/proc/self/fd/0"
+        } else {
+            "-"
+        };
+        let info = poppler("pdfinfo", &[input], file.try_clone()?).await?;
         let count = String::from_utf8_lossy(&info)
             .lines()
             .find_map(|line| line.strip_prefix("Pages:")?.trim().parse::<u16>().ok())
@@ -60,7 +68,7 @@ pub(crate) async fn render(
                 "-scale-to",
                 &size,
                 "-png",
-                "-",
+                input,
             ],
             file,
         )

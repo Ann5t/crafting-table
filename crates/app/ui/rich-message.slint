@@ -18,6 +18,7 @@ export struct MessageBlock {
     kind: MessageBlockKind,
     spans: [MessageSpan],
     text: styled-text,
+    code-needs-fallback: bool,
     font-scale: float,
     indent: int,
     quoted: bool,
@@ -35,30 +36,68 @@ component MessageText inherits StyledText {
     link-clicked(url) => { root.open-link(url); }
 }
 
+component FormulaInline inherits Image {
+    in property <MessageSpan> span;
+    in property <length> size;
+    in property <length> width-limit;
+    property <length> natural-width: max(1px, root.size * root.span.width-em);
+    preferred-width: min(root.width-limit, root.natural-width);
+    min-width: self.preferred-width;
+    max-width: self.preferred-width;
+    height: root.span.height-em * root.size * self.preferred-width / root.natural-width;
+    image-fit: contain;
+    source: root.span.formula;
+    accessible-role: image;
+    accessible-label: root.span.latex;
+}
+
 component MessageFragment inherits VerticalLayout {
     in property <MessageSpan> span;
     in property <length> size;
-    in property <length> width-limit: root.compact ? 14rem : 34rem;
-    in property <bool> compact;
+    in property <length> width-limit;
     callback open-link(string);
     min-width: 0px;
     horizontal-stretch: 0;
 
-    if root.span.width-em > 0 : Image {
-        property <length> natural-width: root.size * root.span.width-em;
-        preferred-width: min(root.width-limit, self.natural-width);
-        max-width: self.preferred-width;
-        min-width: 0px;
-        preferred-height: root.span.height-em * root.size * self.preferred-width / max(1px, self.natural-width);
-        image-fit: contain;
-        source: root.span.formula;
-        accessible-role: image;
-        accessible-label: root.span.latex;
+    if root.span.width-em > 0 : FormulaInline {
+        span: root.span;
+        size: root.size;
+        width-limit: root.width-limit;
     }
     if root.span.width-em <= 0 : MessageText {
         text: root.span.text;
         size: root.size;
         open-link(url) => { root.open-link(url); }
+    }
+}
+
+component MessageFlow inherits Rectangle {
+    in property <[MessageSpan]> spans;
+    in property <length> size;
+    in property <length> width-limit;
+    callback open-link(string);
+    min-width: 0px;
+    horizontal-stretch: 1;
+    // Ask the flow for its height only after it has the paragraph's actual width.
+    min-height: flow.preferred-height;
+    preferred-height: self.min-height;
+    vertical-stretch: 0;
+
+    flow := FlexboxLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: self.preferred-height;
+        spacing-horizontal: 0.14rem;
+        spacing-vertical: 2px;
+        cross-axis-alignment: center;
+        cross-axis-line-alignment: start;
+        for span in root.spans : MessageFragment {
+            span: span;
+            size: root.size;
+            width-limit: min(root.width, root.width-limit);
+            open-link(url) => { root.open-link(url); }
+        }
     }
 }
 
@@ -74,21 +113,13 @@ component MessageInline inherits VerticalLayout {
         span: root.spans[0];
         size: root.size;
         width-limit: root.width-limit;
-        compact: root.compact;
         open-link(url) => { root.open-link(url); }
     }
-    if root.spans.length > 1 : FlexboxLayout {
-        spacing-horizontal: 0.14rem;
-        spacing-vertical: 2px;
-        cross-axis-alignment: center;
-        cross-axis-line-alignment: start;
-        for span in root.spans : MessageFragment {
-            span: span;
-            size: root.size;
-            width-limit: root.width-limit;
-            compact: root.compact;
-            open-link(url) => { root.open-link(url); }
-        }
+    if root.spans.length > 1 : MessageFlow {
+        spans: root.spans;
+        size: root.size;
+        width-limit: root.width-limit;
+        open-link(url) => { root.open-link(url); }
     }
 }
 
@@ -195,7 +226,8 @@ export component RichMessage inherits VerticalLayout {
                 MessageText {
                     text: block.text;
                     size: root.text-size * 0.93;
-                    default-font-family: Theme.mobile ? "monospace" : "Consolas";
+                    default-font-family: !Theme.mobile ? "Consolas" :
+                        block.code-needs-fallback ? "Noto Sans CJK SC" : "monospace";
                 }
             }
         }

@@ -1,0 +1,8 @@
+{
+  "name": "crafting-table-windows-browser",
+  "version": "0.3.5",
+  "private": true,
+  "dependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

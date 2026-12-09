@@ -1,16 +1,16 @@
 use crate::MediaKind;
 use crate::api::{
-    Device, ExternalSources, Job, JobReference, Material, MaterialHistory, ProjectEvent, SearchHit,
-    Source, State,
+    Device, DeviceCapabilities, ExternalSources, Job, JobReference, Material, MaterialHistory,
+    ProjectEvent, SearchHit, Source, State,
 };
 use crate::model_providers::{self, COMPATIBLE_API, PROVIDERS, Route};
 use crate::rich_chat;
 use crate::{
-    ActivityItem, CitationItem, DeviceItem, DocumentItem, Entry, MainWindow, PageFile, SearchItem,
-    SourceItem, TimelineItem, VersionItem,
+    ActivityItem, CapabilityItem, CitationItem, DeviceItem, DocumentItem, Entry, MainWindow,
+    PageFile, SearchItem, SourceItem, TimelineItem, VersionItem,
 };
 use reqwest::Url;
-use slint::{Model, ModelRc, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,6 +67,7 @@ pub(crate) fn render(
     ui.set_version_history_available(state.supports("material_history"));
     ui.set_timeline_available(state.supports("project_timeline"));
     ui.set_sources_available(state.supports("dot_sources"));
+    ui.set_project_delete_available(state.supports("project_delete"));
     ui.set_research_available(state.supports("research"));
     ui.set_assign_available(
         state.supports("conversation_move")
@@ -384,9 +385,72 @@ pub(crate) fn render_materials(ui: &MainWindow, state: &State, project_id: &str)
     ));
 }
 
+pub(crate) fn render_device_capabilities(ui: &MainWindow, report: DeviceCapabilities) {
+    let mut hardware = Vec::new();
+    if !report.platform.is_empty() {
+        hardware.push(
+            match report.platform.as_str() {
+                "windows" => "Windows",
+                "linux" => "Linux",
+                "macos" => "macOS",
+                other => other,
+            }
+            .to_owned(),
+        );
+    }
+    if !report.hardware_model.is_empty() {
+        hardware.push(report.hardware_model);
+    }
+    if !report.architecture.is_empty() {
+        hardware.push(report.architecture);
+    }
+    if report.cpu_threads != 0 {
+        hardware.push(format!("{} 个逻辑 CPU", report.cpu_threads));
+    }
+    ui.set_capability_hardware(hardware.join(" · ").into());
+    let checked = report
+        .checked_at
+        .filter(|time| time.is_finite() && *time > 0.0)
+        .and_then(|time| chrono::DateTime::from_timestamp(time as i64, 0))
+        .map(|time| {
+            format!(
+                "最近核验 {}",
+                time.with_timezone(&chrono::Local).format("%m月%d日 %H:%M")
+            )
+        })
+        .unwrap_or_default();
+    ui.set_capability_checked(checked.into());
+    ui.set_capability_rows(rows(
+        report
+            .capabilities
+            .into_iter()
+            .map(|item| {
+                let status = match (item.enabled, report.online, item.available, item.verified) {
+                    (false, ..) => "已停用",
+                    (true, false, ..) => "设备离线",
+                    (true, true, false, _) => "当前不可用",
+                    (true, true, true, true) => "已核验",
+                    (true, true, true, false) => "已上报 · 待核验",
+                };
+                CapabilityItem {
+                    id: item.id.into(),
+                    label: item.label.into(),
+                    alias: item.alias.into(),
+                    status: status.into(),
+                    detail: item.detail.into(),
+                    enabled: item.enabled,
+                    ready: item.enabled && report.online && item.available && item.verified,
+                }
+            })
+            .collect(),
+    ));
+    ui.set_capability_loaded(true);
+}
+
 fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&str>) {
     ui.set_device_overview_available(state.supports("device_recovery"));
     ui.set_device_names_available(state.supports("device_names"));
+    ui.set_device_capabilities_available(state.supports("device_capabilities"));
     ui.set_execution_devices(rows(
         state
             .devices
@@ -406,6 +470,7 @@ fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&st
                     label: device_name(state, &device.id).into(),
                     status: status.into(),
                     online: device.online,
+                    registered: device.registered,
                 }
             })
             .collect(),
@@ -438,6 +503,7 @@ fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&st
                     }
                     .into(),
                     online: device.online,
+                    registered: true,
                 }
             })
             .collect(),
@@ -492,13 +558,21 @@ fn device_label(state: &State, device: &Device) -> String {
 }
 
 pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: &str) {
-    ui.set_model_settings_labels(rows(
-        PROVIDERS
-            .iter()
-            .filter(|definition| {
-                state.supports(COMPATIBLE_API) || !matches!(definition.route, Route::Compatible(_))
+    let visible = || {
+        PROVIDERS.iter().filter(|definition| {
+            state.supports(COMPATIBLE_API) || !matches!(definition.route, Route::Compatible(_))
+        })
+    };
+    ui.set_model_settings_labels(rows(visible().map(|item| item.name.into()).collect()));
+    ui.set_model_settings_configured(rows(
+        visible()
+            .map(|item| {
+                state
+                    .connections
+                    .as_ref()
+                    .and_then(|connections| connections.get(item.id))
+                    .is_some_and(|status| status.configured)
             })
-            .map(|definition| definition.name.into())
             .collect(),
     ));
     let connection = state
@@ -519,26 +593,10 @@ pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: 
             .unwrap_or("")
             .into(),
     );
-    let status = if provider == "codex" {
-        let online = state
-            .devices
-            .iter()
-            .filter(|device| device.online && device.supports("codex"))
-            .map(|device| device_name(state, &device.id))
-            .collect::<Vec<_>>();
-        if online.is_empty() {
-            "等待已登录 Codex 的设备上线。".to_owned()
-        } else {
-            format!("可用执行设备 · {}", online.join("、"))
-        }
-    } else if configured && state.supports("model_catalog") {
-        "中心已保存 API 密钥。已配对的执行设备可以按任务使用。".to_owned()
-    } else if configured {
-        "中心已保存 API 密钥。此中心版本仍使用原有设备授权。".to_owned()
-    } else if managed {
-        "保存 API 密钥后可读取此服务商的模型。".to_owned()
+    let status = if managed || provider == "codex" {
+        ""
     } else {
-        "此中心版本使用执行节点配置的凭据。".to_owned()
+        "此中枢版本使用执行端配置的密钥。"
     };
     ui.set_model_status(status.into());
 }
@@ -664,12 +722,16 @@ pub(crate) fn render_external_sources(ui: &MainWindow, records: ExternalSources)
 }
 
 pub(crate) fn safe_source_url(value: &str) -> Option<&str> {
+    parse_source_url(value).map(|_| value)
+}
+
+pub(crate) fn parse_source_url(value: &str) -> Option<Url> {
     let url = Url::parse(value).ok()?;
     (matches!(url.scheme(), "https" | "http")
         && url.host().is_some()
         && url.username().is_empty()
         && url.password().is_none())
-    .then_some(value)
+    .then_some(url)
 }
 
 fn age(created: f64) -> String {
@@ -752,26 +814,43 @@ pub(crate) fn effort_name(effort: &str) -> &str {
     }
 }
 
-fn status(state: &State, job: &Job) -> &'static str {
+fn status(state: &State, job: &Job) -> SharedString {
+    if let Some(step) = job.handoff_step
+        && job.status == "running"
+    {
+        let operation = crate::session::research_title(job.operation.as_deref().unwrap_or(""));
+        return format!("接力 {step}/2 · {operation}执行中").into();
+    }
     match job.status.as_str() {
         "queued" => {
+            if job.handoff_step.is_some() && job.target.is_empty() {
+                let capability =
+                    crate::session::research_title(job.operation.as_deref().unwrap_or(""));
+                return format!("等待可执行「{capability}」的设备").into();
+            }
             let Some(device) = state
                 .devices
                 .iter()
                 .find(|device| device.id == job.target && device.online)
             else {
-                return "等待执行端上线";
+                return format!("等待 {} 上线", device_name(state, &job.target)).into();
             };
             let capability = match job.kind.as_str() {
                 "pdf" => "pdf",
                 "research" => job.operation.as_deref().unwrap_or(""),
                 _ => job.provider.as_deref().unwrap_or(""),
             };
-            if device.supports(capability) {
-                "等待执行"
-            } else {
-                "等待执行端启用所需能力"
+            if !job.workspace_id.is_empty()
+                && !device.caps.iter().any(|cap| {
+                    crate::workspaces::directory(cap).is_some_and(|(id, _)| id == job.workspace_id)
+                })
+            {
+                return "等待执行端开放所选工作目录".into();
             }
+            if device.supports(capability) {
+                return format!("在 {} 排队", device_name(state, &job.target)).into();
+            }
+            "等待执行端启用所需能力"
         }
         "running" => "执行中",
         "uncertain" => "执行端失联，结果待确认",
@@ -780,6 +859,7 @@ fn status(state: &State, job: &Job) -> &'static str {
         "stopped" => "已停止回复",
         _ => "状态待同步",
     }
+    .into()
 }
 
 fn summary(state: &State, job: &Job) -> TimelineItem {
@@ -800,7 +880,14 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
         None if job.status == "done" => target.to_owned(),
         None => format!("分派给 {target}"),
     };
-    let detail = if job.kind == "dot" || target.is_empty() {
+    let detail = if let Some(step) = job.handoff_step {
+        let operation = crate::session::research_title(job.operation.as_deref().unwrap_or(""));
+        if target.is_empty() {
+            format!("接力 {step}/2 · {operation}")
+        } else {
+            format!("接力 {step}/2 · {operation} · {target}")
+        }
+    } else if job.kind == "dot" || target.is_empty() {
         String::new()
     } else if job.kind == "pdf" {
         format!("{location} · PDF 转 PNG")
@@ -825,7 +912,7 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
         id: job.id.as_str().into(),
         conversation: job.conversation.as_str().into(),
         prompt: title(turn_title(job)).into(),
-        status: status(state, job).into(),
+        status: status(state, job),
         detail: detail.into(),
         failure: failure(job).into(),
         recovery_hint: job.recovery_hint.as_str().into(),
@@ -834,7 +921,9 @@ fn summary(state: &State, job: &Job) -> TimelineItem {
             && matches!(job.status.as_str(), "queued" | "running" | "uncertain")
             && job.retried_as.is_none(),
         retry_elsewhere: job.can_retry_elsewhere,
-        retry_allowed: state.supports("job_retry")
+        workspace_log: job.workspace_log.as_str().into(),
+        retry_allowed: job.workspace_id.is_empty()
+            && state.supports("job_retry")
             && matches!(job.status.as_str(), "error" | "uncertain")
             && job.retried_as.is_none(),
         retried_as: job.retried_as.as_deref().unwrap_or("").into(),
@@ -896,6 +985,31 @@ fn turn(
             .into(),
         attachment: attachment.unwrap_or("").into(),
         attachment_pending: job.attachment_pending,
+        extra_attachments: rows(
+            job.extra_attachments
+                .iter()
+                .map(|file| {
+                    let kind = if file.image {
+                        MediaKind::Image
+                    } else if file
+                        .name
+                        .rsplit_once('.')
+                        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
+                    {
+                        MediaKind::Pdf
+                    } else if file.text_length > 0 {
+                        MediaKind::Document
+                    } else {
+                        MediaKind::File
+                    };
+                    crate::ExtraChatFile {
+                        id: file.id.as_str().into(),
+                        name: file.name.as_str().into(),
+                        kind,
+                    }
+                })
+                .collect(),
+        ),
         attachment_excerpt: if media == MediaKind::Document {
             job.attachment_excerpt.as_str().into()
         } else {
@@ -974,7 +1088,7 @@ pub(crate) fn page_name(filename: Option<&str>, page: i32) -> String {
     format!("{stem}-{page:04}.png")
 }
 
-fn source_detail(source: &Source) -> String {
+pub(crate) fn source_detail(source: &Source) -> String {
     source
         .revision
         .map_or_else(|| "原件".to_owned(), |revision| format!("第 {revision} 版"))
@@ -993,7 +1107,7 @@ fn same_material_version(source: &Source, citation: &JobReference) -> bool {
     }
 }
 
-fn citation_detail(source: &JobReference) -> String {
+pub(crate) fn citation_detail(source: &JobReference) -> String {
     let kind = match source.kind.as_str() {
         "chat" => "对话",
         "material" => "资料",

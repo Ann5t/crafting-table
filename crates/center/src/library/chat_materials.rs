@@ -44,11 +44,12 @@ pub(crate) fn uploaded(
     db: &Connection,
     project: &str,
     job: &str,
+    part: &str,
     original: (&str, &str, i64),
     text: &str,
 ) -> Result<()> {
     let id = attachment_material(db, project, original, text)?;
-    link(db, project, job, "attachment", &id)
+    link(db, project, job, part, &id)
 }
 
 fn attachment_material(
@@ -149,6 +150,20 @@ pub(crate) fn save(
                 |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
             )?;
             let file = jobs::attachment(store, &tx, &job)?;
+            let (sha, bytes) = reuse_blob(store, file.blob, digest)?;
+            id = attachment_material(&tx, &project, (&file.name, &sha, bytes), &text)?;
+        }
+        part if part.starts_with("attachment:") => {
+            let extra = part.trim_start_matches("attachment:");
+            let (digest, text) = tx
+                .query_row(
+                    "SELECT input_sha,input_text FROM job_extra_attachments WHERE job=?1 AND id=?2",
+                    params![job, extra],
+                    |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| Problem::missing("未找到该消息的附件。"))?;
+            let file = jobs::attachment(store, &tx, extra)?;
             let (sha, bytes) = reuse_blob(store, file.blob, digest)?;
             id = attachment_material(&tx, &project, (&file.name, &sha, bytes), &text)?;
         }

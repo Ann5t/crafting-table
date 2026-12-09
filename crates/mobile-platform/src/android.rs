@@ -1,10 +1,11 @@
 //! JNI bridge between the shared app and Android's document and credential APIs.
 
 use crafting_table_app::{
-    FileDrop, FileDropHandler, InputFile, LocalRecord, Platform, PreviewBackHandler,
+    FileDrop, FileDropHandler, InputFile, LocalRecord, MAX_IMPORTED_FILES, Platform,
+    PreviewBackHandler,
 };
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
-use jni::objects::{JByteArray, JClass, JObject, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JObject, JObjectArray, JString};
 use jni::refs::Global;
 use jni::sys::{jboolean, jint, jlong};
 use jni::{Env, EnvUnowned, JValue, JavaVM, jni_sig, jni_str};
@@ -19,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 type Document = (String, File);
-type DocumentResult = Result<Option<Document>, String>;
+type DocumentResult = Result<Vec<Document>, String>;
 
 struct PendingDocument {
     ticket: i64,
@@ -36,12 +37,13 @@ struct AndroidPlatform {
     activity: Global<JObject<'static>>,
     cache_dir: PathBuf,
     files_dir: PathBuf,
+    qa: bool,
 }
 
 impl AndroidPlatform {
     fn new(app: &AndroidApp) -> jni::errors::Result<Self> {
         let vm = JavaVM::singleton()?;
-        let (activity, cache_dir, files_dir) =
+        let (activity, cache_dir, files_dir, qa) =
             vm.attach_current_thread_for_scope(|env| -> jni::errors::Result<_> {
                 // The activity reference is valid while `app` lives. Clone it so
                 // the shared app's background thread owns its reference.
@@ -66,10 +68,21 @@ impl AndroidPlatform {
                     )?
                     .l()?;
                 let files = env.cast_local::<JString>(files)?.try_to_string(env)?;
+                let package = env
+                    .call_method(
+                        activity,
+                        jni_str!("getPackageName"),
+                        jni_sig!(() -> java.lang.String),
+                        &[],
+                    )?
+                    .l()?;
+                let qa = env.cast_local::<JString>(package)?.try_to_string(env)?
+                    == "dev.craftingtable.desk.qa";
                 Ok((
                     env.new_global_ref(activity)?,
                     PathBuf::from(cache),
                     PathBuf::from(files),
+                    qa,
                 ))
             })?;
         Ok(Self {
@@ -77,6 +90,7 @@ impl AndroidPlatform {
             activity,
             cache_dir,
             files_dir,
+            qa,
         })
     }
 
@@ -95,7 +109,7 @@ impl AndroidPlatform {
             })
     }
 
-    fn request_document(&self, name: Option<&str>) -> DocumentResult {
+    fn await_documents(&self, launch: impl FnOnce(i64) -> Result<(), String>) -> DocumentResult {
         let (send, receive) = mpsc::sync_channel(1);
         let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
         {
@@ -110,20 +124,7 @@ impl AndroidPlatform {
                 result: send,
             });
         }
-        let launched = self.call("无法打开系统文件选择器。", |env| {
-            let name = match name {
-                Some(name) => JObject::from(JString::from_str(env, name)?),
-                None => JObject::null(),
-            };
-            env.call_method(
-                &self.activity,
-                jni_str!("requestDocument"),
-                jni_sig!((long, java.lang.String) -> void),
-                &[JValue::Long(ticket), JValue::Object(&name)],
-            )?
-            .v()
-        });
-        if let Err(error) = launched {
+        if let Err(error) = launch(ticket) {
             drop(take_request(ticket));
             return Err(error);
         }
@@ -131,9 +132,35 @@ impl AndroidPlatform {
             .recv()
             .map_err(|_| "系统文件选择器已关闭。".to_owned())?
     }
+
+    fn request_document(&self, name: Option<&str>, maximum: usize) -> DocumentResult {
+        self.await_documents(|ticket| {
+            self.call("无法打开系统文件选择器。", |env| {
+                let name = match name {
+                    Some(name) => JObject::from(JString::from_str(env, name)?),
+                    None => JObject::null(),
+                };
+                env.call_method(
+                    &self.activity,
+                    jni_str!("requestDocument"),
+                    jni_sig!((long, java.lang.String, int) -> void),
+                    &[
+                        JValue::Long(ticket),
+                        JValue::Object(&name),
+                        JValue::Int(maximum as jint),
+                    ],
+                )?
+                .v()
+            })
+        })
+    }
 }
 
 impl Platform for AndroidPlatform {
+    fn is_qa(&self) -> bool {
+        self.qa
+    }
+
     fn notify_assistant(&self, update: &str) {
         let _ = self.call("无法显示助手通知。", |env| {
             let update = JString::from_str(env, update)?;
@@ -223,19 +250,52 @@ impl Platform for AndroidPlatform {
         })
     }
 
-    fn pick_input(&self) -> Result<Option<InputFile>, String> {
-        self.request_document(None).map(|picked| {
-            picked.map(|(name, file)| InputFile {
-                name,
-                read: Box::new(file),
+    fn pick_inputs(&self, multiple: bool) -> Result<Vec<InputFile>, String> {
+        let maximum = if multiple { MAX_IMPORTED_FILES } else { 1 };
+        self.request_document(None, maximum).map(input_files)
+    }
+
+    fn supports_camera(&self) -> bool {
+        self.call("无法查询系统相机。", |env| {
+            env.call_method(
+                &self.activity,
+                jni_str!("hasCameraCapture"),
+                jni_sig!(() -> boolean),
+                &[],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+    }
+
+    fn take_photo(&self) -> Result<Option<InputFile>, String> {
+        self.await_documents(|ticket| {
+            self.call("无法打开系统相机。", |env| {
+                env.call_method(
+                    &self.activity,
+                    jni_str!("requestPhoto"),
+                    jni_sig!((long) -> void),
+                    &[JValue::Long(ticket)],
+                )?
+                .v()
             })
         })
+        .map(|mut documents| documents.pop().map(input_file))
     }
 
     fn set_file_drop_handler(&self, handler: FileDropHandler) {
         if let Ok(mut current) = FILE_DROPS.lock() {
             *current = Some(handler);
         }
+        let _ = self.call("无法启用系统文件导入。", |env| {
+            env.call_method(
+                &self.activity,
+                jni_str!("setDocumentImportLimit"),
+                jni_sig!((int) -> void),
+                &[JValue::Int(MAX_IMPORTED_FILES as jint)],
+            )?
+            .v()
+        });
     }
 
     fn set_preview_back_handler(&self, handler: Option<PreviewBackHandler>) {
@@ -255,8 +315,11 @@ impl Platform for AndroidPlatform {
     }
 
     fn pick_output(&self, name: &str) -> Result<Option<Box<dyn Write + Send>>, String> {
-        self.request_document(Some(name))
-            .map(|picked| picked.map(|(_, file)| Box::new(file) as Box<dyn Write + Send>))
+        self.request_document(Some(name), 1).map(|mut picked| {
+            picked
+                .pop()
+                .map(|(_, file)| Box::new(file) as Box<dyn Write + Send>)
+        })
     }
 
     fn temporary_file(&self) -> io::Result<File> {
@@ -276,25 +339,54 @@ fn take_request(ticket: i64) -> Option<PendingDocument> {
     None
 }
 
-fn read_document<'caller>(
+fn read_documents<'caller>(
     env: &mut Env<'caller>,
-    fd: jint,
-    name: &JString<'caller>,
+    fds: &JIntArray<'caller>,
+    names: &JObjectArray<'caller, JString<'caller>>,
     error: &JString<'caller>,
 ) -> jni::errors::Result<DocumentResult> {
-    Ok(if !error.is_null() {
-        Err(error.try_to_string(env)?)
-    } else if fd < 0 {
-        Ok(None)
-    } else {
-        // Java keeps its descriptor open until this call returns.
+    if !error.is_null() {
+        return Ok(Err(error.try_to_string(env)?));
+    }
+    if fds.is_null() && names.is_null() {
+        return Ok(Ok(Vec::new()));
+    }
+    let invalid = || "未收到完整的所选文件。".to_owned();
+    if fds.is_null() || names.is_null() {
+        return Ok(Err(invalid()));
+    }
+    let length = fds.len(env)?;
+    if length > MAX_IMPORTED_FILES || names.len(env)? != length {
+        return Ok(Err(invalid()));
+    }
+    let mut handles = [0; MAX_IMPORTED_FILES];
+    fds.get_region(env, 0, &mut handles[..length])?;
+    let mut opened = Vec::with_capacity(length);
+    for (index, fd) in handles.into_iter().take(length).enumerate() {
+        let name = names.get_element(env, index)?;
+        if name.is_null() || fd < 0 {
+            return Ok(Err(invalid()));
+        }
+        // Java keeps each descriptor open until this call returns.
         let descriptor = unsafe { BorrowedFd::borrow_raw(fd) };
-        let name = name.try_to_string(env)?;
-        descriptor
-            .try_clone_to_owned()
-            .map(|owned| Some((name, File::from(owned))))
-            .map_err(|error| format!("无法打开所选文件 · {error}"))
-    })
+        let file = match descriptor.try_clone_to_owned() {
+            Ok(owned) => File::from(owned),
+            Err(error) => return Ok(Err(format!("无法打开所选文件 · {error}"))),
+        };
+        opened.push((name.try_to_string(env)?, file));
+    }
+    Ok(Ok(opened))
+}
+
+fn input_file((name, file): Document) -> InputFile {
+    InputFile {
+        name,
+        read: Box::new(file),
+    }
+}
+
+fn input_files(documents: Vec<Document>) -> Vec<InputFile> {
+    documents.into_iter().map(input_file).collect()
 }
 
 fn file_drop(event: FileDrop) {
@@ -338,19 +430,33 @@ extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentDro
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     ticket: jlong,
-    fd: jint,
-    name: JString<'caller>,
+    fds: JIntArray<'caller>,
+    names: JObjectArray<'caller, JString<'caller>>,
     error: JString<'caller>,
 ) {
     unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
-            let input = read_document(env, fd, &name, &error)?
-                .and_then(|document| document.ok_or_else(|| "无法读取拖入的文件。".to_owned()))
-                .map(|(name, file)| InputFile {
-                    name,
-                    read: Box::new(file),
-                });
+            let input = read_documents(env, &fds, &names, &error)?.map(input_files);
             file_drop(FileDrop::Finished(ticket, input));
+            Ok(())
+        })
+        .resolve::<ThrowRuntimeExAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_sharedDocumentsResult<
+    'caller,
+>(
+    mut unowned_env: EnvUnowned<'caller>,
+    _class: JClass<'caller>,
+    fds: JIntArray<'caller>,
+    names: JObjectArray<'caller, JString<'caller>>,
+    error: JString<'caller>,
+) {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let input = read_documents(env, &fds, &names, &error)?.map(input_files);
+            file_drop(FileDrop::Shared(input));
             Ok(())
         })
         .resolve::<ThrowRuntimeExAndDefault>();
@@ -361,8 +467,8 @@ extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentRes
     mut unowned_env: EnvUnowned<'caller>,
     _class: JClass<'caller>,
     ticket: jlong,
-    fd: jint,
-    name: JString<'caller>,
+    fds: JIntArray<'caller>,
+    names: JObjectArray<'caller, JString<'caller>>,
     error: JString<'caller>,
 ) {
     let Some(pending) = take_request(ticket) else {
@@ -370,7 +476,7 @@ extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_documentRes
     };
     unowned_env
         .with_env(|env| -> jni::errors::Result<()> {
-            let result = read_document(env, fd, &name, &error)?;
+            let result = read_documents(env, &fds, &names, &error)?;
             let _ = pending.result.send(result);
             Ok(())
         })

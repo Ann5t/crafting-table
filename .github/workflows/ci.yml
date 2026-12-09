@@ -38,6 +38,7 @@ jobs:
       - name: Exercise release workflows
         run: |
           python3 tests/native_e2e.py --center target/release/crafting-table-center --worker target/release/crafting-table-worker
+          python3 tests/qa_session.py --check
           python3 tests/project_workflows.py --center target/release/crafting-table-center --worker target/release/crafting-table-worker --large-files
           python3 tests/network_workflows.py --center target/release/crafting-table-center --worker target/release/crafting-table-worker
           python3 tests/backup_workflows.py --center target/release/crafting-table-center

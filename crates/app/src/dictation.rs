@@ -169,10 +169,11 @@ impl Dictation {
 
 pub(crate) fn bind(
     ui: &MainWindow,
+    qa: bool,
     current: impl Fn() -> Option<Location> + 'static,
 ) -> Option<DictationGuard> {
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("Crafting Table")
+    let root = crate::desktop::data_dir(qa)
+        .ok()?
         .join("speech")
         .join("sensevoice-int8");
     let (send, events) = mpsc::channel();

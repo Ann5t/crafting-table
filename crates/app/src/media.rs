@@ -21,6 +21,15 @@ impl From<&TimelineItem> for MediaItem {
 }
 
 impl MediaItem {
+    fn extra(file: crate::ExtraChatFile) -> Self {
+        Self {
+            id: file.id,
+            kind: file.kind,
+            title: file.name,
+            page: 1,
+        }
+    }
+
     fn result(row: &TimelineItem, index: usize, title: SharedString) -> Self {
         Self {
             id: row.id.clone(),
@@ -71,7 +80,13 @@ pub(crate) fn stored_kind(name: &str, version_preview: bool) -> MediaKind {
 impl Gallery {
     pub(crate) fn open(ui: &MainWindow, id: &str, result_page: i32) -> Option<Self> {
         let rows = ui.get_turns();
-        let row = rows.iter().find(|row| row.id.as_str() == id)?;
+        let row = rows.iter().find(|row| {
+            row.id.as_str() == id
+                || row
+                    .extra_attachments
+                    .iter()
+                    .any(|file| file.id.as_str() == id)
+        })?;
         let (items, position, pdf_pages) = if result_page > 0 {
             let items: Vec<_> = row
                 .page_files
@@ -84,23 +99,40 @@ impl Gallery {
             }
             (items, result_page as usize, None)
         } else {
-            match row.media {
+            let selected = if row.id.as_str() == id {
+                MediaItem::from(&row)
+            } else {
+                MediaItem::extra(
+                    row.extra_attachments
+                        .iter()
+                        .find(|file| file.id.as_str() == id)?,
+                )
+            };
+            match selected.kind {
                 MediaKind::None | MediaKind::Pages => return None,
                 MediaKind::Image => {
                     let items: Vec<_> = rows
                         .iter()
-                        .filter(|row| row.media == MediaKind::Image)
-                        .map(|row| MediaItem::from(&row))
+                        .flat_map(|row| {
+                            let primary =
+                                (row.media == MediaKind::Image).then(|| MediaItem::from(&row));
+                            let extras = row
+                                .extra_attachments
+                                .iter()
+                                .filter(|file| file.kind == MediaKind::Image)
+                                .map(MediaItem::extra);
+                            primary.into_iter().chain(extras).collect::<Vec<_>>()
+                        })
                         .collect();
                     let position = items.iter().position(|item| item.id.as_str() == id)? + 1;
                     (items, position, None)
                 }
                 MediaKind::Pdf => (
-                    vec![MediaItem::from(&row)],
+                    vec![selected],
                     1,
                     Some(u16::try_from(row.media_pages).ok()?.max(1)),
                 ),
-                MediaKind::Document | MediaKind::File => (vec![MediaItem::from(&row)], 1, None),
+                MediaKind::Document | MediaKind::File => (vec![selected], 1, None),
             }
         };
         Some(Self {
@@ -150,7 +182,16 @@ impl Gallery {
         true
     }
 
-    pub(crate) fn request(&self, ui: &MainWindow, modern: bool) -> Option<Command> {
+    pub(crate) fn is_pdf(&self) -> bool {
+        self.pdf_pages.is_some()
+    }
+
+    pub(crate) fn request(
+        &self,
+        ui: &MainWindow,
+        modern: bool,
+        thumbnail: bool,
+    ) -> Option<Command> {
         let item = self.current();
         ui.set_preview_title(item.title.clone());
         ui.set_preview_kind(item.kind);
@@ -160,6 +201,11 @@ impl Gallery {
         ui.set_preview_text("".into());
         ui.set_preview_image(Image::default());
         ui.set_preview_loading(item.kind != MediaKind::File);
+        self.command(modern, thumbnail)
+    }
+
+    pub(crate) fn command(&self, modern: bool, thumbnail: bool) -> Option<Command> {
+        let item = self.current();
         match item.kind {
             MediaKind::File | MediaKind::None => None,
             MediaKind::Document => Some(self.stored_path.as_ref().map_or_else(
@@ -178,6 +224,7 @@ impl Gallery {
             MediaKind::Pdf if let Some(path) = &self.stored_path => Some(Command::PdfPreview {
                 path: path.clone(),
                 page: self.position as u16,
+                thumbnail,
             }),
             _ => Some(item.preview(
                 if self.pdf_pages.is_some() {
@@ -185,13 +232,17 @@ impl Gallery {
                 } else {
                     item.page
                 },
-                false,
+                thumbnail,
                 modern,
             )),
         }
     }
 
     pub(crate) fn received(&mut self, ui: &MainWindow, image: Image, pages: Option<u16>) {
+        if self.is_pdf() && ui.get_preview_image().size().width == 0 {
+            let dimensions = image.size();
+            ui.set_preview_pdf_aspect(dimensions.width as f32 / dimensions.height.max(1) as f32);
+        }
         if self.pdf_pages.is_some()
             && let Some(pages) = pages
         {

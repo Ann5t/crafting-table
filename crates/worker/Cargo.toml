@@ -8,6 +8,7 @@ publish.workspace = true
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
+cap-std = "4.0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots", "socks"] }
 serde = { version = "1", features = ["derive"] }
@@ -17,9 +18,12 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 ureq = { version = "2.12", features = ["json", "socks-proxy"] }
 url = "2"
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1", features = ["serde"] }
 zip = { version = "4.6", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_Packaging_Appx"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_Packaging_Appx", "Win32_System_JobObjects"] }

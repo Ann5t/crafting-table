@@ -1,6 +1,7 @@
 mod api;
 mod attachments;
 mod auth;
+mod capabilities;
 mod cloud_codex;
 mod devices;
 mod discovery;
@@ -22,22 +23,28 @@ mod storage;
 mod synchronization;
 mod validate;
 mod vault;
+#[path = "../../../shared/workspaces.rs"]
+mod workspaces;
 
 #[cfg(test)]
 mod tests;
 
-use std::{env, fs, net::IpAddr, path::PathBuf};
+use std::{
+    env, fs,
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use storage::Store;
 
 const DEFAULT_HOST: &str = "127.0.0.1";
 const DEFAULT_PORT: u16 = 8765;
 const DEFAULT_URL: &str = "http://127.0.0.1:8765";
 const USAGE: &str = "工作台中心（Crafting Table Center）\n\n\
-    crafting-table-center [--data PATH] serve [--bind IP] [--port PORT]\n\
-    crafting-table-center [--data PATH] pair DEVICE --out PATH [--server URL]\n\
-    crafting-table-center [--data PATH] revoke DEVICE\n\
+    crafting-table-center [--data PATH] [--qa] serve [--bind IP] [--port PORT]\n\
+    crafting-table-center [--data PATH] [--qa] pair DEVICE --out PATH [--server URL]\n\
+    crafting-table-center [--data PATH] [--qa] revoke DEVICE\n\
     crafting-table-center --version";
 
 enum Command {
@@ -55,12 +62,16 @@ enum Command {
     },
 }
 
-fn arguments() -> Result<Option<(PathBuf, Command)>> {
+fn arguments() -> Result<Option<(PathBuf, bool, Command)>> {
     let mut args = env::args_os().skip(1).peekable();
-    let mut folder = PathBuf::from("state-rust");
-    if args.next_if_eq("--data").is_some() {
-        folder = args.next().context("--data 需要数据目录。")?.into();
-    }
+    let explicit_data = args.next_if_eq("--data").is_some();
+    let folder = if explicit_data {
+        args.next().context("--data 需要数据目录。")?.into()
+    } else {
+        PathBuf::from("state-rust")
+    };
+    let qa = args.next_if_eq("--qa").is_some();
+    ensure!(!qa || explicit_data, "验收中枢需要用 --data 指定独立目录。");
     let command = match args.next().as_deref().and_then(|arg| arg.to_str()) {
         None | Some("--help" | "-h") => {
             println!("{USAGE}");
@@ -140,14 +151,30 @@ fn arguments() -> Result<Option<(PathBuf, Command)>> {
         }
         _ => bail!("无法识别命令。\n{USAGE}"),
     };
-    Ok(Some((folder, command)))
+    Ok(Some((folder, qa, command)))
+}
+
+fn check_data_scope(folder: &Path, qa: bool) -> Result<()> {
+    let marker = folder.join(".crafting-table-qa");
+    if marker.try_exists()? {
+        ensure!(qa, "该目录属于验收中枢，请用 --qa 启动。");
+    } else if qa {
+        fs::create_dir_all(folder)?;
+        ensure!(
+            fs::read_dir(folder)?.next().transpose()?.is_none(),
+            "验收中枢需要一个空目录或已有的验收目录。"
+        );
+        auth::write_new(&marker, b"crafting-table-qa\n")?;
+    }
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let Some((folder, command)) = arguments()? else {
+    let Some((folder, qa, command)) = arguments()? else {
         return Ok(());
     };
+    check_data_scope(&folder, qa)?;
     let store =
         Store::open(&folder).with_context(|| format!("无法打开数据目录 {}", folder.display()))?;
     match command {
@@ -169,7 +196,7 @@ async fn main() -> Result<()> {
             );
             axum::serve(
                 listener,
-                api::router(store, owner)
+                api::router(store, owner, qa)
                     .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(shutdown())
@@ -183,9 +210,11 @@ async fn main() -> Result<()> {
             auth::device_id(&device)?;
             let url = auth::checked_url(&url, device == "center")?;
             let token = auth::token::<32>()?;
-            let config = serde_json::to_vec_pretty(
-                &serde_json::json!({"server":url,"id":device,"token":token}),
-            )?;
+            let mut config = serde_json::json!({"server":url,"id":device,"token":token});
+            if qa {
+                config["qa"] = true.into();
+            }
+            let config = serde_json::to_vec_pretty(&config)?;
             auth::write_new(&output, &config)
                 .with_context(|| format!("无法创建设备配置 {}", output.display()))?;
             if let Err(error) = store.pair(&device, &token) {

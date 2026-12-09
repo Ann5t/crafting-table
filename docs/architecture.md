@@ -21,7 +21,9 @@
 | 部件 | 职责 |
 |---|---|
 | 中心 | `crafting-table-center` 通过 axum 提供 API，SQLite 保存项目、会话、设备、租约和归档状态，文件按 SHA-256 存放。记录资料版本、任务前因后果、归档来源和结果的后续用途。模型密钥加密保存，登记设备按任务取用。 |
-| 执行端 | `crafting-table-worker` 主动向中心领取本机任务，空闲时每 2 秒查询一次，执行中每 6 秒续约。先把回执写入本机，再送到中心。支持 Poppler、DeepSeek、MiniMax、Codex 原会话、MATLAB CPU 仿真与 GPU FFT、ARM 温度实测和存储接力。通过 `nexus-devices` 可只读查看 Nexus 1.1.8 设备。 |
+| 执行端 | `crafting-table-worker` 主动向中心领取本机任务，执行中单独续约并保存回执。中枢可同时处理多段独立的普通对话。同一段对话在同一执行端按顺序处理，科研、PDF 转图、后台复查和允许写工作区的 Codex 任务独占执行。支持 Poppler、DeepSeek、MiniMax、Codex 原会话、MATLAB CPU 仿真与 GPU FFT、ARM 温度实测和存储接力。通过 `nexus-devices` 可只读查看 Nexus 1.1.8 设备。 |
+| 聊天的设备工具 | 聊天模型可以调用 `get_device_info`。该操作在本次选中的执行端运行，读取设备编号、系统、架构、逻辑 CPU 和系统提供的硬件型号。Codex 订阅通过任务自己的 MCP 工具提供相同操作。设备查询只接受空参数，纯图片首轮和后台复查沿用各自的调用方式。 |
+| 工作目录工具 | 手动登记的目录由执行端核验，文件读写以目录句柄为边界。Linux 和 Windows 手动登记目录的 Bash 用 Bubblewrap，后者经 WSL 2。「当前对话」目录按配对和对话编号生成。Linux 配对文件旁保存对话目录，Windows 的 cmd 和 PowerShell 用 AppContainer 执行。Windows 执行端也提供独立 Edge 会话和本机窗口操作，窗口授权随本轮结束。工具经 API 函数调用或 Codex MCP 暴露，回执由中枢按原任务租约核验。 |
 | 原生界面 | Slint 负责桌面和移动布局，Windows 使用原生文件对话框与 DPAPI，Android 使用系统文档选择器和 Keystore。客户端在系统保护下保存连接凭据，应用带上状态游标来读取有变更的区段。桌面在对话旁展示证据，手机使用单列布局并跟随系统字号。 |
 | 工作台助手 | 普通对话和项目对话都可以在有待定事项时自动触发一次后台复查。原对话收到有新依据的消息和可打开的出处，Windows 和 Android 同步消息及已读状态。早期已登记的项目跟进仍能接收项目证据。 |
 
@@ -43,6 +45,8 @@
 先安装中心并配置公网 HTTPS 反向代理，再从另一张网络检查健康接口。客户端首次启动时填写完整 HTTPS 地址和管理凭据。需要承担任务的设备通过独立的设备配对文件接入。外部探测由选定的执行节点发起，服务端点和代理地址可配置。[公网部署](network-setup.md)
 
 ## 客户端与发布包
+
+客户端从首次打开到各项操作的路径，以及手机和 Windows 的差异，见[功能树](feature-tree.md)。
 
 Rust + Slint 直接绘制应用窗口。Windows 和 Android 共用对话、资料、任务状态和 HTTPS 客户端。手机采用单列，桌面并排显示项目导航与工作区。中心与执行端使用独立的 Cargo 包。[Slint 平台说明](https://slint.dev/faqs) · [Slint Android 构建文档](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/android/)
 
@@ -70,7 +74,7 @@ Windows 与 Android 的平台适配层负责文件选择和凭据保护。Window
 | 部分 | 实现决定 |
 |---|---|
 | 任务和网络 | 中心创建任务并选执行位置，设备定期通过 HTTPS 领取并回报进度。应用用 `GET /api/state?cursor=…` 读取变更的区段，首次登录、无效游标或旧中心返回完整状态。任务记录区分实际执行端、发起模型请求的进程、模型、计费来源和服务商回执。多个节点共用同一公网 IP 时仍可核对来源。 |
-| 资料与工程原件 | SQLite 存项目、版本、权限、内容摘要和上下游引用。资料及产物原件在中心文件系统按摘要存放。执行端按任务授权下载指定版本，以有界缓冲流式收发。上传写临时文件、校验后发布原件，再通过数据库事务登记可见版本。回传按领取凭证幂等提交，确认重跑后通过新任务标识关联原任务。 |
+| 资料与工程原件 | SQLite 存项目、版本、权限、内容摘要和上下游引用。资料及产物原件在中心文件系统按摘要存放。项目新对话可以按执行租约查阅本项目普通和归档对话的摘要。聊天归属与归档状态单独保存。执行端按任务授权下载指定版本，以有界缓冲流式收发。上传写临时文件、校验后发布原件，再通过数据库事务登记可见版本。回传按领取凭证幂等提交，确认重跑后通过新任务标识关联原任务。 |
 | 中断与恢复 | 领取时发任务租约，设备保存待回传回执。关手机后任务继续。网络恢复后补报，重复回报只提交一次结果。设备进程退出后，按工具的检查点决定是否能续跑。结果未知的付费推理和有副作用的实测进入待确认。 |
 | 模型与已有会话 | 模型连接、执行位置、出网路径分别选择。云端和获准的设备均可直接请求所选模型，凭据依连接和节点授权。Codex 由所在设备预先绑定会话编号和工作目录，记录实际工作目录及完整 Git 提交标识，恢复后核对新增结果仍归原会话。Pro 100 单独验证账号、目标部署与实际计费，额度异常保留停点。[Codex 会话接口](https://learn.chatgpt.com/docs/app-server) |
 | 助手后台跟进 | 普通对话完成后，如果出现可能随时间变化且尚未确定的事项，中心在同一对话下排入一次延迟复查。执行端优先处理用户当前的请求。继续聊天或归档会取消旧检查，丢失租约的检查最多恢复一次。只有选择所用连接能核对的公开来源、并确认有值得提醒的新进展时，才回到原对话发消息。 |
@@ -99,7 +103,7 @@ OpenAI API、OpenRouter、Google Gemini、通义千问、Kimi、智谱 GLM、xAI
 
 在执行设备安装官方 Codex CLI，并为工作台执行端设置 `CRAFTING_TABLE_CODEX_WORKSPACE`，指向该设备上要使用的工作目录。Windows 或 Android 可在「设置 → 模型连接 → Codex 订阅」发起云端登录。中心的本机执行端通过标准输入输出运行 Codex App Server，中心只在内存中转交一次性设备码。官方 Codex 在执行端保存授权并提供可选模型。已经在 Windows 使用官方 Codex 的用户仍可打开「Windows 本机登录」。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth) · [Codex App Server](https://learn.chatgpt.com/docs/app-server)
 
-接续已有 Codex 会话时，在原执行设备用 `crafting-table-worker codex-bind <工作目录> <会话编号>` 登记该会话。然后在「任务选项」选择 Codex，打开「接续 Codex 会话」填写编号。结果保存实际模型、工作目录和 Git 提交摘要。
+继续之前的任务时，打开原工作台对话。中枢会沿用该对话已有的 Codex 会话绑定。结果保存实际模型、工作目录和 Git 提交摘要。
 
 ## 构建发布包
 
@@ -118,9 +122,10 @@ python3 packaging/linux/build-archives.py --target-dir target
 
 ### Windows 安装程序
 
-在 Windows x64 安装 Rustup、Visual Studio C++ 生成工具和 Inno Setup。让 `ISCC.exe` 在 PowerShell 的 `PATH` 中可用，安装程序写入 `dist/`。[Inno Setup 下载](https://jrsoftware.org/inno-setup/downloads) · [安装规则](../packaging/windows/crafting-table.iss)
+在 Windows x64 安装 Rustup、Visual Studio C++ 生成工具、Node.js 20 或更新版本和 Inno Setup。执行端构建使用 Windows 自带的 .NET Framework 编译器。让 `ISCC.exe` 在 PowerShell 的 `PATH` 中可用，安装程序写入 `dist/`。[Inno Setup 下载](https://jrsoftware.org/inno-setup/downloads) · [安装规则](../packaging/windows/crafting-table.iss)
 
 ```powershell
+npm.cmd ci --ignore-scripts --prefix packaging/windows/browser
 cargo build --release --locked -p crafting-table-app -p crafting-table-center -p crafting-table-worker
 $buildDir = (Resolve-Path .\target\release).Path
 ISCC.exe "/DBuildDir=$buildDir" .\packaging\windows\crafting-table.iss
@@ -138,6 +143,22 @@ ISCC.exe "/DBuildDir=$buildDir" .\packaging\windows\crafting-table.iss
 cargo build --workspace --release --locked
 python tests/native_e2e.py
 ```
+
+### 正式使用与验收环境
+
+日常开发用发布构建开启验收模式。正式客户端和中枢仍按正常安装和连接流程使用。两套可在同一台机器运行，各有自己的安装或启动入口、凭据和数据。
+
+| 组件 | 正式使用 | 开发与验收 |
+|---|---|---|
+| Windows 客户端 | 从安装程序的入口打开，用户数据位于 `%LOCALAPPDATA%\Crafting Table` | 从单独的构建目录运行 `crafting-table.exe --qa`，用户数据位于 `%LOCALAPPDATA%\Crafting Table QA`，界面显示「验收环境」 |
+| Android 客户端 | 「工作台」，应用 ID 为 `dev.craftingtable.desk` | 「工作台验收」，应用 ID 为 `dev.craftingtable.desk.qa`。两份应用各自保存连接、草稿和缓存，可分别安装、卸载。[验收 APK](../android/README.md#在-android-10-模拟器验收) |
+| 中枢与执行端 | 使用各端正式安装的服务、数据目录和配对文件 | 使用空的独立目录、单独端口和新生成的验收配对。执行端以此配对文件启动，对话目录和回执随该文件存放 |
+
+从仓库运行 `python tests/qa_session.py` 会启动监听回环地址的临时中枢和执行端，打印独立连接码，并提供模拟模型回复。Windows 从构建目录加 `--qa` 打开客户端，粘贴该连接码。安卓模拟器用 ADB 将连接码所示回环端口转发到运行脚本的机器，再在「工作台验收」中填码。脚本退出会停止临时服务并清理本次数据。加 `--check` 可复跑同机并行、凭据错配和清理用例。
+
+手动创建验收中枢时，在 `serve`、`pair` 或 `revoke` 子命令前加 `--data <验收目录> --qa`。中枢会把该目录标为验收环境。客户端在鉴权前检查中枢类型。验收配对的执行端会使用验收中枢，并关闭本机正式 Codex 登录探测。
+
+Windows 安装器中自带的「启动本机测试中心」是供普通客户端连接的本机试用服务。开发使用上面的临时验收入口。验收结束后，可关闭验收客户端，按需清理其独立 Windows 数据目录或卸载安卓「工作台验收」。正式安装和卸载仍通过系统入口。
 
 ## 验收设备与历史兼容
 

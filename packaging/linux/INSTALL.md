@@ -8,10 +8,10 @@
 
 在云安全组和系统防火墙放行公网 TCP 443。选择域名时，把 DNS 指向这台云机。也可以直接用自己的固定公网 IPv4 或 IPv6。选择独立 HTTPS 安装时，云机的 TCP 443 需要空闲。[阿里云安全组](https://www.alibabacloud.com/help/zh/ecs/user-guide/start-using-security-groups)
 
-在电脑上登录 GitHub，从发布页下载适合云机的服务包。打开终端，进入安装包所在目录。下面以 x64 为例，换成自己的 SSH 用户和公网 IP。ARM64 机器把命令里的 `x86_64` 换成 `aarch64`。 [工作台 0.3.4 安装包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.4)
+在电脑上登录 GitHub，从发布页下载适合云机的服务包。打开终端，进入安装包所在目录。下面以 x64 为例，换成自己的 SSH 用户和公网 IP。ARM64 机器把命令里的 `x86_64` 换成 `aarch64`。 [工作台 0.3.5 安装包](https://github.com/Ann5t/crafting-table/releases/tag/crafting-table-v0.3.5)
 
 ```sh
-scp ./crafting-table-0.3.4-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+scp ./crafting-table-0.3.5-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
 ssh ubuntu@203.0.113.10
 ```
 
@@ -20,8 +20,8 @@ ssh ubuntu@203.0.113.10
 ```sh
 sudo apt-get update
 sudo apt-get install -y ca-certificates python3 poppler-utils
-tar -xzf ~/crafting-table-0.3.4-x86_64-unknown-linux-gnu.tar.gz
-cd ~/crafting-table-0.3.4-x86_64-unknown-linux-gnu
+tar -xzf ~/crafting-table-0.3.5-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-0.3.5-x86_64-unknown-linux-gnu
 sudo ./install-server.sh --guided
 ```
 
@@ -119,6 +119,8 @@ sudo chown -R crafting-table:crafting-table /var/lib/crafting-table-restored
 
 ## 独立执行端
 
+如需从聊天在执行端的项目目录中读写文件、运行命令，按[工作目录和终端配置](https://github.com/Ann5t/crafting-table/blob/main/docs/workspaces.md)登记目录并启用隔离终端。
+
 1. 在云服务器为树莓派生成配对文件。换成客户端连接时使用的 HTTPS 地址。第二行将文件复制到 SSH 登录用户的主目录，方便通过 SFTP 取走。
 
    ```sh
@@ -129,8 +131,8 @@ sudo chown -R crafting-table:crafting-table /var/lib/crafting-table-restored
 2. 把 `pi4.device.json` 和 Linux ARM64 安装包传到树莓派的主目录。SSH 登录树莓派，运行以下命令。
 
    ```sh
-   tar -xzf ~/crafting-table-0.3.4-aarch64-unknown-linux-gnu.tar.gz
-   cd ~/crafting-table-0.3.4-aarch64-unknown-linux-gnu
+   tar -xzf ~/crafting-table-0.3.5-aarch64-unknown-linux-gnu.tar.gz
+   cd ~/crafting-table-0.3.5-aarch64-unknown-linux-gnu
    sudo ./install-server.sh --worker-only --device-config ~/pi4.device.json
    ```
 

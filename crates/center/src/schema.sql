@@ -1,6 +1,13 @@
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, hash TEXT NOT NULL, seen REAL DEFAULT 0, caps TEXT DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS executor_names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS executor_capability_reports (
+    device TEXT PRIMARY KEY, probe TEXT NOT NULL, checked REAL NOT NULL, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS executor_capability_settings (
+    device TEXT NOT NULL, operation TEXT NOT NULL, alias TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(device,operation)
+);
 CREATE TABLE IF NOT EXISTS client_devices (
     id TEXT PRIMARY KEY, platform TEXT NOT NULL, seen REAL NOT NULL, name TEXT NOT NULL DEFAULT ''
 );
@@ -10,13 +17,19 @@ CREATE TABLE IF NOT EXISTS jobs (
     context TEXT NOT NULL, filename TEXT, input BLOB, status TEXT NOT NULL DEFAULT 'queued',
     lease TEXT, touched REAL, message TEXT DEFAULT '', actual_model TEXT DEFAULT '', provider_request TEXT DEFAULT '',
     pages INTEGER DEFAULT 0, result BLOB, result_sha256 TEXT DEFAULT '',
-    project TEXT, manage_files INTEGER NOT NULL DEFAULT 0, input_sha TEXT
+    project TEXT, manage_files INTEGER NOT NULL DEFAULT 0, input_sha TEXT,
+    workspace_id TEXT NOT NULL DEFAULT '', workspace_log TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS pending ON jobs(target,status,created);
 CREATE INDEX IF NOT EXISTS history ON jobs(conversation,created);
 CREATE INDEX IF NOT EXISTS project_history_lookup ON jobs(project,created DESC,id DESC) WHERE status='done';
 CREATE TABLE IF NOT EXISTS job_image_previews (
     job TEXT PRIMARY KEY, preview_sha TEXT NOT NULL, original_sha TEXT NOT NULL, original_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_extra_attachments (
+    id TEXT PRIMARY KEY, job TEXT NOT NULL, position INTEGER NOT NULL,
+    filename TEXT NOT NULL, input_sha TEXT NOT NULL, input_text TEXT NOT NULL,
+    image INTEGER NOT NULL, UNIQUE(job,position)
 );
 CREATE TABLE IF NOT EXISTS conversation_archives (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS conversation_projects (id TEXT PRIMARY KEY, project TEXT);

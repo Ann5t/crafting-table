@@ -25,7 +25,7 @@ use tokio_util::io::ReaderStream;
 use crate::{
     attachments,
     auth::{self, Device},
-    cloud_codex, dot,
+    capabilities, cloud_codex, dot,
     error::{Problem, Result},
     jobs::{self, Artifact},
     library, model_catalog, previews, replies,
@@ -54,7 +54,7 @@ struct App {
     cloud_codex: cloud_codex::CloudCodex,
 }
 
-pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
+pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
     let app = App {
         store,
         owner,
@@ -68,6 +68,12 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
     let owner_routes = Router::new()
         .merge(project_routes::routes())
         .route("/api/state", get(get_state))
+        .route(
+            "/api/devices/{id}/capabilities",
+            get(device_capabilities)
+                .post(edit_device_capabilities)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/api/devices/{kind}/{id}/name",
             post(rename_device).layer(DefaultBodyLimit::max(SMALL_JSON)),
@@ -196,9 +202,15 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), device_required));
 
     Router::new()
-        .route("/api/health", get(|| async { health("crafting-table") }))
+        .route(
+            "/api/health",
+            get(move || async move { health("crafting-table", qa) }),
+        )
         // Older clients validate this marker before they use the API.
-        .route("/api/v1/health", get(|| async { health("antou") }))
+        .route(
+            "/api/v1/health",
+            get(move || async move { health("antou", qa) }),
+        )
         .merge(owner_routes)
         .merge(node_routes)
         .fallback(|| async { Problem::missing("未找到此资源。") })
@@ -206,8 +218,12 @@ pub(crate) fn router(store: Store, owner: [u8; 32]) -> Router {
         .with_state(app)
 }
 
-fn health(service: &str) -> Json<Value> {
-    Json(json!({"service":service,"protocol":1,"ok":true}))
+fn health(service: &str, qa: bool) -> Json<Value> {
+    let mut status = json!({"service":service,"protocol":1,"ok":true});
+    if qa {
+        status["qa"] = true.into();
+    }
+    Json(status)
 }
 
 async fn response_headers(req: Request, next: Next) -> Response {
@@ -335,6 +351,30 @@ async fn rename_device(
         .run(move |_, db| crate::devices::rename(db, &kind, &id, &body))
         .await
         .map(Json)
+}
+
+async fn device_capabilities(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<capabilities::Inventory>> {
+    app.store
+        .run(move |_, db| capabilities::view(db, &id))
+        .await
+        .map(Json)
+}
+
+async fn edit_device_capabilities(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    input: JsonInput,
+) -> Result<Json<capabilities::Inventory>> {
+    let body = payload(input)?;
+    let result = app
+        .store
+        .run(move |_, db| capabilities::edit(db, &id, &body))
+        .await?;
+    app.job_ready.notify_waiters();
+    Ok(Json(result))
 }
 
 async fn save_connection(
@@ -718,6 +758,7 @@ async fn stop_reply(State(app): State<App>, Path(job): Path<String>) -> Result<J
     let id = crate::validate::uuid(&json!(job))?;
     let replies = app.replies.clone();
     let reply_stopped = app.reply_stopped.clone();
+    let job_ready = app.job_ready.clone();
     let stopped = app
         .store
         .run(move |_, db| {
@@ -725,6 +766,7 @@ async fn stop_reply(State(app): State<App>, Path(job): Path<String>) -> Result<J
             if stopped {
                 replies.refresh(Some(&id));
                 reply_stopped.notify_waiters();
+                job_ready.notify_waiters();
             }
             Ok(stopped)
         })
@@ -870,6 +912,7 @@ async fn finish(
         .run(move |store, db| jobs::finish(store, db, &device, &body))
         .await?;
     app.replies.refresh(Some(&finished));
+    app.job_ready.notify_waiters();
     app.store.dot_changed().notify_one();
     Ok(Json(result))
 }

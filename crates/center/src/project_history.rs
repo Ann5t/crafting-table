@@ -139,6 +139,100 @@ pub(crate) fn decision(db: &Connection, project: &str, note: &str) -> Result<Val
     Ok(json!({"events":[event],"next_offset":null}))
 }
 
+/// Read turns in the project's current conversations, including turns sent while independent.
+pub(crate) fn conversation_context(db: &Connection, project: &str, args: &Value) -> Result<Value> {
+    let offset = args.get("offset").map_or(Ok(0i64), |value| {
+        value
+            .as_i64()
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| Problem::bad("起始位置无效。"))
+    })?;
+    if let Some(raw) = args.get("conversation") {
+        let conversation = crate::validate::uuid(raw)?;
+        if conversation_project(db, &conversation)?
+            .flatten()
+            .as_deref()
+            != Some(project)
+        {
+            return Ok(json!({"error":"本轮无法读取这段对话。"}));
+        }
+        let archived: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_archives WHERE id=?1)",
+            [&conversation],
+            |row| row.get(0),
+        )?;
+        let mut turns = select(
+            db,
+            "SELECT id,substr(prompt,1,800),substr(coalesce(message,''),1,2200),filename,
+                    (length(prompt)>800 OR coalesce(length(message),0)>2200)
+             FROM jobs WHERE (project=?1 OR project IS NULL) AND conversation=?2 AND kind='chat' AND status='done'
+             ORDER BY created DESC,id DESC LIMIT 7 OFFSET ?3",
+            &[&project, &conversation, &offset],
+            |row| {
+                Ok(json!({
+                    "id":row.get::<_,String>(0)?,"prompt":row.get::<_,String>(1)?,
+                    "reply":row.get::<_,String>(2)?,"attachment":row.get::<_,Option<String>>(3)?,
+                    "truncated":row.get::<_,bool>(4)?,
+                }))
+            },
+        )?;
+        let next = (turns.len() > 6).then(|| offset.saturating_add(6));
+        turns.truncate(6);
+        return Ok(
+            json!({"conversation":conversation,"archived":archived,"turns":turns,"next_offset":next}),
+        );
+    }
+
+    let query = crate::validate::optional_text(args, "query", 200)?;
+    let archived = args
+        .get("archived")
+        .map(|value| {
+            value
+                .as_bool()
+                .ok_or_else(|| Problem::bad("归档筛选需要布尔值。"))
+        })
+        .transpose()?;
+    let mut chats = select(
+        db,
+        "WITH matched AS (
+            SELECT j.id,j.conversation,j.created, a.id IS NOT NULL AS archived,
+                   CASE
+                       WHEN ?2<>'' AND instr(lower(j.message),lower(?2))>0
+                         THEN substr(j.message,max(1,instr(lower(j.message),lower(?2))-80),320)
+                       WHEN ?2<>'' AND instr(lower(j.prompt),lower(?2))>0
+                         THEN substr(j.prompt,max(1,instr(lower(j.prompt),lower(?2))-80),320)
+                       ELSE substr(coalesce(nullif(j.message,''),nullif(j.prompt,''),j.filename,''),1,320)
+                   END AS excerpt,
+                   row_number() OVER (PARTITION BY j.conversation ORDER BY j.created DESC,j.id DESC) AS rank
+            FROM jobs j LEFT JOIN conversation_projects p ON p.id=j.conversation
+            LEFT JOIN conversation_archives a ON a.id=j.conversation
+            WHERE (j.project=?1 AND p.id IS NULL OR p.project=?1 AND (j.project=?1 OR j.project IS NULL))
+              AND j.status='done' AND j.kind='chat'
+              AND (?2='' OR instr(lower(j.prompt),lower(?2))>0 OR instr(lower(j.message),lower(?2))>0
+                   OR instr(lower(j.filename),lower(?2))>0)
+              AND (?3 IS NULL OR (a.id IS NOT NULL)=?3)
+         )
+         SELECT id,conversation,
+            (SELECT substr(coalesce(nullif(trim(h.prompt),''),h.filename,'对话'),1,140)
+             FROM jobs h WHERE (h.project=?1 OR h.project IS NULL) AND h.conversation=m.conversation
+               AND h.status='done' AND h.kind='chat'
+             ORDER BY h.created,h.id LIMIT 1),
+            excerpt,archived FROM matched m WHERE rank=1
+         ORDER BY created DESC,id DESC LIMIT 13 OFFSET ?4",
+        &[&project, &query, &archived, &offset],
+        |row| {
+            Ok(json!({
+                "id":row.get::<_,String>(0)?,"conversation":row.get::<_,String>(1)?,
+                "title":row.get::<_,String>(2)?,"excerpt":row.get::<_,String>(3)?,
+                "archived":row.get::<_,bool>(4)?,
+            }))
+        },
+    )?;
+    let next = (chats.len() > 12).then(|| offset.saturating_add(12));
+    chats.truncate(12);
+    Ok(json!({"conversations":chats,"next_offset":next}))
+}
+
 pub(crate) fn associate(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {
     let id = identifier(conversation)?;
     if id == crate::dot::assistant::CONVERSATION {

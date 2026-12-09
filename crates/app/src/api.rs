@@ -11,7 +11,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 use std::collections::BTreeMap;
@@ -395,6 +395,39 @@ impl Device {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct DeviceCapabilities {
+    pub device: String,
+    pub online: bool,
+    pub checked_at: Option<f64>,
+    pub platform: String,
+    pub architecture: String,
+    #[serde(default)]
+    pub hardware_model: String,
+    pub cpu_threads: u32,
+    pub capabilities: Vec<DeviceCapability>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeviceCapability {
+    pub id: String,
+    pub label: String,
+    pub alias: String,
+    pub enabled: bool,
+    pub available: bool,
+    pub verified: bool,
+    pub detail: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CapabilityChange {
+    pub capability: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
 #[derive(Deserialize, PartialEq)]
 pub(crate) struct ClientDevice {
     pub id: String,
@@ -404,7 +437,17 @@ pub(crate) struct ClientDevice {
 }
 
 #[derive(Deserialize, PartialEq)]
+pub(crate) struct ChatAttachment {
+    pub id: String,
+    pub name: String,
+    pub image: bool,
+    pub text_length: u64,
+}
+
+#[derive(Deserialize, PartialEq)]
 pub(crate) struct Job {
+    #[serde(default)]
+    pub extra_attachments: Vec<ChatAttachment>,
     pub id: String,
     pub conversation: String,
     pub project: Option<String>,
@@ -413,9 +456,15 @@ pub(crate) struct Job {
     pub kind: String,
     #[serde(default)]
     pub operation: Option<String>,
+    #[serde(default)]
+    pub handoff_step: Option<u8>,
     pub prompt: String,
     pub target: String,
     pub status: String,
+    #[serde(default)]
+    pub workspace_id: String,
+    #[serde(default)]
+    pub workspace_log: String,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -474,6 +523,22 @@ pub(crate) struct MaterialHistory {
     pub versions: Vec<MaterialVersion>,
     pub uses: Vec<MaterialUse>,
     pub produced_by: Vec<MaterialUse>,
+}
+
+impl MaterialHistory {
+    pub(crate) fn cited_version(
+        &self,
+        revision: Option<u64>,
+        sha: &str,
+    ) -> Option<&MaterialVersion> {
+        if revision.is_none() && sha.is_empty() {
+            return None;
+        }
+        self.versions.iter().find(|version| {
+            revision.is_none_or(|number| version.revision == number)
+                && (sha.is_empty() || version.sha == sha)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -673,17 +738,21 @@ impl Connection {
         format!("{:x}", hash.finalize())
     }
 
-    pub fn verify(&self, client_id: Option<&str>) -> Result<State, Error> {
+    pub fn verify(&self, client_id: Option<&str>, qa: bool) -> Result<State, Error> {
         #[derive(Deserialize)]
         struct Health {
             service: String,
             protocol: u16,
             ok: bool,
+            #[serde(default)]
+            qa: bool,
         }
 
-        let mut response = self.request("GET", &["api", "health"])?.send()?;
+        let mut response = self.request_builder("GET", &["api", "health"])?.send()?;
         if response.status() == StatusCode::NOT_FOUND {
-            response = self.request("GET", &["api", "v1", "health"])?.send()?;
+            response = self
+                .request_builder("GET", &["api", "v1", "health"])?
+                .send()?;
         }
         match response.status() {
             StatusCode::OK => {
@@ -694,7 +763,16 @@ impl Connection {
                 {
                     return Err("中心的协议版本与此应用不兼容。".into());
                 }
+                if health.qa != qa {
+                    return Err(if qa {
+                        "验收版需要验收中枢提供的连接码。"
+                    } else {
+                        "该地址是验收中枢，请使用工作台验收版。"
+                    }
+                    .into());
+                }
             }
+            StatusCode::NOT_FOUND if qa => return Err("未识别到验收中枢。".into()),
             StatusCode::NOT_FOUND => {}
             _ => {
                 checked(response)?;
@@ -798,10 +876,14 @@ impl Connection {
         &self,
         path: &[&str],
         page: u16,
+        thumbnail: bool,
     ) -> Result<(SharedPixelBuffer<Rgba8Pixel>, Option<u16>), Error> {
         let page = page.to_string();
         let path: Vec<_> = path.iter().copied().chain(["preview", &page]).collect();
-        request_preview(self.request("GET", &path)?, 20)
+        let request = self
+            .request("GET", &path)?
+            .query(&[("thumbnail", thumbnail)]);
+        request_preview(request, if thumbnail { 8 } else { 20 })
     }
 
     pub fn image_preview(&self, path: &[&str]) -> Result<SharedPixelBuffer<Rgba8Pixel>, Error> {
@@ -923,6 +1005,19 @@ impl Connection {
         read_json(response)
     }
 
+    pub fn device_capabilities(
+        &self,
+        device: &str,
+        change: Option<&CapabilityChange>,
+    ) -> Result<DeviceCapabilities, Error> {
+        let path = ["api", "devices", device, "capabilities"];
+        let response = match change {
+            Some(change) => self.request("POST", &path)?.json(change).send()?,
+            None => self.request("GET", &path)?.send()?,
+        };
+        read_json(checked(response)?)
+    }
+
     pub fn post(&self, path: &[&str], value: &Value) -> Result<(), Error> {
         checked(self.request("POST", path)?.json(value).send()?)?;
         Ok(())
@@ -934,6 +1029,11 @@ impl Connection {
         value: &Value,
     ) -> Result<T, Error> {
         read_json(checked(self.request("POST", path)?.json(value).send()?)?)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<(), Error> {
+        checked(self.request("DELETE", &["api", "projects", id])?.send()?)?;
+        Ok(())
     }
 
     pub fn put_material(
@@ -1009,18 +1109,63 @@ impl Connection {
         };
         body.write_all(&prefix)
             .map_err(|_| "无法写入上传临时文件。")?;
-        {
-            let mut encoder = EncoderWriter::new(&mut body, &STANDARD);
-            file.content.rewind().map_err(|_| "无法读取暂存原件。")?;
-            io::copy(&mut file.content, &mut encoder).map_err(|_| "无法编码上传文件。")?;
-            encoder.finish().map_err(|_| "无法编码上传文件。")?;
-        }
+        encode_file(&mut body, file)?;
         body.write_all(ending)
             .map_err(|_| "无法写入上传临时文件。")?;
+        self.post_upload(path, body)
+    }
+
+    pub fn post_attachments(
+        &self,
+        platform: &dyn Platform,
+        fields: Value,
+        files: &mut [(&str, PreparedFile)],
+    ) -> Result<(), Error> {
+        let total = files
+            .iter()
+            .try_fold(0u64, |size, (_, file)| {
+                file.content
+                    .metadata()
+                    .map(|metadata| size + metadata.len())
+            })
+            .map_err(|_| "无法读取暂存原件。")?;
+        if total > MAX_INPUT {
+            return Err("一条消息的附件合计不能超过 12 MiB。大文件可上传到项目资料后引用。".into());
+        }
+        let mut body = platform
+            .temporary_file()
+            .map_err(|_| "无法创建上传临时文件。")?;
+        let mut prefix = serde_json::to_vec(&fields).map_err(|_| "无法生成上传请求。")?;
+        if prefix.pop() != Some(b'}') {
+            return Err("无法生成上传请求。".into());
+        }
+        let write_error = |_| "无法写入上传临时文件。";
+        body.write_all(&prefix).map_err(write_error)?;
+        for (index, (id, file)) in files.iter_mut().enumerate() {
+            let start: &[u8] = match index {
+                0 => b",\"attachment\":",
+                1 => b",\"additional_attachments\":[",
+                _ => b",",
+            };
+            body.write_all(start).map_err(write_error)?;
+            let mut header = serde_json::to_vec(&json!({"id":id,"name":file.name}))
+                .map_err(|_| "无法生成上传请求。")?;
+            header.pop();
+            body.write_all(&header).map_err(write_error)?;
+            body.write_all(b",\"data\":\"").map_err(write_error)?;
+            encode_file(&mut body, file)?;
+            body.write_all(b"\"}").map_err(write_error)?;
+        }
+        body.write_all(b"]}").map_err(write_error)?;
+        self.post_upload(&["api", "jobs"], body)
+    }
+
+    fn post_upload(&self, path: &[&str], mut body: File) -> Result<(), Error> {
         let length = body.stream_position().map_err(|_| "无法读取上传长度。")?;
         body.rewind().map_err(|_| "无法读取上传临时文件。")?;
         let response = self
             .request("POST", path)?
+            .timeout(Duration::from_secs(180))
             .header(CONTENT_TYPE, "application/json")
             .body(Body::sized(body, length))
             .send()?;
@@ -1059,6 +1204,12 @@ impl Connection {
     }
 
     fn request(&self, method: &str, path: &[&str]) -> Result<RequestBuilder, Error> {
+        Ok(self
+            .request_builder(method, path)?
+            .header(reqwest::header::AUTHORIZATION, self.authorization.clone()))
+    }
+
+    fn request_builder(&self, method: &str, path: &[&str]) -> Result<RequestBuilder, Error> {
         let mut url = self.url.clone();
         url.path_segments_mut()
             .map_err(|_| "中心地址无效。")?
@@ -1066,11 +1217,16 @@ impl Connection {
             .extend(path);
         let method =
             reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| "请求方法无效。")?;
-        Ok(self
-            .client
-            .request(method, url)
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone()))
+        Ok(self.client.request(method, url))
     }
+}
+
+fn encode_file(body: &mut File, file: &mut PreparedFile) -> Result<(), Error> {
+    let mut encoder = EncoderWriter::new(body, &STANDARD);
+    file.content.rewind().map_err(|_| "无法读取暂存原件。")?;
+    io::copy(&mut file.content, &mut encoder).map_err(|_| "无法编码上传文件。")?;
+    encoder.finish().map_err(|_| "无法编码上传文件。")?;
+    Ok(())
 }
 
 fn request_preview(
@@ -1198,6 +1354,16 @@ pub(crate) struct PreparedFile {
 }
 
 impl PreparedFile {
+    pub fn duplicate(&self) -> Result<Self, Error> {
+        Ok(Self {
+            name: self.name.clone(),
+            content: self
+                .content
+                .try_clone()
+                .map_err(|_| "该附件已不可用，请重新选择。")?,
+        })
+    }
+
     pub fn original(&self) -> io::Result<File> {
         let mut file = self.content.try_clone()?;
         file.rewind()?;
@@ -1247,6 +1413,27 @@ impl PreparedFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cited_material_resolves_the_saved_revision_and_checksum() {
+        let mut history = MaterialHistory::default();
+        for (revision, sha) in [(3, "current"), (2, "cited"), (1, "older")] {
+            history.versions.push(MaterialVersion {
+                revision,
+                name: "测量数据.txt".into(),
+                sha: sha.into(),
+                bytes: 12,
+                actor: "owner".into(),
+                created: 0.,
+            });
+        }
+        assert_eq!(history.cited_version(Some(2), "cited").unwrap().revision, 2);
+        assert_eq!(history.cited_version(None, "cited").unwrap().revision, 2);
+        assert_eq!(history.cited_version(Some(2), "").unwrap().revision, 2);
+        assert!(history.cited_version(Some(2), "current").is_none());
+        assert!(history.cited_version(Some(4), "cited").is_none());
+        assert!(history.cited_version(None, "").is_none());
+    }
 
     #[test]
     fn state_delta_preserves_unmentioned_sections_and_removes_explicit_nulls() {
@@ -1301,6 +1488,60 @@ mod tests {
             "",
         ] {
             assert!(center_url(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn connection_probe_rejects_other_environment_before_sending_credentials() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+            thread,
+        };
+
+        for (client_qa, server_qa) in [(true, false), (false, true)] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                {
+                    let mut request = BufReader::new(&socket);
+                    let mut line = String::new();
+                    request.read_line(&mut line).unwrap();
+                    assert!(line.starts_with("GET /api/health "));
+                    loop {
+                        line.clear();
+                        assert!(request.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                    }
+                }
+                let mut body =
+                    serde_json::json!({"ok":true,"service":"crafting-table","protocol":1});
+                if server_qa {
+                    body["qa"] = true.into();
+                }
+                let body = body.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let connection = Connection::new(&Settings {
+                url: format!("http://{address}"),
+                token: "local-verification-fixture".into(),
+            })
+            .unwrap_or_else(|error| panic!("{}", error.message));
+            let error = connection.verify(None, client_qa).err().unwrap();
+            assert!(error.message.contains("验收中枢"));
+            server.join().unwrap();
         }
     }
 

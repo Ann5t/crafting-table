@@ -11,7 +11,7 @@ use crate::{
 };
 
 const MAX_REFERENCES: usize = 8;
-const MAX_EXCERPT: usize = 600;
+pub(crate) const MAX_EXCERPT: usize = 600;
 const MAX_ARCHIVE_REFERENCES: usize = 3;
 
 #[derive(Serialize, Deserialize)]

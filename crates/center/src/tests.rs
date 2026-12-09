@@ -24,6 +24,78 @@ fn record_id() -> String {
 }
 
 #[test]
+fn deleting_a_project_checks_archived_conversations_and_the_material_trash() {
+    use crate::project_history::associate;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    let empty = record_id();
+    for id in [&project, &empty] {
+        library::create_project(&mut db, &json!({"id":id,"name":"旧项目"})).unwrap();
+    }
+    library::delete_empty_project(&mut db, &empty).unwrap();
+    library::delete_empty_project(&mut db, &empty).unwrap();
+    assert!(library::project_info(&db, &empty).is_err());
+
+    let conversation = record_id();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":conversation,"kind":"chat","target":"worker",
+               "project":project,"prompt":"应保留的对话"}),
+    )
+    .unwrap();
+    let run = jobs::claim(&store, &mut db, &worker, &json!({"caps":["minimax"]})).unwrap();
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"id":conversation,"lease":run["lease"],"message":"原来的回复"}),
+    )
+    .unwrap();
+    search::archive(&mut db, &conversation, &json!({"archived":true})).unwrap();
+    assert_eq!(
+        library::delete_empty_project(&mut db, &project)
+            .unwrap_err()
+            .status,
+        axum::http::StatusCode::CONFLICT
+    );
+    associate(&mut db, &conversation, &json!({"project":null})).unwrap();
+
+    let material = record_id();
+    library::material_action(
+        &store,
+        &mut db,
+        &project,
+        &json!({"id":material,"action":"upload","name":"旧资料.txt","data":STANDARD.encode("资料")}),
+    )
+    .unwrap();
+    for (action, revision) in [("trash", 1), ("purge", 2)] {
+        assert_eq!(
+            library::delete_empty_project(&mut db, &project)
+                .unwrap_err()
+                .status,
+            axum::http::StatusCode::CONFLICT
+        );
+        library::material_action(
+            &store,
+            &mut db,
+            &project,
+            &json!({"id":material,"action":action,"revision":revision}),
+        )
+        .unwrap();
+    }
+    library::delete_empty_project(&mut db, &project).unwrap();
+    assert!(library::projects(&db).unwrap().is_empty());
+    assert_eq!(
+        search::conversation_project(&db, &conversation).unwrap(),
+        Some(None)
+    );
+}
+
+#[test]
 fn assistant_chat_can_pause_resume_and_receive_progress_in_place() {
     let (folder, store, mut db) = fixture();
     let worker = device(&store, "center");
@@ -479,6 +551,189 @@ fn attachment_model_directions_preserve_the_prompt_and_the_codex_device() {
         .unwrap();
     assert_eq!(job["target"], "center");
     assert_eq!(job["prompt"], prompt);
+}
+
+#[test]
+fn center_concurrent_conversations_keep_separate_leases_and_preserve_turn_order() {
+    let (_folder, store, mut db) = fixture();
+    let center = device(&store, "center");
+    let caps = json!({"caps":["minimax"],"parallel_chat":true,"stop_reply":true});
+    let submit = |db: &mut Connection, conversation: Option<&str>, prompt: &str| {
+        let id = record_id();
+        jobs::submit(
+            &store,
+            db,
+            json!({"id":id,"kind":"chat","target":"center","provider":"minimax",
+                "conversation":conversation,"prompt":prompt}),
+        )
+        .unwrap();
+        id
+    };
+    let first = submit(&mut db, None, "第一段对话");
+    let first_lease = jobs::claim(&store, &mut db, &center, &caps).unwrap();
+    assert_eq!(first_lease["id"], first);
+    assert_eq!(first_lease["parallel_chat"], true);
+
+    let next_turn = submit(&mut db, Some(&first), "继续第一段对话");
+    let second = submit(&mut db, None, "第二段对话");
+    let after_stop = submit(&mut db, Some(&second), "停止后继续第二段对话");
+    assert!(
+        jobs::claim(&store, &mut db, &center, &json!({"caps":["minimax"]}))
+            .unwrap()
+            .is_null()
+    );
+    let second_lease = jobs::claim(&store, &mut db, &center, &caps).unwrap();
+    assert_eq!(second_lease["id"], second);
+    let mut parallel_leases = vec![
+        (first.clone(), first_lease.clone()),
+        (second.clone(), second_lease.clone()),
+    ];
+    for index in 3..=6 {
+        let id = submit(&mut db, None, &format!("第 {index} 段对话"));
+        let lease = jobs::claim(&store, &mut db, &center, &caps).unwrap();
+        assert_eq!(lease["id"], id);
+        parallel_leases.push((id, lease));
+    }
+    assert!(
+        jobs::claim(&store, &mut db, &center, &caps)
+            .unwrap()
+            .is_null()
+    );
+
+    for (id, lease) in parallel_leases {
+        let pulse = json!({"id":id,"lease":lease["lease"],"wait_for_stop":true});
+        assert_eq!(
+            jobs::pulse(&mut db, &center, &pulse).unwrap()["active"],
+            true
+        );
+    }
+    assert!(jobs::stop_reply(&mut db, &second, &crate::replies::Replies::new()).unwrap());
+    assert!(
+        jobs::claim(&store, &mut db, &center, &caps)
+            .unwrap()
+            .is_null()
+    );
+    let independent = submit(&mut db, None, "停止期间开始独立对话");
+    assert_eq!(
+        jobs::claim(&store, &mut db, &center, &caps).unwrap()["id"],
+        independent
+    );
+    let stopped = json!({"id":second,"lease":second_lease["lease"],"wait_for_stop":true});
+    assert_eq!(
+        jobs::pulse(&mut db, &center, &stopped).unwrap()["stopped"],
+        true
+    );
+    // The worker acknowledges cancellation using the same durable receipt path.
+    jobs::finish(&store, &mut db, &center, &stopped).unwrap();
+    assert_eq!(
+        jobs::claim(&store, &mut db, &center, &caps).unwrap()["id"],
+        after_stop
+    );
+
+    jobs::finish(
+        &store,
+        &mut db,
+        &center,
+        &json!({"id":first,"lease":first_lease["lease"],"message":"最初的回答"}),
+    )
+    .unwrap();
+    let follow = jobs::claim(&store, &mut db, &center, &caps).unwrap();
+    assert_eq!(follow["id"], next_turn);
+    assert_eq!(
+        follow["context"],
+        json!([
+            {"role":"user","content":"第一段对话"},
+            {"role":"assistant","content":"最初的回答"}
+        ])
+    );
+}
+
+#[test]
+fn one_chat_keeps_order_and_reads_each_attachment_in_its_own_conversation() {
+    use crate::attachments::reader;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    library::create_project(&mut db, &json!({"id":project,"name":"实验数据"})).unwrap();
+    let id = record_id();
+    let extra = record_id();
+    let photo = record_id();
+    let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aVm0AAAAASUVORK5CYII=").unwrap();
+    let body = json!({
+        "kind":"chat","id":id,"project":project,"target":"worker","prompt":"按顺序读文件",
+        "attachment":{"name":"同名.txt","data":STANDARD.encode("FIRST-021")},
+        "additional_attachments":[
+            {"id":extra,"name":"同名.txt","data":STANDARD.encode("SECOND-569")},
+            {"id":photo,"name":"照片.png","data":STANDARD.encode(&png)}
+        ]
+    });
+    jobs::submit(&store, &mut db, body.clone()).unwrap();
+    jobs::submit(&store, &mut db, body.clone()).unwrap();
+    let mut collision = body;
+    collision["id"] = json!(record_id());
+    collision["attachment"]["data"] = json!(STANDARD.encode("COLLIDING"));
+    let rejected = jobs::submit(&store, &mut db, collision).unwrap_err();
+    assert_eq!(rejected.status.as_u16(), 409);
+    let snapshot = state_json(&store, &mut db);
+    assert_eq!(snapshot["jobs"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["materials"].as_array().unwrap().len(), 3);
+    let batch = &snapshot["jobs"][0]["extra_attachments"];
+    assert_eq!(batch[0]["id"], extra);
+    assert_eq!(batch[1]["id"], photo);
+    assert_eq!(jobs::attachment_text(&db, &extra).unwrap(), "SECOND-569");
+
+    let lease = jobs::claim(
+        &store,
+        &mut db,
+        &worker,
+        &json!({
+            "caps":["minimax"],"literal_chat":true,"attachment_reads":true,"chat_images":true
+        }),
+    )
+    .unwrap();
+    let order: Vec<_> = lease["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(3)
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, [&id, &extra, &photo]);
+    assert_eq!(lease["image"]["mime"], "image/png");
+    let request = json!({"id":id,"lease":lease["lease"],"arguments":{"id":extra}});
+    let details = reader::tool(&store, &mut db, &worker, &request).unwrap();
+    assert_eq!(details["text"], "SECOND-569");
+    let image = jobs::leased_input(&store, &mut db, &worker, &request).unwrap();
+    assert_eq!(image.name, "照片.png");
+    assert_eq!(image.length, png.len() as u64);
+
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"id":id,"lease":lease["lease"],"message":"完成"}),
+    )
+    .unwrap();
+    let other = record_id();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":other,"target":"worker","kind":"chat","prompt":"独立对话"}),
+    )
+    .unwrap();
+    let other_lease = jobs::claim(&store, &mut db, &worker, &json!({"caps":["minimax"]})).unwrap();
+    let rejected = reader::tool(
+        &store,
+        &mut db,
+        &worker,
+        &json!({
+            "id":other,"lease":other_lease["lease"],"arguments":{"id":extra}
+        }),
+    )
+    .unwrap();
+    assert!(rejected["error"].is_string());
 }
 
 #[test]
@@ -1413,7 +1668,13 @@ fn conversation_move_keeps_archived_identity_and_original_job_scope() {
     jobs::submit(&store, &mut db, request).unwrap();
     let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
     assert_eq!(claim["project"], other);
-    assert!(claim["context"].as_array().unwrap().is_empty());
+    assert_eq!(
+        claim["context"],
+        json!([
+            {"role":"user","content":"先独立讨论"},
+            {"role":"assistant","content":"独立回复"}
+        ])
+    );
     assert!(!claim.to_string().contains("旧项目"));
     associate(&mut db, &conversation, &json!({"project":null})).unwrap();
     let state = state_json(&store, &mut db);
@@ -1560,7 +1821,13 @@ fn conversation_move_retires_codex_binding_after_the_task_finishes() {
     let claim = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
     assert_eq!(claim["id"], next);
     assert!(claim["session"].is_null());
-    assert!(claim["context"].as_array().unwrap().is_empty());
+    assert_eq!(
+        claim["context"],
+        json!([
+            {"role":"user","content":"先独立执行"},
+            {"role":"assistant","content":"已完成"}
+        ])
+    );
     assert_eq!(
         state_json(&store, &mut db)["jobs"][1]["session"],
         original_session

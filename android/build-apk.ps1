@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$Keystore,
     [ValidateSet('arm64-v8a', 'x86_64')][string]$Abi = 'arm64-v8a',
     [string]$KeyAlias,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [switch]$Qa
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,10 +23,12 @@ $namespace = 'http://schemas.android.com/apk/res/android'
 $minApi = $manifestXml.manifest.'uses-sdk'.GetAttribute('minSdkVersion', $namespace)
 $version = $manifestXml.manifest.GetAttribute('versionName', $namespace)
 $versionCode = $manifestXml.manifest.GetAttribute('versionCode', $namespace)
-$applicationId = $manifestXml.manifest.GetAttribute('package')
+$baseApplicationId = $manifestXml.manifest.GetAttribute('package')
+$qaBuild = $Qa -or $Abi -eq 'x86_64'
+$applicationId = if ($qaBuild) { "$baseApplicationId.qa" } else { $baseApplicationId }
 $activity = $manifestXml.manifest.application.activity.GetAttribute('name', $namespace)
 if ($activity.StartsWith('.')) {
-    $activity = $applicationId + $activity
+    $activity = $baseApplicationId + $activity
 }
 $nativeLibrary = 'libcrafting_table_mobile_platform.so'
 
@@ -73,11 +76,11 @@ foreach ($tool in @($androidJar, $java, $javac, $jar, $aapt2, $d8, $apksigner, $
 
 $target, $artifactAbi = switch ($Abi) {
     'arm64-v8a' { 'aarch64-linux-android', 'arm64' }
-    'x86_64' { 'x86_64-linux-android', 'x86_64-test' }
+    'x86_64' { 'x86_64-linux-android', 'x86_64' }
 }
 if (!$OutputDirectory) {
-    if ($Abi -eq 'x86_64') {
-        $OutputDirectory = Join-Path $work 'apk-test'
+    if ($qaBuild) {
+        $OutputDirectory = Join-Path $work 'apk-qa'
     } else {
         $OutputDirectory = Join-Path $PSScriptRoot '../dist'
     }
@@ -114,6 +117,22 @@ try {
 }
 
 $stage = Join-Path $work ('package-' + [guid]::NewGuid().ToString('N'))
+if ($qaBuild) {
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    $app = $manifestXml.manifest.application
+    foreach ($component in @($app.activity, $app.provider, $app.service)) {
+        $name = $component.GetAttribute('name', $namespace)
+        if ($name.StartsWith('.')) {
+            [void]$component.SetAttribute('name', $namespace, "$baseApplicationId$name")
+        }
+    }
+    [void]$manifestXml.manifest.SetAttribute('package', $applicationId)
+    [void]$app.provider.SetAttribute('authorities', $namespace, "$applicationId.capture")
+    [void]$app.SetAttribute('label', $namespace, '工作台验收')
+    [void]$app.activity.SetAttribute('label', $namespace, '工作台验收')
+    $manifest = Join-Path $stage 'AndroidManifest.xml'
+    $manifestXml.Save($manifest)
+}
 $classes = Join-Path $stage 'classes'
 $resources = Join-Path $stage 'res'
 $libDirectory = Join-Path $stage "lib/$Abi"
@@ -163,6 +182,7 @@ if (-not ($badging -like "launchable-activity: name='$activity'*")) {
 }
 
 $destination = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
-$apk = Join-Path $destination "Crafting-Table-$version-android-$artifactAbi.apk"
+$suffix = if ($qaBuild) { '-qa' } else { '' }
+$apk = Join-Path $destination "Crafting-Table-$version-android-$artifactAbi$suffix.apk"
 Copy-Item -LiteralPath $signed -Destination $apk -Force
 Get-FileHash -LiteralPath $apk -Algorithm SHA256

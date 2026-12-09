@@ -4,7 +4,7 @@
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
-#define ReleaseVersion "0.3.4"
+#define ReleaseVersion "0.3.5"
 
 [Setup]
 AppId={{CA51651F-8D1B-487D-AB27-79BFBA295681}
@@ -57,6 +57,9 @@ Name: desktopicon; Description: "{cm:DesktopShortcut}"; Flags: unchecked
 Source: "{#BuildDir}\crafting-table.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\crafting-table-center.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BuildDir}\crafting-table-worker.exe"; DestDir: "{app}"; Flags: ignoreversion
+#if FileExists(AddBackslash(SourcePath) + "browser\node_modules\playwright-core\package.json")
+Source: "browser\node_modules\playwright-core\*"; DestDir: "{app}\windows-tools\playwright-core"; Flags: ignoreversion recursesubdirs createallsubdirs
+#endif
 Source: "Start-LocalCenter.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\backup_center.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\docs\network-setup.md"; DestDir: "{app}"; DestName: "NETWORK-SETUP.md"; Flags: ignoreversion

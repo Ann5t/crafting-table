@@ -67,6 +67,8 @@ impl Store {
         ensure_column(&tx, "jobs", "dot_project", "TEXT")?;
         ensure_column(&tx, "jobs", "followup_from", "TEXT")?;
         ensure_column(&tx, "jobs", "not_before", "REAL NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "jobs", "followup_round", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "jobs", "followup_fact_key", "TEXT NOT NULL DEFAULT ''")?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS assistant_queue ON jobs(target,not_before,created)
                 WHERE kind='followup' AND status='queued';
@@ -88,6 +90,13 @@ impl Store {
         ensure_column(&tx, "jobs", "effort", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&tx, "jobs", "actual_effort", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&tx, "jobs", "attachment_context", "TEXT")?;
+        ensure_column(&tx, "jobs", "confirm_stop", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&tx, "jobs", "workspace_id", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&tx, "jobs", "workspace_log", "TEXT NOT NULL DEFAULT ''")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS jobs_executing ON jobs(target,touched,conversation)
+             WHERE status='running' OR (status='stopped' AND confirm_stop=1);",
+        )?;
         ensure_column(
             &tx,
             "devices",
@@ -95,7 +104,10 @@ impl Store {
             "INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(&tx, "projects", "ai_write", "INTEGER NOT NULL DEFAULT 1")?;
-        tx.execute_batch(include_str!("project_history.sql"))?;
+        tx.execute_batch(concat!(
+            include_str!("project_history.sql"),
+            include_str!("handoff.sql")
+        ))?;
         if !has_column(&tx, "material_versions", "extracted")? {
             tx.execute_batch(include_str!("material_version_text.sql"))?;
         }
@@ -204,6 +216,14 @@ impl Store {
             return Err(Problem::missing("执行设备未登记。"));
         }
         tx.execute(
+            "DELETE FROM executor_capability_reports WHERE device=?1",
+            [device],
+        )?;
+        tx.execute(
+            "DELETE FROM executor_capability_settings WHERE device=?1",
+            [device],
+        )?;
+        tx.execute(
             "UPDATE jobs SET touched=0,lease_device=coalesce(lease_device,'') WHERE target=?1 AND status='running'",
             [device],
         )?;
@@ -286,6 +306,7 @@ impl Store {
             UNION ALL SELECT 1 FROM material_versions WHERE sha=?1
             UNION ALL SELECT 1 FROM jobs WHERE input_sha=?1 OR result_sha256=?1
             UNION ALL SELECT 1 FROM job_image_previews WHERE preview_sha=?1
+            UNION ALL SELECT 1 FROM job_extra_attachments WHERE input_sha=?1
             UNION ALL SELECT 1 FROM staged_job_outputs WHERE sha=?1)",
             [sha],
             |row| row.get::<_, bool>(0),

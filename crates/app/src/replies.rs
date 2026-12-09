@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::HashMap,
     sync::{Arc, mpsc},
     thread,
     time::Duration,
@@ -13,7 +13,6 @@ use crate::{
     api::{Connection, State},
 };
 
-const MAX_ACTIVE: usize = 32;
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_REASONING: usize = 8 * 1024;
 
@@ -41,7 +40,7 @@ struct Progress {
 pub(crate) struct Replies {
     wake: Arc<dyn Fn() + Send + Sync>,
     reader: Option<(mpsc::Sender<()>, mpsc::Receiver<Updates>)>,
-    active: VecDeque<(String, Progress)>,
+    active: HashMap<String, Progress>,
 }
 
 impl Replies {
@@ -49,7 +48,7 @@ impl Replies {
         Self {
             wake: Arc::new(wake),
             reader: None,
-            active: VecDeque::new(),
+            active: HashMap::new(),
         }
     }
 
@@ -87,8 +86,7 @@ impl Replies {
                 let limit = if thinking { MAX_REASONING } else { MAX_TEXT };
                 match change.offset {
                     Some(offset) => {
-                        if let Some((_, progress)) =
-                            self.active.iter_mut().find(|(id, _)| id == &change.id)
+                        if let Some(progress) = self.active.get_mut(&change.id)
                             && progress.thinking == thinking
                             && progress.text.len() == offset
                             && chunk.len() <= limit - offset
@@ -97,18 +95,16 @@ impl Replies {
                         }
                     }
                     None => {
-                        self.active.retain(|(id, _)| id != &change.id);
                         if chunk.len() <= limit && (thinking || !chunk.is_empty()) {
-                            if self.active.len() == MAX_ACTIVE {
-                                self.active.pop_front();
-                            }
-                            self.active.push_back((
+                            self.active.insert(
                                 change.id,
                                 Progress {
                                     text: chunk,
                                     thinking,
                                 },
-                            ));
+                            );
+                        } else {
+                            self.active.remove(&change.id);
                         }
                     }
                 }
@@ -122,7 +118,7 @@ impl Replies {
     }
 
     pub(crate) fn prune(&mut self, state: &State) {
-        self.active.retain(|(id, _)| {
+        self.active.retain(|id, _| {
             !state
                 .jobs
                 .iter()
@@ -133,11 +129,7 @@ impl Replies {
     pub(crate) fn render(&self, ui: &MainWindow) {
         let turns = ui.get_turns();
         for (index, mut turn) in turns.iter().enumerate() {
-            let progress = self
-                .active
-                .iter()
-                .find(|(id, _)| id == turn.id.as_str())
-                .map(|(_, progress)| progress);
+            let progress = self.active.get(turn.id.as_str());
             let thinking = progress.is_some_and(|progress| progress.thinking);
             let text = progress.map_or("", |progress| progress.text.as_str());
             let live = if thinking { "" } else { text };
@@ -267,5 +259,24 @@ mod tests {
         })
         .unwrap();
         assert!(replies.receive(&state, &ui));
+
+        let changes = (0..40)
+            .map(|index| Change {
+                id: format!("independent-{index}"),
+                offset: None,
+                text: format!("回复 {index}"),
+                reasoning: None,
+            })
+            .collect();
+        send.send(Updates {
+            cursor: String::new(),
+            reset: false,
+            refresh: false,
+            changes,
+        })
+        .unwrap();
+        replies.receive(&state, &ui);
+        assert_eq!(turns.row_data(0).unwrap().live_reply, "一段和二段");
+        assert_eq!(replies.active.len(), 41);
     }
 }

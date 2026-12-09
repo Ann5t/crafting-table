@@ -17,6 +17,9 @@ impl Drop for Settings {
     }
 }
 
+/// Maximum number of files read in one platform selection or drop.
+pub const MAX_IMPORTED_FILES: usize = 12;
+
 /// A document selected using an operating system file picker.
 pub struct InputFile {
     /// Display name used when uploading the document.
@@ -31,8 +34,10 @@ pub enum FileDrop {
     Hover(bool),
     /// An external file provider started opening a dropped file.
     Started(i64),
-    /// The provider finished opening the file with this ticket.
-    Finished(i64, Result<InputFile, String>),
+    /// The provider finished opening the files with this ticket.
+    Finished(i64, Result<Vec<InputFile>, String>),
+    /// Documents explicitly shared to the app, without an in-window drop target.
+    Shared(Result<Vec<InputFile>, String>),
 }
 
 /// Callback safe to invoke outside the native client event loop.
@@ -65,6 +70,11 @@ impl LocalRecord {
 
 /// File and credential operations, called on the application's worker threads.
 pub trait Platform: Send + Sync + 'static {
+    /// Use the separate data and connection scope for acceptance testing.
+    fn is_qa(&self) -> bool {
+        false
+    }
+
     /// Read a protected record or return `None` when it does not exist.
     fn load_local(&self, record: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String>;
 
@@ -113,7 +123,22 @@ pub trait Platform: Send + Sync + 'static {
     }
 
     /// Prompt for an original document, returning `None` if the user cancels.
-    fn pick_input(&self) -> Result<Option<InputFile>, String>;
+    fn pick_input(&self) -> Result<Option<InputFile>, String> {
+        self.pick_inputs(false).map(|mut files| files.pop())
+    }
+
+    /// Prompt for documents, returning an empty list when the user cancels.
+    fn pick_inputs(&self, multiple: bool) -> Result<Vec<InputFile>, String>;
+
+    /// Whether a system app can capture a photo.
+    fn supports_camera(&self) -> bool {
+        false
+    }
+
+    /// Prompt for a photo, returning `None` when the user cancels.
+    fn take_photo(&self) -> Result<Option<InputFile>, String> {
+        Err("此设备无法打开系统相机。".to_owned())
+    }
 
     /// Connect a platform-specific file drop source to the application's event loop.
     fn set_file_drop_handler(&self, _handler: FileDropHandler) {}

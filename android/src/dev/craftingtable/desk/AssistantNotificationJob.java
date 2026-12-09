@@ -141,7 +141,7 @@ public final class AssistantNotificationJob extends JobService {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification alert = new Notification.Builder(context, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentTitle("工作台助手")
+                .setContentTitle(context.getApplicationInfo().loadLabel(context.getPackageManager()) + "助手")
                 .setContentText("有一条新进展")
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setOnlyAlertOnce(true)

@@ -8,6 +8,9 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
+#[path = "handoff.rs"]
+pub(crate) mod handoff;
+
 pub(crate) const OPS: [&str; 7] = [
     "thermal-sim",
     "thermal-test",
@@ -177,8 +180,12 @@ fn input_version(db: &Connection, project: &str, job: &str) -> Result<Option<Inp
     };
     let (name, sha, bytes) = db.query_row(
         "SELECT v.name,v.sha,v.bytes FROM material_versions v JOIN materials m ON m.id=v.material AND m.project=v.project
-         WHERE v.material=?1 AND v.revision=?2 AND v.project=?3 AND m.status='active'",
-        params![material, revision, project],
+         WHERE v.material=?1 AND v.revision=?2 AND v.project=?3 AND (m.status='active' OR (
+           m.status='pending' AND v.revision=1 AND EXISTS(
+              SELECT 1 FROM thermal_handoffs h JOIN job_outputs o ON o.job=h.simulation
+              WHERE h.measurement=?4 AND o.material=v.material
+           )))",
+        params![material, revision, project, job],
         |row| Ok((row.get(0)?,row.get(1)?,row.get::<_,i64>(2)?)),
     ).optional()?.ok_or_else(|| Problem::missing("当前项目无法使用所选输入版本。"))?;
     let bytes = u64::try_from(bytes).map_err(Problem::internal)?;
@@ -317,15 +324,16 @@ pub(crate) fn complete(
     Ok(())
 }
 
-pub(crate) fn note(db: &Connection, project: &str, body: &Value) -> Result<Value> {
+pub(crate) fn note(db: &mut Connection, project: &str, body: &Value) -> Result<Value> {
     let project = identifier(project)?;
-    library::project_info(db, &project)?;
     let id = uuid(&body["id"])?;
     let title = bounded(&body["title"], 180, false)?;
     let detail = bounded(&body["detail"], 12000, false)?;
-    db.execute("INSERT INTO project_notes(id,project,title,detail,created) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
+    let tx = crate::storage::write_transaction(db)?;
+    library::project_info(&tx, &project)?;
+    tx.execute("INSERT INTO project_notes(id,project,title,detail,created) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO NOTHING",
         params![id,project,title,detail,crate::storage::now()])?;
-    let matches: bool = db.query_row(
+    let matches: bool = tx.query_row(
         "SELECT project=?2 AND title=?3 AND detail=?4 FROM project_notes WHERE id=?1",
         params![id, project, title, detail],
         |r| r.get(0),
@@ -333,5 +341,6 @@ pub(crate) fn note(db: &Connection, project: &str, body: &Value) -> Result<Value
     if !matches {
         return Err(Problem::conflict("记录编号已被使用。"));
     }
+    tx.commit()?;
     Ok(json!({"id":id}))
 }

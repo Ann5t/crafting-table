@@ -80,6 +80,12 @@ fn copy_verified(
     Ok(())
 }
 
+pub(super) fn temperature(sensor: &Path) -> Result<f64> {
+    let measured = fs::read_to_string(sensor)?.trim().parse::<f64>()? / 1000.0;
+    ensure!((-50.0..=160.0).contains(&measured), "传感器数值无效");
+    Ok(measured)
+}
+
 pub(super) fn arm_test(detail: &Value, path: Option<&Path>) -> Result<Value> {
     let input = Input::open(detail, path)?;
     let sha = input.sha;
@@ -106,8 +112,7 @@ pub(super) fn arm_test(detail: &Value, path: Option<&Path>) -> Result<Value> {
         if i != 0 {
             thread::sleep(Duration::from_secs(1));
         }
-        let measured = fs::read_to_string(&sensor)?.trim().parse::<f64>()? / 1000.0;
-        ensure!((-50.0..=160.0).contains(&measured), "传感器数值无效");
+        let measured = temperature(&sensor)?;
         let start = samples
             .first()
             .and_then(|v: &Value| v["measured_c"].as_f64())

@@ -1,7 +1,8 @@
 #![cfg(not(target_os = "android"))]
 
 use crafting_table_app::{
-    Action, ConversationTransfer, Entry, MainWindow, NameDialog, Pane, SearchItem, SettingsTab,
+    Action, CapabilityItem, CitationItem, ConversationTransfer, DeviceItem, Entry, MainWindow,
+    MediaKind, NameDialog, Pane, ReferencePreview, SearchItem, SettingsTab, TimelineItem,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -32,6 +33,139 @@ fn model(entries: Vec<Entry>) -> ModelRc<Entry> {
 }
 
 #[test]
+fn mobile_swipes_open_and_close_navigation_without_stealing_vertical_scroll() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::from_millis(10)));
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), clock.clone()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    window.set_size(PhysicalSize::new(360, 680));
+    ui.show().unwrap();
+    window.draw_if_needed(|renderer| {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 680];
+        renderer.render(&mut pixels, 360);
+    });
+    let swipe = |a: (f32, f32), b: (f32, f32)| {
+        let button = PointerEventButton::Left;
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(a.0, a.1),
+            button,
+        });
+        for step in [0.25, 0.6, 1.] {
+            clock.set(clock.get() + Duration::from_millis(12));
+            ui.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(a.0 + (b.0 - a.0) * step, a.1 + (b.1 - a.1) * step),
+            });
+        }
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(b.0, b.1),
+            button,
+        });
+        clock.set(clock.get() + Duration::from_millis(150));
+        slint::platform::update_timers_and_animations();
+    };
+    swipe((68., 170.), (90., 370.));
+    assert!(!ui.get_nav_open());
+    swipe((68., 170.), (265., 175.));
+    assert!(ui.get_nav_open());
+    swipe((270., 170.), (71., 178.));
+    assert!(!ui.get_nav_open());
+    ui.set_settings_open(true);
+    swipe((68., 170.), (265., 175.));
+    assert!(!ui.get_nav_open());
+}
+
+#[test]
+fn device_capability_settings_open_and_toggle_on_a_narrow_window() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_tab(SettingsTab::Devices);
+    ui.set_device_capabilities_available(true);
+    ui.set_execution_devices(
+        Rc::new(VecModel::from(vec![DeviceItem {
+            id: "qa-windows".into(),
+            label: "Windows 验收".into(),
+            status: "在线".into(),
+            online: true,
+            registered: true,
+        }]))
+        .into(),
+    );
+    ui.set_settings_open(true);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let weak = ui.as_weak();
+    ui.on_action({
+        let events = events.clone();
+        move |action, id, argument| {
+            events.borrow_mut().push((action, id.to_string(), argument));
+            if action == Action::OpenDeviceCapabilities {
+                let ui = weak.upgrade().unwrap();
+                ui.set_capability_device(id);
+                ui.set_capability_hardware("Windows".into());
+                ui.set_capability_loaded(true);
+                ui.set_capability_rows(
+                    Rc::new(VecModel::from(vec![CapabilityItem {
+                        id: "thermal-sim".into(),
+                        label: "MATLAB 热仿真".into(),
+                        status: "已核验".into(),
+                        enabled: true,
+                        ready: true,
+                        ..Default::default()
+                    }]))
+                    .into(),
+                );
+            }
+        }
+    });
+    window.set_size(PhysicalSize::new(360, 700));
+    ui.show().unwrap();
+    let draw = || {
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut vec![slint::Rgb8Pixel::default(); 360 * 700], 360);
+        })
+    };
+    let click = |x: f32, y: f32| {
+        let position = LogicalPosition::new(x, y);
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+    };
+    draw();
+    let details_y = (104..250)
+        .step_by(4)
+        .find(|y| {
+            click(314.0, *y as f32);
+            ui.get_capability_device() == "qa-windows"
+        })
+        .expect("The device row should open capabilities");
+    assert!(events.borrow().contains(&(
+        Action::OpenDeviceCapabilities,
+        "qa-windows".to_owned(),
+        0
+    )));
+    draw();
+    assert!(
+        (details_y + 18..490).step_by(4).any(|y| {
+            click(309.0, y as f32);
+            events
+                .borrow()
+                .contains(&(Action::ToggleDeviceCapability, "thermal-sim".to_owned(), 0))
+        }),
+        "The capability can be disabled from the panel"
+    );
+}
+
+#[test]
 fn long_model_settings_choices_use_the_available_row_width() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
@@ -46,6 +180,7 @@ fn long_model_settings_choices_use_the_available_row_width() {
         ]))
         .into(),
     );
+    ui.set_model_settings_configured(Rc::new(VecModel::from(vec![true, false])).into());
     let events = Rc::new(RefCell::new(Vec::new()));
     ui.on_action({
         let events = events.clone();
@@ -316,6 +451,244 @@ fn project_dialog_fits_its_actions_on_wide_and_narrow_windows() {
         });
         assert_eq!(ui.get_name_dialog(), NameDialog::Closed);
     }
+}
+
+#[test]
+fn mobile_project_delete_targets_the_open_project_after_confirmation() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    window.set_size(PhysicalSize::new(360, 620));
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_project_delete_available(true);
+    ui.set_project_name("旧项目".into());
+    ui.set_selected_project("old-project".into());
+    ui.show().unwrap();
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    ui.on_action({
+        let events = events.clone();
+        move |action, id, _| {
+            if action == Action::DeleteProject {
+                events.borrow_mut().push(id);
+            }
+        }
+    });
+    let draw = || {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 620];
+        ui.window().request_redraw();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 360);
+        });
+        pixels
+    };
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    draw();
+    click(325., 24.);
+    draw();
+    click(275., 123.);
+    assert_eq!(ui.get_name_dialog(), NameDialog::DeleteProject);
+    assert!(events.borrow().is_empty());
+    let pixels = draw();
+    let button = (330..420)
+        .flat_map(|y| (220..340).map(move |x| (x, y)))
+        .find(|(x, y)| {
+            let pixel = pixels[y * 360 + x];
+            (pixel.r, pixel.g, pixel.b) == (155, 57, 43)
+        })
+        .expect("the delete action has a visible danger control");
+    click(button.0 as f32 + 7.0, button.1 as f32 + 7.0);
+    assert_eq!(events.borrow().as_slice(), ["old-project"]);
+}
+
+#[test]
+fn desktop_reference_keeps_the_chat_open_beside_it() {
+    check_reference_view(false);
+}
+
+#[test]
+fn mobile_reference_covers_chat_and_returns_to_the_same_reading_position() {
+    check_reference_view(true);
+}
+
+fn check_reference_view(mobile: bool) {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), clock.clone()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    let (width, height) = if mobile { (360, 680) } else { (1080, 690) };
+    window.set_size(PhysicalSize::new(width, height));
+    ui.set_use_window_insets(mobile);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_selected_thread("measurement".into());
+    ui.set_conversation_name("温度数据".into());
+    ui.set_draft("准备补充一个问题".into());
+    ui.set_follow_latest(false);
+    ui.set_conversation_offset(-40.);
+    let citations = Rc::new(VecModel::from(vec![CitationItem {
+        title: "测量数据.txt".into(),
+        detail: "资料 · 第 2 版".into(),
+        excerpt: "37.97 °C".into(),
+    }]));
+    ui.set_turns(
+        Rc::new(VecModel::from(vec![
+            TimelineItem {
+                id: "reply".into(),
+                conversation: "measurement".into(),
+                prompt: "使用第二版数据。".into(),
+                result: "记录了温度读数。".into(),
+                status: "已完成".into(),
+                citations: citations.into(),
+                ..Default::default()
+            },
+            TimelineItem {
+                id: "longer-reply".into(),
+                conversation: "measurement".into(),
+                result: "同一对话的后续记录。\n".repeat(50).into(),
+                status: "已完成".into(),
+                ..Default::default()
+            },
+        ]))
+        .into(),
+    );
+    let visibility = Rc::new(RefCell::new(Vec::new()));
+    ui.on_preview_visibility_changed({
+        let visibility = visibility.clone();
+        move |open| visibility.borrow_mut().push(open)
+    });
+    ui.on_action({
+        let weak = ui.as_weak();
+        move |action, id, index| {
+            if action == Action::OpenCitation {
+                assert_eq!(id, "reply");
+                assert_eq!(index, 0);
+                let ui = weak.unwrap();
+                ui.set_preview_title("测量数据.txt".into());
+                ui.set_preview_reference(ReferencePreview {
+                    title: "测量数据.txt".into(),
+                    detail: "资料 · 第 2 版".into(),
+                    ..Default::default()
+                });
+                ui.set_preview_kind(MediaKind::Document);
+                ui.set_preview_text("37.97 °C".into());
+                ui.set_preview_open(true);
+            }
+        }
+    });
+    ui.show().unwrap();
+    let draw = || {
+        clock.set(clock.get() + Duration::from_millis(16));
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|renderer| {
+            let mut buffer = vec![slint::Rgb8Pixel::default(); width as usize * height as usize];
+            renderer.render(&mut buffer, width as usize);
+        });
+    };
+    let click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+    };
+    draw();
+    let offset = ui.get_conversation_offset();
+    let citation_x = if mobile { 40. } else { 345. };
+    let citation_y = (60..246)
+        .step_by(4)
+        .find(|&y| {
+            click(citation_x, y as f32);
+            ui.get_preview_open()
+        })
+        .expect("the cited material is opened from its button in the reply");
+    draw();
+    assert_eq!(ui.get_pane(), Pane::Conversation);
+    assert_eq!(ui.get_selected_thread(), "measurement");
+    assert_eq!(ui.get_reference_covers_chat(), mobile);
+    assert_eq!(ui.get_showing_composer(), !mobile);
+    click(if mobile { 32. } else { width as f32 - 25. }, 28.);
+    draw();
+    assert!(
+        !ui.get_preview_open(),
+        "the viewer has its own close control"
+    );
+    assert_eq!(ui.get_draft(), "准备补充一个问题");
+    assert_eq!(ui.get_selected_thread(), "measurement");
+    assert_eq!(ui.get_conversation_offset(), offset);
+    assert!(!ui.get_follow_latest());
+    assert!(ui.get_showing_composer());
+    if mobile {
+        assert_eq!(visibility.take(), [true, false]);
+    } else {
+        click(citation_x, citation_y as f32);
+        draw();
+        assert!(ui.get_preview_open());
+        ui.set_selected_thread("other".into());
+        draw();
+        assert!(
+            !ui.get_preview_open(),
+            "the old reference closes on chat switch"
+        );
+    }
+}
+
+#[test]
+fn sharpening_a_pdf_keeps_the_page_at_the_same_size() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    window.set_size(PhysicalSize::new(360, 620));
+    ui.set_use_window_insets(true);
+    ui.set_preview_kind(MediaKind::Pdf);
+    ui.set_preview_title("试读.pdf".into());
+    ui.set_preview_pdf_aspect(1.6);
+    ui.set_preview_count(388);
+    ui.set_preview_position(12);
+    ui.set_preview_open(true);
+    ui.show().unwrap();
+
+    let page_bounds = |width, height| {
+        let color = slint::Rgb8Pixel {
+            r: 221,
+            g: 31,
+            b: 53,
+        };
+        let mut page = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(width, height);
+        page.make_mut_slice().fill(color);
+        ui.set_preview_image(slint::Image::from_rgb8(page));
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 620];
+        ui.window().request_redraw();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 360);
+        });
+        let rows = pixels
+            .as_chunks::<360>()
+            .0
+            .iter()
+            .filter(|row| row.contains(&color));
+        let page_width = rows
+            .clone()
+            .map(|row| row.iter().filter(|&&pixel| pixel == color).count())
+            .max()
+            .unwrap();
+        (page_width, rows.count())
+    };
+    let thumb = page_bounds(320, 200);
+    assert_eq!(thumb, page_bounds(1600, 1000));
+    let (width, height) = thumb;
+    assert!((300..360).contains(&width));
+    assert!((width * 5).abs_diff(height * 8) <= 8, "{width} × {height}");
 }
 
 #[test]
@@ -611,6 +984,127 @@ fn dragging_changes_conversation_scope_and_context_menu_only_archives() {
 }
 
 #[test]
+fn mobile_conversation_hold_releases_to_the_menu_or_moves_to_the_drop_destination() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::from_millis(10)));
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), clock.clone()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    window.set_size(PhysicalSize::new(360, 680));
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_nav_open(true);
+    ui.set_move_available(true);
+    ui.set_history_available(true);
+    ui.set_projects(model(vec![Entry {
+        id: "project".into(),
+        label: "Project".into(),
+    }]));
+    ui.set_selected_project("project".into());
+    ui.set_threads(model(vec![Entry {
+        id: "project-chat".into(),
+        label: "In project".into(),
+    }]));
+    ui.set_independent_threads(model(vec![Entry {
+        id: "chat".into(),
+        label: "Independent".into(),
+    }]));
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    ui.on_action({
+        let actions = actions.clone();
+        move |action, id, index| actions.borrow_mut().push((action, id.to_string(), index))
+    });
+    ui.show().unwrap();
+    window.draw_if_needed(|renderer| {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 680];
+        renderer.render(&mut pixels, 360);
+    });
+    let send = |event| ui.window().dispatch_event(event);
+    let tick = |millis| {
+        clock.set(clock.get() + Duration::from_millis(millis));
+        slint::platform::update_timers_and_animations();
+    };
+    let down = |position| {
+        send(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        })
+    };
+    let up = |position| {
+        send(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+        tick(20);
+    };
+    let mut positions = HashMap::new();
+    for y in (117..440).step_by(4) {
+        let point = LogicalPosition::new(72., y as f32);
+        down(point);
+        up(point);
+        for (action, id, _) in actions.take() {
+            if matches!(action, Action::SelectProject | Action::SelectChat) {
+                positions
+                    .entry(id)
+                    .or_insert(LogicalPosition::new(72., y as f32 + 16.));
+            }
+        }
+    }
+    let transfer = ui.global::<ConversationTransfer>();
+    let hold = |point| {
+        down(point);
+        tick(150);
+        tick(570);
+        assert!(transfer.get_touch_held());
+    };
+    let chat = positions["chat"];
+    hold(chat);
+    up(chat);
+    assert!(actions.take().is_empty());
+    send(WindowEvent::KeyPressed {
+        text: Key::DownArrow.into(),
+    });
+    send(WindowEvent::KeyPressed {
+        text: Key::Return.into(),
+    });
+    assert_eq!(
+        actions.take(),
+        vec![(Action::ArchiveConversation, "chat".to_owned(), 1)]
+    );
+
+    for (from, to, verb) in [
+        ("chat", "project", Action::MoveChatToProject),
+        ("project-chat", "chat", Action::MoveChatToIndependent),
+    ] {
+        hold(positions[from]);
+        send(WindowEvent::PointerMoved {
+            position: positions[to],
+        });
+        assert!(!transfer.get_drag_title().is_empty());
+        up(positions[to]);
+        assert_eq!(actions.take(), vec![(verb, from.to_owned(), 0)]);
+        assert!(transfer.get_drag_title().is_empty());
+        assert!(ui.get_nav_open());
+    }
+    hold(positions["project-chat"]);
+    send(WindowEvent::PointerMoved {
+        position: positions["project"],
+    });
+    up(positions["project"]);
+    assert!(actions.take().is_empty());
+
+    down(chat);
+    tick(160);
+    send(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(chat.x, chat.y + 14.),
+    });
+    tick(750);
+    assert!(!transfer.get_touch_held());
+    up(chat);
+    assert_eq!(actions.take(), vec![]);
+}
+
+#[test]
 fn mobile_chat_options_leave_the_draft_intact() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
@@ -708,4 +1202,42 @@ fn mobile_chat_options_leave_the_draft_intact() {
     click(320., 468.);
     assert_eq!(calls.take(), [(Action::Submit, 0)]);
     assert_eq!(ui.get_draft(), "这条草稿会留在输入框。");
+
+    click(274., 468.);
+    let (expanded_button, expanded_area) = draw();
+    assert_eq!(expanded_button, short_button);
+    assert_ne!(expanded_area, canvas, "expand opens a larger editor");
+    ui.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: "字".into() });
+    assert!(
+        ui.get_draft().contains('字'),
+        "the expanded field accepts text"
+    );
+    assert_eq!(
+        draw().1,
+        expanded_area,
+        "editing keeps the expanded area stable"
+    );
+    let edited_draft = ui.get_draft();
+
+    click(274., 468.);
+    assert_eq!(draw().1, canvas, "collapse restores the shorter editor");
+    assert_eq!(ui.get_draft(), edited_draft);
+
+    window.set_size(PhysicalSize::new(360, 310));
+    ui.set_draft_attachments(
+        Rc::new(VecModel::from(
+            (1..=10)
+                .map(|file| SharedString::from(format!("附件 {file}.pdf")))
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+    );
+    draw();
+    click(320., 278.);
+    assert_eq!(
+        calls.take(),
+        [(Action::Submit, 0)],
+        "the send button remains visible under ten files in split-screen"
+    );
 }

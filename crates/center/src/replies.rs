@@ -3,7 +3,6 @@ use std::{
     time::Duration,
 };
 
-use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time};
 use uuid::Uuid;
@@ -12,7 +11,8 @@ use crate::error::{Problem, Result};
 
 pub(crate) const MAX_TEXT: usize = 256 * 1024;
 const MAX_REASONING: usize = 8 * 1024;
-const MAX_ACTIVE: usize = 16;
+const LIVE_FOR: Duration = Duration::from_secs(360);
+const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_EVENTS: usize = 256;
 const MAX_EVENT_BYTES: usize = 512 * 1024;
 
@@ -25,6 +25,7 @@ struct Feed {
     oldest: u64,
     refresh: u64,
     active: HashMap<String, ActiveReply>,
+    prune_at: time::Instant,
     events: VecDeque<(u64, Change)>,
     event_bytes: usize,
 }
@@ -69,6 +70,7 @@ impl Replies {
             oldest: 0,
             refresh: 0,
             active: HashMap::new(),
+            prune_at: time::Instant::now() + PRUNE_INTERVAL,
             events: VecDeque::new(),
             event_bytes: 0,
         }))
@@ -128,18 +130,14 @@ impl Replies {
 
 impl Feed {
     fn publish(&mut self, id: String, write: Write) -> Result<()> {
-        if !self.active.contains_key(&id) {
+        let now = time::Instant::now();
+        if now >= self.prune_at {
             self.active
-                .retain(|_, reply| reply.touched.elapsed() < Duration::from_secs(360));
-            if self.active.len() == MAX_ACTIVE {
-                return Err(Problem::new(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "正在接收较多实时回复。",
-                ));
-            }
-            if write.offset.is_some() {
-                return Err(Problem::conflict("请从头同步当前回复。"));
-            }
+                .retain(|_, reply| now.duration_since(reply.touched) < LIVE_FOR);
+            self.prune_at = now + PRUNE_INTERVAL;
+        }
+        if write.offset.is_some() && !self.active.contains_key(&id) {
+            return Err(Problem::conflict("请从头同步当前回复。"));
         }
         let reply = self
             .active
@@ -148,7 +146,7 @@ impl Feed {
                 sequence: 0,
                 text: String::new(),
                 thinking: false,
-                touched: time::Instant::now(),
+                touched: now,
             });
         if write.sequence <= reply.sequence {
             return Ok(());
@@ -168,7 +166,7 @@ impl Feed {
             None => reply.text.clone_from(piece),
         }
         reply.sequence = write.sequence;
-        reply.touched = time::Instant::now();
+        reply.touched = now;
         reply.thinking = thinking;
         self.sequence += 1;
         self.event_bytes += piece.len();
@@ -211,7 +209,7 @@ impl Feed {
         } else {
             self.active
                 .iter()
-                .filter(|(_, reply)| reply.touched.elapsed() < Duration::from_secs(360))
+                .filter(|(_, reply)| reply.touched.elapsed() < LIVE_FOR)
                 .map(|(id, reply)| Change {
                     id: id.clone(),
                     offset: None,
@@ -229,6 +227,41 @@ impl Feed {
             reset: after.is_none(),
             refresh: after.is_none_or(|after| after < self.refresh),
             changes,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_feed_keeps_the_first_fragment_for_every_running_reply() {
+        let replies = Replies::new();
+        let ids: Vec<_> = (0..40).map(|i| format!("conversation-{i}")).collect();
+        for id in &ids {
+            replies
+                .publish(
+                    id.clone(),
+                    Write {
+                        sequence: 1,
+                        offset: None,
+                        text: id.clone(),
+                        reasoning: None,
+                    },
+                )
+                .unwrap();
+        }
+        let feed = replies.0.borrow();
+        let snapshot = feed.updates(None);
+        assert_eq!(snapshot.changes.len(), ids.len());
+        for id in &ids {
+            assert!(
+                snapshot
+                    .changes
+                    .iter()
+                    .any(|item| item.id == *id && item.text == *id)
+            );
         }
     }
 }

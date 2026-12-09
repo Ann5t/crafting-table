@@ -4,6 +4,7 @@ state/
 *.device.json
 *.device.outbox/
 target/
+/packaging/windows/browser/node_modules/
 /dist/
 *.outbox/
 

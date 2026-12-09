@@ -175,6 +175,58 @@ pub(crate) fn create_project(db: &mut Connection, body: &Value) -> Result<Value>
     Ok(json!({"id":id}))
 }
 
+pub(crate) fn delete_empty_project(db: &mut Connection, project: &str) -> Result<()> {
+    let id = identifier(project)?;
+    let tx = write_transaction(db)?;
+    let has_conversations: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM conversation_projects WHERE project=?1
+            UNION ALL
+            SELECT 1 FROM jobs j
+            LEFT JOIN conversation_projects c ON c.id=j.conversation
+            WHERE j.project=?1 AND (c.id IS NULL OR j.status IN ('queued','running'))
+        )",
+        [&id],
+        |row| row.get(0),
+    )?;
+    if has_conversations {
+        return Err(Problem::conflict(
+            "请先移出项目中的普通和归档对话，并等待任务完成。",
+        ));
+    }
+    let has_materials: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM materials WHERE project=?1 AND status<>'purged')",
+        [&id],
+        |row| row.get(0),
+    )?;
+    if has_materials {
+        return Err(Problem::conflict(
+            "请先删除项目资料，并清空此项目的资料回收站。",
+        ));
+    }
+    let has_project_records: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM project_notes WHERE project=?1
+            UNION ALL SELECT 1 FROM project_sources WHERE project=?1
+            UNION ALL SELECT 1 FROM project_watches WHERE project=?1
+            UNION ALL SELECT 1 FROM dot_follows WHERE project=?1
+            UNION ALL SELECT 1 FROM dot_checks WHERE project=?1
+            UNION ALL SELECT 1 FROM dot_updates WHERE project=?1
+            UNION ALL SELECT 1 FROM jobs WHERE dot_project=?1 AND status IN ('queued','running')
+        )",
+        [&id],
+        |row| row.get(0),
+    )?;
+    if has_project_records {
+        return Err(Problem::conflict(
+            "该项目仍有外部来源、跟进或历史记录，不能作为空项目删除。",
+        ));
+    }
+    tx.execute("DELETE FROM projects WHERE id=?1", [&id])?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(crate) fn set_access(db: &Connection, project: &str, body: &Value) -> Result<Value> {
     let project = identifier(project)?;
     let ai_write = body["ai_write"]
@@ -269,6 +321,7 @@ pub(crate) fn material_action(
         }
         let extracted = extract_text(name, &data);
         let tx = write_transaction(db)?;
+        project_info(&tx, &project)?;
         let result = put(store, &tx, &new, blob, &extracted)?;
         tx.commit()?;
         return Ok(result);
@@ -630,6 +683,7 @@ struct Grant {
     job: String,
     project: String,
     manage: bool,
+    chat: bool,
 }
 
 fn job_grant(db: &Connection, device: &Device, body: &Value) -> Result<Grant> {
@@ -639,6 +693,7 @@ fn job_grant(db: &Connection, device: &Device, body: &Value) -> Result<Grant> {
         job: job.id,
         project: job.project.ok_or_else(no_access)?,
         manage: job.manage_files,
+        chat: job.kind == "chat",
     })
 }
 
@@ -660,6 +715,9 @@ pub(crate) fn tool(
         .ok_or_else(|| Problem::bad("工具名称无效。"))?;
     let response = match action {
         "find_materials" => find(&tx, &grant.project, args)?,
+        "project_conversations" if grant.chat => {
+            crate::project_history::conversation_context(&tx, &grant.project, args)?
+        }
         "read_material" => {
             let id = uuid(&args["id"])?;
             let mut document = MaterialText::load(&tx, &grant.project, &id)?;

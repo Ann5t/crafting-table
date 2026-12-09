@@ -13,6 +13,7 @@ use crate::{
     validate::{MAX_INPUT, decode, identifier},
 };
 
+pub(crate) mod batch;
 pub(crate) mod reader;
 
 const MAX_PREVIEW: usize = 128 * 1024;
@@ -135,7 +136,8 @@ pub(crate) fn read<'a>(
     let automatic = ["provider", "model", "session"]
         .iter()
         .all(|key| body[*key].is_null() || body[*key].as_str() == Some(""));
-    let wants_images = automatic && requests_page_images(prompt, name);
+    let wants_images =
+        automatic && body["additional_attachments"].is_null() && requests_page_images(prompt, name);
     let is_pdf = bytes[..bytes.len().min(1024)]
         .windows(5)
         .any(|part| part == b"%PDF-");
@@ -240,6 +242,7 @@ pub(crate) fn finish_upload(
             &tx,
             &project,
             id,
+            "attachment",
             (&filename, &sha, original_bytes),
             "",
         )?;
