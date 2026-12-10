@@ -819,6 +819,22 @@ impl Connection {
         read_json(checked(request.send()?)?)
     }
 
+    pub(crate) fn activity(
+        &self,
+        conversation: &str,
+        view: &str,
+        revision: &str,
+    ) -> Result<crate::activity::Snapshot, Error> {
+        let response = checked(
+            self.request("GET", &["api", "conversations", conversation, "activity"])?
+                .query(&[("view", view), ("revision", revision)])
+                .timeout(Duration::from_secs(3))
+                .send()?,
+        )?;
+        serde_json::from_reader(response.take(crate::activity::MAX_BODY))
+            .map_err(|_| "无法读取执行画面列表。".into())
+    }
+
     fn state_request(
         &self,
         client_id: Option<&str>,

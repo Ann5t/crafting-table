@@ -23,6 +23,7 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 
 use crate::{
+    activity::{self, Activity},
     attachments,
     auth::{self, Device},
     capabilities, cloud_codex, dot,
@@ -49,6 +50,7 @@ struct App {
     uploads: Arc<Semaphore>,
     previews: Arc<Semaphore>,
     replies: replies::Replies,
+    activity: Activity,
     job_ready: Arc<Notify>,
     reply_stopped: Arc<Notify>,
     cloud_codex: cloud_codex::CloudCodex,
@@ -61,6 +63,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
         uploads: Arc::new(Semaphore::new(4)),
         previews: Arc::new(Semaphore::new(2)),
         replies: replies::Replies::new(),
+        activity: Activity::default(),
         job_ready: Arc::new(Notify::new()),
         reply_stopped: Arc::new(Notify::new()),
         cloud_codex: cloud_codex::CloudCodex::default(),
@@ -92,6 +95,10 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
             post(set_followup).layer(DefaultBodyLimit::max(1024)),
         )
         .route("/api/replies", get(live_replies))
+        .route(
+            "/api/conversations/{conversation}/activity",
+            get(read_activity),
+        )
         .route("/api/search", get(search_records))
         .route(
             "/api/conversations/{conversation}/archive",
@@ -174,6 +181,10 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
         .route(
             "/node/reply",
             post(publish_reply).layer(DefaultBodyLimit::max(replies::MAX_TEXT * 6 + 1024)),
+        )
+        .route(
+            "/node/activity",
+            post(publish_activity).layer(DefaultBodyLimit::max(activity::MAX_BODY)),
         )
         .route(
             "/node/claim",
@@ -848,6 +859,33 @@ async fn publish_reply(
             let write =
                 serde_json::from_value(body).map_err(|_| Problem::bad("回复片段格式无效。"))?;
             app.replies.publish(job.id, write)?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
+async fn read_activity(
+    State(app): State<App>,
+    Path(conversation): Path<String>,
+    Query(query): Query<activity::Query>,
+) -> Result<Json<Value>> {
+    app.store
+        .run(move |_, db| app.activity.read(db, &conversation, query))
+        .await
+        .map(Json)
+}
+
+async fn publish_activity(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    input: JsonInput,
+) -> Result<StatusCode> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| {
+            let tx = write_transaction(db)?;
+            device.authenticate(&tx)?;
+            app.activity.publish(&tx, &device, &body)?;
             Ok(StatusCode::NO_CONTENT)
         })
         .await

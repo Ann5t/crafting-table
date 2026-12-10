@@ -12,7 +12,7 @@ using System.Windows.Forms;
 
 namespace CraftingTable.WindowsTools
 {
-    sealed partial class Desktop
+    sealed partial class Desktop : IDisposable
     {
         const uint Mouse = 0;
         const uint Keyboard = 1;
@@ -115,9 +115,16 @@ namespace CraftingTable.WindowsTools
 
         Window window;
         Rectangle observed;
+        object pointer;
         int revision;
         bool selectionAttempted;
         readonly List<ControlItem> controls = new List<ControlItem>();
+        string Mode { get { return isolated == null ? "shared" : "isolated"; } }
+
+        public void Dispose()
+        {
+            if (isolated != null) isolated.Dispose();
+        }
 
         internal static void ConfigureDpi()
         {
@@ -128,6 +135,18 @@ namespace CraftingTable.WindowsTools
         internal object Call(Dictionary<string, object> request)
         {
             string action = Host.Text(request, "action");
+            if (action == "open")
+            {
+                if (selectionAttempted)
+                    throw new InvalidOperationException("本轮已经选择了 Windows 窗口。");
+                object launch;
+                request.TryGetValue("launch", out launch);
+                isolated = new PrivateDesktop(Host.Text(request, "app"),
+                    launch as Dictionary<string, object>);
+                window = isolated.Window;
+                selectionAttempted = true;
+                return new { ok = true, window = window.Title, program = window.Program, mode = Mode };
+            }
             if (action == "select")
             {
                 if (selectionAttempted)
@@ -136,10 +155,11 @@ namespace CraftingTable.WindowsTools
                 window = Pick();
                 if (window == null) return new { error = "Windows 用户取消了窗口选择。" };
                 SetForegroundWindow(window.Handle);
-                return new { window = window.Title, program = window.Program };
+                return new { window = window.Title, program = window.Program, mode = Mode };
             }
 
             var bounds = ActiveBounds();
+            if (action == "frame") return Frame(bounds);
             if (action == "read") return Observe(bounds, false);
             if (action == "screenshot") return Observe(bounds, true);
             if (Host.Number(request, "revision", -1) != revision || bounds != observed)
@@ -147,18 +167,22 @@ namespace CraftingTable.WindowsTools
 
             if (action == "type")
             {
-                var focused = AutomationElement.FocusedElement;
-                if (focused == null || focused.Current.IsPassword || focused.Current.ProcessId != (int)window.Process)
-                    throw new InvalidOperationException("请先在选定窗口内聚焦一个普通文本字段。");
                 string text = Host.Text(request, "text");
                 if (text.Length > 2000) throw new ArgumentException("单次输入最多 2000 字符。");
-                var inputs = new Input[text.Length * 2];
-                for (int i = 0; i < text.Length; i++)
+                if (isolated != null) IsolatedType(text);
+                else
                 {
-                    inputs[i * 2] = Key(0, text[i], UnicodeKey);
-                    inputs[i * 2 + 1] = Key(0, text[i], UnicodeKey | KeyUp);
+                    var focused = AutomationElement.FocusedElement;
+                    if (focused == null || focused.Current.IsPassword || focused.Current.ProcessId != (int)window.Process)
+                        throw new InvalidOperationException("请先在选定窗口内聚焦一个普通文本字段。");
+                    var inputs = new Input[text.Length * 2];
+                    for (int i = 0; i < text.Length; i++)
+                    {
+                        inputs[i * 2] = Key(0, text[i], UnicodeKey);
+                        inputs[i * 2 + 1] = Key(0, text[i], UnicodeKey | KeyUp);
+                    }
+                    Send(inputs);
                 }
-                Send(inputs);
             }
             else if (action == "key")
             {
@@ -169,15 +193,17 @@ namespace CraftingTable.WindowsTools
                 ushort code;
                 if (!keys.TryGetValue(Host.Text(request, "key"), out code))
                     throw new ArgumentException("该桌面按键未开放。");
-                Send(new[] { Key(code, 0, 0), Key(code, 0, KeyUp) });
+                if (isolated != null) IsolatedKey(code);
+                else Send(new[] { Key(code, 0, 0), Key(code, 0, KeyUp) });
             }
             else if (action == "click" || action == "scroll")
             {
                 int reference = Host.Number(request, "ref", -1);
                 int x, y;
+                AutomationElement element = null;
                 if (reference > 0 && reference <= controls.Count && action == "click")
                 {
-                    var element = controls[reference - 1].Element;
+                    element = controls[reference - 1].Element;
                     var item = element.Current;
                     if (item.ProcessId != (int)window.Process || item.IsPassword || !item.IsEnabled
                         || item.IsOffscreen || item.Name != controls[reference - 1].Name)
@@ -194,25 +220,31 @@ namespace CraftingTable.WindowsTools
                     x = bounds.Left + bounds.Width * px / 1000;
                     y = bounds.Top + bounds.Height * py / 1000;
                 }
-                if (!bounds.Contains(x, y) || GetAncestor(WindowFromPoint(new Point(x, y)), Root) != window.Handle)
+                if (!bounds.Contains(x, y) || (isolated == null
+                    && GetAncestor(WindowFromPoint(new Point(x, y)), Root) != window.Handle))
                     throw new InvalidOperationException("这个位置不在选定窗口的可操作区域。");
-                var move = MoveCursor(x, y);
-                if (action == "click")
+                int delta = Host.Number(request, "delta", 0);
+                if (action == "scroll" && (delta < -960 || delta > 960))
+                    throw new ArgumentException("桌面滚动量超出范围。");
+                if (isolated != null)
                 {
-                    Send(new[] { move, MouseEvent(LeftDown, 0), MouseEvent(LeftUp, 0) });
+                    IsolatedPointer(action, x, y, delta, element);
                 }
                 else
                 {
-                    int delta = Host.Number(request, "delta", 0);
-                    if (delta < -960 || delta > 960) throw new ArgumentException("桌面滚动量超出范围。");
-                    Send(new[] { move, MouseEvent(Wheel, unchecked((uint)delta)) });
+                    var move = MoveCursor(x, y);
+                    Send(action == "click" ? new[] { move, MouseEvent(LeftDown, 0), MouseEvent(LeftUp, 0) }
+                        : new[] { move, MouseEvent(Wheel, unchecked((uint)delta)) });
                 }
+                pointer = new { x = (x - bounds.Left) * 1000 / bounds.Width,
+                    y = (y - bounds.Top) * 1000 / bounds.Height };
             }
             else
             {
                 throw new ArgumentException("桌面操作无效。");
             }
-            return new { ok = true, window = window.Title, message = "请重新读取窗口，核对操作结果。" };
+            return new { ok = true, window = window.Title, program = window.Program,
+                mode = Mode, pointer, message = "请重新读取窗口，核对操作结果。" };
         }
 
         static Input Key(ushort key, ushort scan, uint flags)
@@ -263,7 +295,7 @@ namespace CraftingTable.WindowsTools
         Rectangle ActiveBounds()
         {
             if (window == null) throw new InvalidOperationException("先让 Windows 用户选择本轮可以操作的窗口。");
-            if (!Interactive()) throw new InvalidOperationException("请解锁 Windows 桌面后继续。");
+            if (isolated == null && !Interactive()) throw new InvalidOperationException("请解锁 Windows 桌面后继续。");
             uint pid;
             GetWindowThreadProcessId(window.Handle, out pid);
             if (pid != window.Process || !IsWindowVisible(window.Handle) || IsIconic(window.Handle))
@@ -273,7 +305,7 @@ namespace CraftingTable.WindowsTools
                 if (process.StartTime != window.Started)
                     throw new InvalidOperationException("选定窗口所属进程已更换。");
             }
-            if (GetForegroundWindow() != window.Handle)
+            if (isolated == null && GetForegroundWindow() != window.Handle)
                 throw new InvalidOperationException("选定窗口不在前台。请在 Windows 打开该窗口后继续。");
             Rect rect;
             if (!GetWindowRect(window.Handle, out rect))
@@ -321,9 +353,17 @@ namespace CraftingTable.WindowsTools
                 visible.Add(new { @ref = i + 1, label = item.Name.Substring(0, Math.Min(240, item.Name.Length)),
                     type = item.Kind });
             }
-            if (!picture) return new { window = window.Title, revision, controls = visible };
-            return new { window = window.Title, revision, controls = visible, name = window.Title,
+            if (!picture) return new { window = window.Title, program = window.Program,
+                mode = Mode, pointer, revision, controls = visible };
+            return new { window = window.Title, program = window.Program, mode = Mode, pointer,
+                revision, controls = visible, name = window.Title + "（revision " + revision + "，坐标 0–999）",
                 image = new { data = Picture(bounds) } };
+        }
+
+        object Frame(Rectangle bounds)
+        {
+            return new { window = window.Title, program = window.Program, mode = Mode, pointer,
+                name = window.Title, image = new { data = Picture(bounds) } };
         }
 
         string Picture(Rectangle bounds)

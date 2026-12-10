@@ -1,3 +1,4 @@
+use crate::activity::Viewer;
 use crate::api::{
     CapabilityChange, CloudCodex, Connection, Error, MaterialHistory, ModelCatalog, ModelPreset,
     Models, ProjectEvent, ReferenceInput, SearchHit, Source, State, StateUpdate, connection_code,
@@ -252,6 +253,7 @@ struct Session {
     preview_origin: Option<Origin>,
     preview_version: u64,
     thumbnails: ThumbnailLane,
+    activity: Viewer,
     pending_drop: Option<(i64, ImportTarget)>,
     pending_share: Vec<InputFile>,
 }
@@ -292,7 +294,13 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         let preview_platform = Arc::clone(&platform);
         let weak = ui.as_weak();
         let dismiss: crate::PreviewBackHandler = Arc::new(move || {
-            let _ = weak.upgrade_in_event_loop(|ui| ui.set_preview_open(false));
+            let _ = weak.upgrade_in_event_loop(|ui| {
+                if ui.get_activity_open() {
+                    ui.set_activity_open(false);
+                } else {
+                    ui.set_preview_open(false);
+                }
+            });
         });
         ui.on_preview_visibility_changed(move |open| {
             preview_platform.set_preview_back_handler(open.then(|| Arc::clone(&dismiss)));
@@ -312,6 +320,8 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
     let replies = Replies::new(wake_ui.clone());
     let thumbnails = ThumbnailLane::start(wake_ui.clone())
+        .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
+    let activity = Viewer::start(wake_ui.clone())
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
     platform.set_file_drop_handler(Arc::new({
         let wake_ui = wake_ui.clone();
@@ -384,6 +394,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         preview_origin: None,
         preview_version: 0,
         thumbnails,
+        activity,
         pending_drop: None,
         pending_share: Vec::new(),
     }));
@@ -438,6 +449,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             }
             let mut session = owner.borrow_mut();
             session.action(&ui, action, id.as_str(), arg);
+            session.update_activity(&ui);
             session.load_thumbnail(&ui);
             session.arm_timer(&ui, &deadline);
         }
@@ -502,6 +514,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             Err(mpsc::TryRecvError::Empty) => {}
         }
         session.receive_thumbnail(&ui);
+        session.update_activity(&ui);
         for event in dropped.try_iter() {
             session.file_drop(&ui, event);
         }
@@ -880,7 +893,15 @@ impl Session {
         });
         let cloud =
             (self.can_poll(ui) && self.cloud_codex_visible(ui)).then_some(self.next_cloud_poll);
-        if let Some(due) = self.drafts.due().into_iter().chain(next).chain(cloud).min() {
+        if let Some(due) = self
+            .drafts
+            .due()
+            .into_iter()
+            .chain(next)
+            .chain(cloud)
+            .chain(self.activity.due(ui))
+            .min()
+        {
             let weak = ui.as_weak();
             timer.start(
                 TimerMode::SingleShot,
@@ -894,6 +915,10 @@ impl Session {
         } else {
             timer.stop();
         }
+    }
+
+    fn update_activity(&mut self, ui: &MainWindow) {
+        self.activity.update(ui, &self.conversation);
     }
 
     fn draft_location(&self) -> Option<Location> {
@@ -1039,6 +1064,18 @@ impl Session {
             }
             Action::SignOut => Command::SignOut(self.last_url.clone()),
             Action::Refresh => Command::Refresh(None, None),
+            Action::OpenActivity => {
+                if !self.conversation.is_empty() && self.state.supports("workspace_activity") {
+                    self.activity.open(ui);
+                }
+                return;
+            }
+            Action::SelectActivity => {
+                if ui.get_activity_open() {
+                    self.activity.select(ui, id);
+                }
+                return;
+            }
             Action::StopReply => Command::StopReply(id.to_owned()),
             Action::EnableLocalExecutor => {
                 #[cfg(windows)]
@@ -3455,8 +3492,10 @@ impl Session {
                 if let Some((mut state, scope)) = snapshot {
                     if self.draft_scope.as_deref() != Some(scope.as_str()) {
                         self.thumbnails.discard();
+                        ui.set_activity_open(false);
                     }
                     self.thumbnails.connection = connection.clone();
+                    self.activity.connection = connection.clone();
                     self.replies
                         .connect(connection.filter(|_| state.supports("live_replies")));
                     self.replies_refresh = false;
@@ -4130,6 +4169,8 @@ impl Session {
         self.preview_origin = None;
         self.thumbnails.connection = None;
         self.thumbnails.discard();
+        self.activity.connection = None;
+        ui.set_activity_open(false);
         self.model_catalogs.clear();
         self.cloud_codex = CloudCodex::default();
         self.next_cloud_poll = Instant::now();

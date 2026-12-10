@@ -1,5 +1,6 @@
 //! Shared native client for the Crafting Table center.
 
+mod activity;
 mod api;
 #[cfg(not(target_os = "android"))]
 mod desktop;

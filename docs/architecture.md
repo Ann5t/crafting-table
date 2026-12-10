@@ -50,6 +50,8 @@
 
 Rust + Slint 直接绘制应用窗口。Windows 和 Android 共用对话、资料、任务状态和 HTTPS 客户端。手机采用单列，桌面并排显示项目导航与工作区。中心与执行端使用独立的 Cargo 包。[Slint 平台说明](https://slint.dev/faqs) · [Slint Android 构建文档](https://docs.slint.dev/latest/docs/slint/guide/platforms/mobile/android/)
 
+执行画面由 Windows 执行端按工具动作捕获。执行端携带当前任务租约上传有大小限制的 JPEG，客户端从原对话读取。中枢将画面短时保存在内存里，客户端关闭面板即停止读取。查看面板支持停止任务，实际控制仍通过该轮获授权的工具。
+
 | 发布对象 | 构建和运行方式 | 首次启动与平台差异 |
 |---|---|---|
 | Windows x64 | `x86_64-pc-windows-msvc`，交付用户级安装包（.exe），附可选本机执行端。 | 登录后可启用执行端。需要操作桌面软件的任务在当前交互用户会话运行，锁屏和注销分别实测。桌面应用使用系统文件对话框。 |
@@ -129,6 +131,16 @@ npm.cmd ci --ignore-scripts --prefix packaging/windows/browser
 cargo build --release --locked -p crafting-table-app -p crafting-table-center -p crafting-table-worker
 $buildDir = (Resolve-Path .\target\release).Path
 ISCC.exe "/DBuildDir=$buildDir" .\packaging\windows\crafting-table.iss
+```
+
+正式安装包可在 `$buildDir/windows-tools` 放入同版本的官方 `node.exe` 和 `Node-LICENSE.txt`。安装后的后台浏览器优先使用随包运行时及已锁定的 Playwright，Windows 提供 Edge。已有的执行端配置也允许使用已安装的 Node.js。 [Node.js 官方下载](https://nodejs.org/en/download)
+
+配置独立桌面应用时，在 Windows 执行端本机登记能够直接创建 Win32 窗口的可信程序。登记名是对话内工具可选择的名称。路径、固定参数和凭据各自由执行端本机管理。同名重新登记可替换配置，撤销将在下一轮生效。
+
+```powershell
+crafting-table-worker.exe desktop-app-add <配对文件> <名称> <应用exe绝对路径> [固定参数...]
+crafting-table-worker.exe desktop-app-list <配对文件>
+crafting-table-worker.exe desktop-app-remove <配对文件> <名称>
 ```
 
 ### Android 安装包

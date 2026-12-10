@@ -21,6 +21,8 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject,
 };
 
+pub(super) mod desktop_apps;
+
 const EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ct-windows-tools.exe"));
 const BROWSER: &str = include_str!("windows/browser.cjs");
 const RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
@@ -170,11 +172,14 @@ fn browser_runtime() -> Option<(PathBuf, PathBuf)> {
     if !package.join("package.json").is_file() {
         return None;
     }
-    let settings = ["CRAFTING_TABLE_NODE", "ProgramFiles"];
-    let node = crate::setting_os(settings[0])
+    let bundled = tools.join("node.exe");
+    let node = crate::setting_os("CRAFTING_TABLE_NODE")
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .or_else(|| bundled.is_file().then_some(bundled))
         .or_else(|| {
-            std::env::var_os(settings[1]).map(|root| PathBuf::from(root).join(r"nodejs\node.exe"))
+            std::env::var_os("ProgramFiles")
+                .map(|root| PathBuf::from(root).join(r"nodejs\node.exe"))
         })
         .filter(|path| path.is_absolute() && path.is_file())?;
     let edge = std::env::var_os("ProgramFiles(x86)")
@@ -187,14 +192,16 @@ pub(super) struct Automation {
     browser_runtime: Option<(PathBuf, PathBuf)>,
     browser: RefCell<Option<Helper>>,
     desktop: RefCell<Option<Helper>>,
+    isolated_qa: bool,
 }
 
 impl Automation {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(isolated_qa: bool) -> Self {
         Self {
             browser_runtime: browser_runtime(),
             browser: RefCell::new(None),
             desktop: RefCell::new(None),
+            isolated_qa,
         }
     }
 
@@ -244,10 +251,20 @@ impl Automation {
         let mut desktop = self.desktop.borrow_mut();
         if desktop.is_none() {
             ensure!(
-                arguments["action"] == "select",
-                "先让 Windows 用户选择本轮可以操作的窗口。"
+                matches!(arguments["action"].as_str(), Some("select" | "open")),
+                "先让 Windows 用户选择本轮可以操作的窗口，或打开独立文本编辑器。"
             );
-            *desktop = Some(Helper::start(host(spool)?, None)?);
+            let mut command = host(spool)?;
+            let isolated = arguments["action"] == "open";
+            if isolated {
+                command.arg("--isolated-host");
+                if self.isolated_qa {
+                    command.env("CRAFTING_TABLE_QA_DESKTOP", "1");
+                }
+            }
+            let mut helper = Helper::start(command, None)?;
+            helper.finish_on_eof = isolated;
+            *desktop = Some(helper);
         }
         let result = desktop.as_mut().context("桌面操控已结束。")?.request(
             &json!({"action":"desktop","arguments":arguments}),
@@ -264,7 +281,8 @@ impl Automation {
 struct Helper {
     job: Option<OwnedHandle>,
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
+    finish_on_eof: bool,
     lines: mpsc::Receiver<Result<Value>>,
     _script: Option<NamedTempFile>,
 }
@@ -313,7 +331,8 @@ impl Helper {
         Ok(Self {
             job: Some(job),
             child,
-            input,
+            input: Some(input),
+            finish_on_eof: false,
             lines,
             _script: script,
         })
@@ -326,9 +345,10 @@ impl Helper {
         stopped: &dyn Fn() -> bool,
     ) -> Result<Value> {
         ensure!(!stopped(), "已停止本轮操作。");
-        serde_json::to_writer(&mut self.input, request)?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()?;
+        let input = self.input.as_mut().context("本机工具已关闭。")?;
+        serde_json::to_writer(&mut *input, request)?;
+        input.write_all(b"\n")?;
+        input.flush()?;
         let since = Instant::now();
         loop {
             ensure!(!stopped(), "已停止本轮操作。");
@@ -344,6 +364,13 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
+        drop(self.input.take());
+        if self.finish_on_eof {
+            let deadline = Instant::now() + Duration::from_millis(520);
+            while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
+                thread::sleep(Duration::from_millis(16));
+            }
+        }
         // Closing the job terminates the helper along with its browser or command children.
         drop(self.job.take());
         let _ = self.child.wait();

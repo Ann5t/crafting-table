@@ -1,5 +1,6 @@
 """Exercise the Windows worker with native cmd, installed Edge and the user-window tool contract."""
 import argparse
+from base64 import b64decode
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,8 @@ import tempfile
 import threading
 import time
 from http.server import ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.error import HTTPError
+from urllib.parse import urlencode, urlparse
 from uuid import uuid4
 
 from native_e2e import CENTER_BIN, WORKER_BIN, HIDDEN, ModelFixture, api, fixture_environment, free_port, healthy, stop, until
@@ -114,6 +116,8 @@ class LocalFixture(ModelFixture):
             action, label = {5: ("fill", "Name"), 6: ("click", "Show name"), 7: ("download", "Download sample")}[index]
             if index == 7:
                 assert "本机浏览器" in last["text"], last
+                self.server.browser_clicked.set()
+                assert self.server.continue_browser.wait(12)
             ref = next(row["ref"] for row in last["controls"] if row["label"] == label)
             self.tool(body, "workspace_browser", dict(action=action, ref=ref, revision=last["revision"],
                                                         text="本机浏览器", filename="download.txt"))
@@ -156,6 +160,8 @@ def main():
             model.unrelated_url = f"http://localhost:{model.server_port}/demo"
             model.unrelated_file = root / "outside-fixture.txt"
             model.unrelated_file.write_text("outside-fixture\n", encoding="utf-8")
+            model.browser_clicked = threading.Event()
+            model.continue_browser = threading.Event()
             environment.update(CRAFTING_TABLE_DEEPSEEK_KEY="local-fixture-only",
                                CRAFTING_TABLE_DEEPSEEK_ENDPOINT=endpoint + "/v1/chat/completions")
             def spawn(*args):
@@ -178,6 +184,33 @@ def main():
                 api(prefix, "/api/jobs", owner, {"id": task, "kind": "chat", "target": "windows",
                                                 "workspace_id": NATIVE,
                                                 "prompt": f"运行批处理，并操作此页面 {model.page_url} 下载样本。"})
+                activity_path = f"/api/conversations/{task}/activity"
+                def clicked_window():
+                    snapshot = api(prefix, activity_path, owner)
+                    windows = snapshot["windows"]
+                    return snapshot if windows and windows[0]["action"] == "click" else None
+
+                try:
+                    assert model.browser_clicked.wait(55)
+                    snapshot = until(clicked_window, 8)
+                    window = snapshot["windows"][0]
+                    assert window["status"] == "running" and window["kind"] == "browser", window
+                    assert window["title"] == "Windows Browser Fixture" and window["device"] == "windows", window
+                    assert all(0 <= value <= 999 for value in window["pointer"].values()), window
+                    jpeg = b64decode(snapshot["jpeg"], validate=True)
+                    assert jpeg.startswith(b"\xff\xd8") and jpeg.endswith(b"\xff\xd9") and len(jpeg) < 384 * 1024
+                    version = urlencode({"view": window["id"], "revision": window["revision"]})
+                    assert api(prefix, f"{activity_path}?{version}", owner)["jpeg"] is None
+                    assert not api(prefix, f"/api/conversations/{uuid4()}/activity", owner)["windows"]
+                    try:
+                        api(prefix, activity_path)
+                    except HTTPError as error:
+                        assert error.code == 401, error
+                    else:
+                        raise AssertionError("An unauthenticated reader saw an execution window")
+                    print("PASS authenticated execution viewer follows an active Edge click with JPEG and pointer")
+                finally:
+                    model.continue_browser.set()
                 try:
                     result = until(lambda: next((job for job in state()["jobs"]
                                       if job["id"] == task and job["status"] in ("done", "error")), None), 70)
@@ -187,6 +220,7 @@ def main():
                 assert result["target"] == result["request_node"] == "windows", result
                 assert "Windows-native" in result["workspace_log"] and "退出码 7" in result["workspace_log"], result
                 assert "浏览器下载 download.txt" in result["workspace_log"], result
+                assert api(prefix, activity_path, owner)["windows"][0]["status"] == "done"
                 print("PASS Windows native batch and isolated workspace; Edge navigation, control operations and download in the same chat")
                 project = str(uuid4())
                 api(prefix, "/api/projects", owner, {"id": project, "name": "Windows 工作目录验收"})

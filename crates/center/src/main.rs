@@ -1,3 +1,4 @@
+mod activity;
 mod api;
 mod attachments;
 mod auth;

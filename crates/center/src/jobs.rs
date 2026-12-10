@@ -409,6 +409,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "attachment_preview",
                 "attachment_text_preview",
                 "file_messages",
+                "workspace_activity",
                 MODEL_EFFORT,
                 "live_replies",
                 "structured_references",
@@ -1442,6 +1443,9 @@ pub(crate) fn claim(
         "credential_source":source});
     if !job.workspace_id.is_empty() {
         response["workspace_id"] = json!(job.workspace_id);
+        if job.kind == "chat" && body["workspace_activity"] == true {
+            response["workspace_activity"] = Value::Bool(true);
+        }
         if job.workspace_id == workspaces::CONVERSATION_DIRECTORY {
             response["conversation"] = json!(job.conversation);
         }
@@ -1539,6 +1543,8 @@ pub(crate) struct LiveJob {
     pub(crate) kind: String,
     pub(crate) project: Option<String>,
     pub(crate) manage_files: bool,
+    pub(crate) conversation: String,
+    pub(crate) workspace_id: String,
     provider: String,
     credential_source: String,
 }
@@ -1548,12 +1554,13 @@ pub(crate) fn live_job(db: &Connection, device: &Device, body: &Value) -> Result
     let id = uuid(&body["id"]).map_err(|_| denied())?;
     let lease = bounded(&body["lease"], 128, false).map_err(|_| denied())?;
     let (job, saved) = db.query_row(
-        "SELECT kind,lease_project,manage_files,provider,credential_source,lease
+        "SELECT kind,lease_project,manage_files,provider,credential_source,lease,conversation,workspace_id
          FROM jobs j WHERE id=?1 AND target=?2 AND (lease_device IS NULL OR lease_device=?3)
          AND status='running' AND touched>?4 AND NOT EXISTS(SELECT 1 FROM job_retries r WHERE r.original=j.id)",
         params![id, device.id, device.hash, now()-ONLINE_FOR],
         |row| Ok((LiveJob { id: id.clone(), kind:row.get(0)?, project:row.get(1)?, manage_files:row.get(2)?,
-            provider:row.get(3)?, credential_source:row.get(4)? },row.get::<_, String>(5)?)),
+            provider:row.get(3)?, credential_source:row.get(4)?, conversation:row.get(6)?,
+            workspace_id:row.get(7)? },row.get::<_, String>(5)?)),
     ).optional()?.ok_or_else(denied)?;
     if !auth::equal(saved.as_bytes(), lease.as_bytes()) {
         return Err(denied());

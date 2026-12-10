@@ -22,6 +22,7 @@ export enum Action {
     add-external-source, remove-external-source, begin-research, choose-research-operation,
     submit-research, assign-conversation, move-chat-to-project, move-chat-to-independent,
     open-job, show-full-chat, preview-media, turn-preview, save-preview, stop-reply, retry-job,
+    open-activity, select-activity,
     codex-login, codex-status, cloud-codex-login, cloud-codex-cancel, cloud-codex-open,
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
     choose-request-target, choose-workspace,
@@ -40,6 +41,18 @@ export struct ReferencePreview {
     excerpt: string,
     url: string,
     open-original: string,
+}
+
+export struct ExecutionWindow {
+    id: string,
+    job: string,
+    title: string,
+    summary: string,
+    detail: string,
+    running: bool,
+    has-pointer: bool,
+    pointer-x: float,
+    pointer-y: float,
 }
 
 export enum DictationStage { idle, setup, downloading, starting, recording, transcribing }
@@ -2389,6 +2402,13 @@ export component MainWindow inherits Window {
     in property <string> preview-error;
     in property <string> preview-text;
     in property <MediaKind> preview-kind;
+    in property <bool> activity-available;
+    in-out property <bool> activity-open;
+    in property <[ExecutionWindow]> activity-items;
+    in property <ExecutionWindow> activity-focused;
+    in property <string> activity-selected;
+    in property <image> activity-image;
+    in property <string> activity-message;
     in property <bool> file-hovered;
     in property <bool> ime-composing;
     out property <bool> can-drop-material: root.connected && root.pane == Pane.materials &&
@@ -2417,7 +2437,7 @@ export component MainWindow inherits Window {
     property <bool> navigation-swipes-enabled: root.use-window-insets && root.compact && root.connected &&
         !root.keyboard-open && !root.ime-composing && !root.file-hovered && !root.busy &&
         !ConversationTransfer.touch-held &&
-        !root.settings-open && !root.preview-open && !root.about-open &&
+        !root.settings-open && !root.preview-open && !root.activity-open && !root.about-open &&
         !root.composer-options-open && !root.chat-actions-open &&
         root.name-dialog == NameDialog.closed;
     out property <length> navigation-reveal: workspace-swipe.revealed;
@@ -2433,7 +2453,10 @@ export component MainWindow inherits Window {
     property <length> reference-panel-width: root.showing-reference && !root.compact && root.workspace-width >= 710px ?
         clamp(root.workspace-width * 0.4, 280px, 480px) : 0px;
     out property <bool> reference-covers-chat: root.showing-reference && root.reference-panel-width == 0px;
-    property <length> chat-width: root.workspace-width - root.reference-panel-width;
+    property <length> activity-panel-width: root.activity-open && !root.compact && root.workspace-width >= 740px ?
+        clamp(root.workspace-width * 0.46, 340px, 620px) : 0px;
+    property <length> side-panel-width: max(root.reference-panel-width, root.activity-panel-width);
+    property <length> chat-width: root.workspace-width - root.side-panel-width;
     property <length> chat-page-width: min(Theme.page-width, max(0px, root.chat-width - 2 * root.chat-inset));
     property <bool> showing-project: root.connected && !root.settings-open &&
         !root.showing-navigation && !root.dot-open && root.selected-project != "" &&
@@ -2442,7 +2465,8 @@ export component MainWindow inherits Window {
     property <bool> show-local-codex;
     out property <bool> showing-composer: root.connected && !root.settings-open && !root.showing-navigation &&
         root.pane == Pane.conversation && (!root.history-archived || root.selected-thread != "") &&
-        (!root.preview-open || root.reference-panel-width > 0px) && !root.about-open && root.name-dialog == NameDialog.closed;
+        (!root.preview-open || root.reference-panel-width > 0px) &&
+        (!root.activity-open || root.activity-panel-width > 0px) && !root.about-open && root.name-dialog == NameDialog.closed;
     property <bool> can-assign-conversation: root.use-window-insets && root.assign-available && root.selected-thread != "" &&
         (root.projects.length > 0 || root.selected-project != "");
     property <bool> has-conversation-actions: !root.dot-open && root.focused-job == "" &&
@@ -2538,6 +2562,7 @@ export component MainWindow inherits Window {
 
     function close-reference() {
         if root.showing-reference { root.preview-open = false; }
+        root.activity-open = false;
     }
 
     changed settings-open => {
@@ -2607,19 +2632,27 @@ export component MainWindow inherits Window {
     changed name-dialog => { if root.name-dialog != NameDialog.closed { root.close-options(); } }
     changed about-open => { if root.about-open { root.close-options(); } }
     changed preview-open => {
-        if root.use-window-insets { root.preview-visibility-changed(root.preview-open); }
         if root.preview-open {
+            root.activity-open = false;
             root.close-options();
         } else {
             root.preview-image = root.empty-preview;
             root.preview-reference = root.empty-reference;
         }
+        if root.use-window-insets { root.preview-visibility-changed(root.preview-open || root.activity-open); }
+    }
+    changed activity-open => {
+        if root.activity-open {
+            root.preview-open = false;
+            root.close-options();
+        }
+        if root.use-window-insets { root.preview-visibility-changed(root.preview-open || root.activity-open); }
     }
 
     workspace-swipe := WorkspaceSwipe {
         x: root.content-insets.left;
         y: root.content-insets.top;
-        workspace-width: root.content-width - root.reference-panel-width;
+        workspace-width: root.content-width - root.side-panel-width;
         height: root.content-height;
         compact: root.compact;
         enabled: root.navigation-swipes-enabled && root.nav-open;
@@ -2681,6 +2714,16 @@ export component MainWindow inherits Window {
                     framed: false;
                     side-padding: root.compact ? 6px : 12px;
                     pressed => { root.pane = Pane.materials; }
+                }
+                if root.activity-available && root.connected && !root.settings-open && !root.showing-navigation &&
+                    !root.activity-open && root.pane == Pane.conversation && root.selected-thread != "" : ActionButton {
+                    label: "执行画面";
+                    icon-path: root.compact ? Icons.monitor : "";
+                    leading-icon: root.compact ? "" : Icons.monitor;
+                    framed: false;
+                    touch-target: root.phone-chat;
+                    enabled: !root.busy;
+                    pressed => { root.action(Action.open-activity, "", 0); }
                 }
                 if root.connected && !root.settings-open && !root.showing-navigation && root.pane != Pane.conversation && root.pane != Pane.assign : ActionButton {
                     label: "对话";
@@ -4129,6 +4172,115 @@ export component MainWindow inherits Window {
                 overflow: elide;
                 horizontal-stretch: 1;
                 accessible-role: none;
+            }
+        }
+    }
+
+    if root.activity-open : Modal {
+        x: root.content-insets.left + (root.activity-panel-width > 0px ? root.content-width - root.activity-panel-width : 0px);
+        y: root.content-insets.top;
+        width: root.activity-panel-width > 0px ? root.activity-panel-width : root.content-width;
+        height: root.content-height;
+        edge-to-edge: true;
+        dismiss-on-backdrop: false;
+        panel-width: self.width;
+        panel-height: self.height;
+        dismiss => { root.activity-open = false; }
+        if root.activity-panel-width > 0px : Rectangle {
+            width: Theme.divider-width;
+            height: parent.height;
+            background: Theme.line;
+        }
+        VerticalLayout {
+            padding: Theme.inset;
+            spacing: Theme.gap;
+            HorizontalLayout {
+                cross-axis-alignment: center;
+                SectionTitle { text: "执行画面"; horizontal-stretch: 1; }
+                ActionButton {
+                    label: "关闭执行画面";
+                    icon-path: Icons.close;
+                    framed: false;
+                    touch-target: root.phone-chat;
+                    pressed => { root.activity-open = false; }
+                }
+            }
+            if root.activity-items.length > 0 : windows := ScrollView {
+                height: min(3 * Theme.touch-height + 3 * Theme.gap, window-list.preferred-height);
+                vertical-stretch: 0;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: window-list.preferred-height;
+                window-list := VerticalLayout {
+                    width: windows.visible-width;
+                    height: self.preferred-height;
+                    spacing: Theme.tight-gap;
+                    for entry in root.activity-items : VerticalLayout {
+                        spacing: 0px;
+                        ActionButton {
+                            label: entry.title;
+                            accessible-label: entry.title + " " + entry.summary;
+                            align-left: true;
+                            leading-icon: Icons.monitor;
+                            framed: entry.id == root.activity-selected;
+                            selected: entry.id == root.activity-selected;
+                            enabled: !root.busy;
+                            pressed => { root.action(Action.select-activity, entry.id, 0); }
+                        }
+                        Detail { text: entry.summary; overflow: elide; }
+                    }
+                }
+            }
+            if root.activity-focused.id != "" : Detail { text: root.activity-focused.detail; wrap: word-wrap; }
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                border-radius: Theme.control-radius;
+                background: Theme.rail;
+                picture := Image {
+                    visible: root.activity-image.width > 0;
+                    property <float> fit-scale: min(parent.width / max(1px, self.source.width * 1px),
+                        parent.height / max(1px, self.source.height * 1px));
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    width: self.source.width * 1px * self.fit-scale;
+                    height: self.source.height * 1px * self.fit-scale;
+                    source: root.activity-image;
+                    image-fit: contain;
+                    accessible-role: image;
+                    accessible-label: root.activity-focused.title;
+                }
+                if root.activity-image.width > 0 && root.activity-focused.has-pointer : Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    x: picture.x + root.activity-focused.pointer-x * picture.width - self.width / 2;
+                    y: picture.y + root.activity-focused.pointer-y * picture.height - self.height / 2;
+                    border-radius: self.width / 2;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    background: #a84619;
+                }
+                if root.activity-image.width == 0 : Detail {
+                    x: Theme.inset;
+                    y: (parent.height - self.height) / 2;
+                    width: max(0px, parent.width - 2 * Theme.inset);
+                    text: root.activity-message;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            if root.activity-image.width > 0 && root.activity-message != "" : Detail {
+                text: root.activity-message;
+                wrap: word-wrap;
+            }
+            if root.activity-focused.running : HorizontalLayout {
+                alignment: end;
+                ActionButton {
+                    label: "停止这轮";
+                    leading-icon: Icons.stop;
+                    enabled: !root.busy;
+                    pressed => { root.action(Action.stop-reply, root.activity-focused.job, 0); }
+                }
             }
         }
     }

@@ -60,6 +60,10 @@ Source: "{#BuildDir}\crafting-table-worker.exe"; DestDir: "{app}"; Flags: ignore
 #if FileExists(AddBackslash(SourcePath) + "browser\node_modules\playwright-core\package.json")
 Source: "browser\node_modules\playwright-core\*"; DestDir: "{app}\windows-tools\playwright-core"; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
+#if FileExists(AddBackslash(BuildDir) + "windows-tools\node.exe")
+Source: "{#BuildDir}\windows-tools\node.exe"; DestDir: "{app}\windows-tools"; Flags: ignoreversion
+Source: "{#BuildDir}\windows-tools\Node-LICENSE.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
+#endif
 Source: "Start-LocalCenter.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\backup_center.py"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\docs\network-setup.md"; DestDir: "{app}"; DestName: "NETWORK-SETUP.md"; Flags: ignoreversion

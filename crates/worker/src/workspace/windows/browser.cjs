@@ -10,6 +10,7 @@ let controls = [];
 let revision = 0;
 let observedUrl = '';
 let allowedOrigins = [];
+let pointer;
 
 function webUrl(value) {
     const url = new URL(value);
@@ -98,6 +99,18 @@ async function control(request) {
     return element;
 }
 
+function pointerPosition(x, y) {
+    const { width, height } = page.viewportSize();
+    const normalize = (value, span) => Math.max(0, Math.min(999, Math.round(value / span * 999)));
+    return { x: normalize(x, width), y: normalize(y, height) };
+}
+
+async function pointAt(element) {
+    await element.scrollIntoViewIfNeeded();
+    const box = await element.boundingBox();
+    if (box) pointer = pointerPosition(box.x + box.width / 2, box.y + box.height / 2);
+}
+
 async function perform(request) {
     if (request.action === 'open') {
         if (!Array.isArray(request.origins)) throw new Error('网页超出本轮授权地址。');
@@ -109,20 +122,35 @@ async function perform(request) {
     if (!page) throw new Error('请先在本轮浏览器里打开一个网页。');
     const url = allowedUrl(page.url());
     if (request.action === 'read') return observe();
-    if (request.action === 'screenshot') {
-        const picture = await page.screenshot({ type: 'jpeg', quality: 72, timeout: 6000 });
+    if (request.action === 'screenshot' || request.action === 'frame') {
+        const watching = request.action === 'frame';
+        const picture = await page.screenshot({
+            type: 'jpeg', quality: watching ? 44 : 72, timeout: watching ? 1200 : 6000,
+        });
         if (allowedUrl(page.url()) !== url) throw new Error('页面已变化，请先读取当前页面。');
+        if (watching) {
+            return {
+                title: (await page.title()).slice(0, 160), name: '后台浏览器',
+                image: { data: picture.toString('base64') }, pointer,
+            };
+        }
         return { name: '浏览器页面', url, image: { data: picture.toString('base64') } };
     }
     if (request.action === 'scroll') {
         if (!Number.isInteger(request.delta) || Math.abs(request.delta) > 1600)
             throw new Error('滚动距离需在 1600 像素内。');
+        if (!pointer) {
+            const { width, height } = page.viewportSize();
+            await page.mouse.move(width / 2, height / 2);
+            pointer = pointerPosition(width / 2, height / 2);
+        }
         await page.mouse.wheel(0, request.delta);
         return observe();
     }
 
     const element = await control(request);
     if (request.action === 'click') {
+        await pointAt(element);
         await element.click();
     } else if (request.action === 'fill') {
         const text = request.text;
@@ -132,8 +160,10 @@ async function perform(request) {
                 .test(node.getAttribute('autocomplete') || ''));
         if (secret) throw new Error('网页登录和敏感字段需在用户自己的浏览器中操作。');
         await element.fill(text);
+        await pointAt(element);
     } else if (request.action === 'download') {
         await element.click({ trial: true });
+        await pointAt(element);
         const [download] = await Promise.all([
             page.waitForEvent('download', { timeout: 10000 }),
             element.click(),

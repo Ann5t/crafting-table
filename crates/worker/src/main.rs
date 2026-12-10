@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod activity;
 mod attachment_tool;
 mod device_tool;
 mod followup;
@@ -273,10 +275,21 @@ fn execute(remote: &NodeClient, config: &Path, dir: &Path, id: Uuid, job: &Value
                 let workspace = job["workspace_id"]
                     .as_str()
                     .map(|id| {
-                        workspace::Directories::load(config)
-                            .begin(id, dir, config, job, &|| reply.stopped())
+                        workspace::Directories::load(config).begin(
+                            id,
+                            dir,
+                            config,
+                            job,
+                            remote.pair.qa,
+                            &|| reply.stopped(),
+                        )
                     })
                     .transpose()?;
+                #[cfg(windows)]
+                let activity = workspace
+                    .as_ref()
+                    .and_then(workspace::Session::activity_folder)
+                    .map(|folder| activity::start(scope, remote, identity, folder.to_owned()));
                 let result = model::chat(
                     job,
                     remote,
@@ -284,6 +297,10 @@ fn execute(remote: &NodeClient, config: &Path, dir: &Path, id: Uuid, job: &Value
                     input,
                     workspace.as_ref().map(|s| &s.tools),
                 );
+                #[cfg(windows)]
+                if let Some(relay) = activity {
+                    relay.finish();
+                }
                 if let Some(session) = workspace {
                     tool_log = session.log();
                 }
@@ -375,6 +392,7 @@ fn work(remote: &NodeClient, config: &Path, dir: &Path, once: bool) -> Result<()
                     "managed_connections":true,"streamed_inputs":true,"anthropic_messages":true,
                     "live_replies":true,"chat_images":true,"conversation_followup":true,"model_effort":true,
                     "literal_chat":true,"attachment_reads":true,"stop_reply":true,"wait_for_job":!once,
+                    "workspace_activity":cfg!(windows),
                     "workspaces":directories.capabilities(),(workspaces::WINDOWS_TERMINAL):cfg!(windows)});
                 if request_parallel {
                     request["parallel_chat"] = Value::Bool(true);
@@ -477,6 +495,9 @@ const USAGE: &str = "工作台执行端（Crafting Table Worker）\n\n\
     crafting-table-worker codex-login [--device-auth]\n\
     crafting-table-worker codex-bind <工作目录> <会话编号>\n\
     crafting-table-worker workspace-add <配对文件> <名称> <绝对目录>\n\
+    crafting-table-worker desktop-app-add <配对文件> <名称> <绝对 exe 路径> [固定参数...]\n\
+    crafting-table-worker desktop-app-list <配对文件>\n\
+    crafting-table-worker desktop-app-remove <配对文件> <名称>\n\
     crafting-table-worker nexus-devices <Nexus 中心地址>\n\
     crafting-table-worker --version";
 
@@ -495,6 +516,36 @@ fn main() -> Result<()> {
                 Path::new(root),
             )?;
             println!("已登记工作目录。");
+            return Ok(());
+        }
+        #[cfg(windows)]
+        [op, pair, name, executable, fixed @ ..] if op == "desktop-app-add" => {
+            workspace::desktop_app_add(
+                Path::new(pair),
+                name.to_str().context("登记名须为文本。")?,
+                Path::new(executable),
+                fixed,
+            )?;
+            println!("已登记独立桌面应用。");
+            return Ok(());
+        }
+        #[cfg(windows)]
+        [op, pair] if op == "desktop-app-list" => {
+            let pair = Path::new(pair)
+                .canonicalize()
+                .context("无法找到本机执行端配对文件。")?;
+            ensure!(pair.is_file(), "请选择本机执行端配对文件。");
+            let apps = workspace::desktop_app_list(&pair)?;
+            println!("{}", serde_json::to_string_pretty(&apps)?);
+            return Ok(());
+        }
+        #[cfg(windows)]
+        [op, pair, name] if op == "desktop-app-remove" => {
+            workspace::desktop_app_remove(
+                Path::new(pair),
+                name.to_str().context("登记名须为文本。")?,
+            )?;
+            println!("已移除独立桌面应用登记。");
             return Ok(());
         }
         [op] if op == "--capabilities" => {

@@ -1,7 +1,7 @@
 use std::{env, io, path::PathBuf, process::Command};
 
 fn main() -> io::Result<()> {
-    let sources = ["Host.cs", "Terminal.cs", "Desktop.cs"];
+    let sources = ["Host.cs", "Terminal.cs", "Desktop.cs", "IsolatedDesktop.cs"];
     let code = PathBuf::from("src/workspace/windows");
     for name in sources {
         println!("cargo:rerun-if-changed={}", code.join(name).display());
