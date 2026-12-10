@@ -1,9 +1,9 @@
 use crate::api::{
-    CapabilityChange, CloudCodex, Error, MaterialHistory, ModelCatalog, Models, ProjectEvent,
-    ReferenceInput, SearchHit, Source, State, StateUpdate, connection_code,
+    CapabilityChange, CloudCodex, Connection, Error, MaterialHistory, ModelCatalog, ModelPreset,
+    Models, ProjectEvent, ReferenceInput, SearchHit, Source, State, StateUpdate, connection_code,
 };
 use crate::drafts::{Attempt, ComposerDraft, DraftReference, Drafts, Location};
-use crate::media::{self, Gallery, MediaItem};
+use crate::media::{self, Gallery, ThumbnailTarget};
 use crate::model_providers::{self, PROVIDERS, Route};
 use crate::replies::Replies;
 use crate::view::{
@@ -14,11 +14,13 @@ use crate::view::{
 };
 use crate::worker::{
     AttachmentInput, Command, Draft, DraftAttachment, Event, ExternalSourceChange,
-    ModelConnectionChange, ResearchOrder, SearchQuery, Submission, Worker,
+    ModelConnectionChange, PresetChange, PreviewFrame, ResearchOrder, SearchQuery, Submission,
+    Worker, fetch_preview,
 };
 use crate::{
-    Action, ConversationTransfer, FileDrop, InputFile, MAX_IMPORTED_FILES, MainWindow, MediaKind,
-    ModelGroup, NameDialog, Pane, Platform, ReferencePreview, Settings, SettingsTab,
+    Action, ConversationTransfer, DraftFileItem, FileDrop, InputFile, MAX_IMPORTED_FILES,
+    MainWindow, MediaKind, ModelGroup, ModelPresetItem, NameDialog, Pane, Platform,
+    ReferencePreview, SettingsTab,
 };
 use slint::{ComponentHandle, DataTransfer, Image, SharedString, Timer, TimerMode};
 use std::cell::RefCell;
@@ -131,7 +133,79 @@ enum Flight {
     CloudCodex,
     Preview(u64),
     PreviewThumbnail(u64),
-    Thumbnail,
+}
+
+struct PendingThumbnail {
+    location: Location,
+    target: Option<ThumbnailTarget>,
+}
+
+struct ThumbnailLane {
+    connection: Option<Arc<Connection>>,
+    send: mpsc::SyncSender<(Arc<Connection>, Command)>,
+    responses: mpsc::Receiver<Result<PreviewFrame, Error>>,
+    pending: Option<PendingThumbnail>,
+}
+
+impl ThumbnailLane {
+    fn start(wake_ui: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        let (send, requests) = mpsc::sync_channel::<(Arc<Connection>, Command)>(1);
+        let (report, responses) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("crafting-table-thumbnails".into())
+            .spawn(move || {
+                while let Ok((connection, command)) = requests.recv() {
+                    if report.send(fetch_preview(&connection, command)).is_err() {
+                        break;
+                    }
+                    wake_ui();
+                }
+            })?;
+        Ok(Self {
+            connection: None,
+            send,
+            responses,
+            pending: None,
+        })
+    }
+
+    fn request(&mut self, location: Location, target: ThumbnailTarget, command: Command) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        let Some(connection) = self.connection.clone() else {
+            return false;
+        };
+        if self.send.try_send((connection, command)).is_err() {
+            return false;
+        }
+        self.pending = Some(PendingThumbnail {
+            location,
+            target: Some(target),
+        });
+        true
+    }
+
+    fn completed(
+        &mut self,
+        current: Option<&Location>,
+    ) -> Option<(ThumbnailTarget, Result<PreviewFrame, Error>)> {
+        let result = self.responses.try_recv().ok()?;
+        let pending = self.pending.take()?;
+        let target = pending.target?;
+        current
+            .is_some_and(|current| {
+                pending.location.scope == current.scope
+                    && pending.location.conversation == current.conversation
+            })
+            .then_some((target, result))
+    }
+
+    fn discard(&mut self) {
+        if let Some(pending) = &mut self.pending {
+            pending.target = None;
+        }
+    }
 }
 
 struct Session {
@@ -177,7 +251,7 @@ struct Session {
     gallery: Option<Gallery>,
     preview_origin: Option<Origin>,
     preview_version: u64,
-    pending_thumbnail: Option<MediaItem>,
+    thumbnails: ThumbnailLane,
     pending_drop: Option<(i64, ImportTarget)>,
     pending_share: Vec<InputFile>,
 }
@@ -190,9 +264,12 @@ enum ImportTarget {
 
 pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
+    let started = Instant::now();
+    ui.on_gesture_clock_ms(move || started.elapsed().as_secs_f32() * 1000.0);
     let qa = platform.is_qa();
     ui.set_qa(qa);
     ui.set_camera_available(platform.supports_camera());
+    ui.set_photo_picker_available(platform.supports_photo_picker());
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_assistant_notification_control(cfg!(target_os = "android"));
     ui.set_local_executor_control(cfg!(windows));
@@ -234,6 +311,8 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
     let drafts = Drafts::start(platform.clone(), wake_ui.clone())
         .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
     let replies = Replies::new(wake_ui.clone());
+    let thumbnails = ThumbnailLane::start(wake_ui.clone())
+        .map_err(|error| slint::PlatformError::OtherError(Box::new(error)))?;
     platform.set_file_drop_handler(Arc::new({
         let wake_ui = wake_ui.clone();
         move |event| {
@@ -304,7 +383,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         gallery: None,
         preview_origin: None,
         preview_version: 0,
-        pending_thumbnail: None,
+        thumbnails,
         pending_drop: None,
         pending_share: Vec::new(),
     }));
@@ -422,6 +501,7 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
+        session.receive_thumbnail(&ui);
         for event in dropped.try_iter() {
             session.file_drop(&ui, event);
         }
@@ -651,9 +731,10 @@ impl Session {
                     notice(ui, "请先处理已分享的文件。一次最多接收 12 份。", true);
                 } else {
                     self.pending_share.append(&mut files);
-                    if !ui.get_showing_composer() {
-                        notice(ui, "已收到分享的文件。打开一段对话即可添加。", false);
-                    } else if self.pending_share.len() + self.attachments.len() > MAX_IMPORTED_FILES
+                    if !ui.get_showing_composer() && !ui.get_can_drop_material() {
+                        notice(ui, "已收到分享的文件。打开对话或项目资料即可添加。", false);
+                    } else if ui.get_showing_composer()
+                        && self.pending_share.len() + self.attachments.len() > MAX_IMPORTED_FILES
                     {
                         notice(ui, "已收到分享的文件。移除部分已有附件后即可添加。", false);
                     }
@@ -664,18 +745,19 @@ impl Session {
     }
 
     fn receive_shared_files(&mut self, ui: &MainWindow) {
-        if self.pending_share.is_empty()
-            || !ui.get_can_drop_attachment()
-            || self.draft_location().is_none()
+        if self.pending_share.is_empty() {
+            return;
+        }
+        let Some(target) = self.import_target(ui) else {
+            return;
+        };
+        if matches!(target, ImportTarget::Chat(_))
+            && self.pending_share.len() + self.attachments.len() > MAX_IMPORTED_FILES
         {
             return;
         }
-        let limit = MAX_IMPORTED_FILES.saturating_sub(self.attachments.len());
-        if self.pending_share.len() > limit {
-            return;
-        }
         let input = AttachmentInput::Streams(std::mem::take(&mut self.pending_share));
-        self.dispatch(ui, Command::Attach { input, limit }, Flight::User);
+        self.attach_dropped(ui, Ok(input));
     }
 
     fn attach_dropped(&mut self, ui: &MainWindow, files: Result<AttachmentInput, String>) {
@@ -706,17 +788,42 @@ impl Session {
     }
 
     fn load_thumbnail(&mut self, ui: &MainWindow) {
+        let material_pdf = self.state.supports("material_preview");
+        let material_image = self.state.supports("material_image_preview");
         if self.can_poll(ui)
+            && self.thumbnails.connection.is_some()
+            && self.thumbnails.pending.is_none()
             && !self.replies_refresh
             && !ui.get_settings_open()
             && !ui.get_nav_open()
             && ui.get_pane() == Pane::Conversation
             && !ui.get_preview_open()
             && self.state.supports("attachment_preview")
-            && let Some((item, command)) = media::next_thumbnail(ui)
+            && let Some(location) = self.draft_location()
+            && let Some((target, command)) = media::next_thumbnail(
+                ui,
+                |format| match format {
+                    "PDF" => material_pdf,
+                    "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" => material_image,
+                    _ => false,
+                },
+                |job, index| self.output_version(job, index).map(|(_, path)| path),
+            )
         {
-            self.pending_thumbnail = Some(item);
-            self.dispatch(ui, command, Flight::Thumbnail);
+            self.thumbnails.request(location, target, command);
+        }
+    }
+
+    fn receive_thumbnail(&mut self, ui: &MainWindow) {
+        let location = self.draft_location();
+        if let Some((target, result)) = self.thumbnails.completed(location.as_ref()) {
+            match result {
+                Ok(frame) => {
+                    media::show_thumbnail(ui, &target, Image::from_rgba8(frame.image), frame.pages);
+                }
+                Err(error) if error.unauthorized() => self.next_poll = Instant::now(),
+                Err(_) => {} // Keep the file card available even when its thumbnail is unavailable.
+            }
         }
     }
 
@@ -822,7 +929,11 @@ impl Session {
         ui.set_draft_attachments(rows(
             self.attachments
                 .iter()
-                .map(|file| file.name().into())
+                .map(|file| DraftFileItem {
+                    name: file.name().into(),
+                    format: media::file_format(file.name()),
+                    thumbnail: file.thumbnail(),
+                })
                 .collect(),
         ));
     }
@@ -858,6 +969,7 @@ impl Session {
                 workspace_id,
                 provider: ui.get_provider_choice(),
                 model: ui.get_override_model().to_string(),
+                automatic_model: ui.get_request_automatic_model(),
                 effort: ui.get_request_effort().to_string(),
                 manage_files,
                 pending,
@@ -880,6 +992,7 @@ impl Session {
         self.render_draft_attachments(ui);
         ui.set_provider_choice(draft.provider);
         ui.set_override_model(draft.model.into());
+        ui.set_request_automatic_model(draft.automatic_model);
         ui.set_request_effort(draft.effort.into());
         ui.set_manage_files(draft.manage_files);
         ui.set_workspace_choice(0);
@@ -913,11 +1026,13 @@ impl Session {
                         notice(ui, &error.message, true);
                         return;
                     }
-                    None if credential.is_empty() => Command::Restore { url: Some(url) },
-                    None => Command::Connect(Settings {
-                        url,
-                        token: credential.to_owned(),
-                    }),
+                    None if credential.is_empty() && ui.get_saved_login() => {
+                        Command::Restore { url: Some(url) }
+                    }
+                    None => {
+                        notice(ui, "请粘贴完整的中枢连接码。", true);
+                        return;
+                    }
                 };
                 self.dispatch(ui, command, Flight::Connect);
                 return;
@@ -1006,6 +1121,16 @@ impl Session {
                 conversation: id.to_owned(),
                 paused: arg != 0,
             },
+            Action::CheckFollowup => {
+                let check_id = ui.get_followup_check_id();
+                if check_id.is_empty() {
+                    return;
+                }
+                Command::CheckFollowup {
+                    conversation: id.to_owned(),
+                    check_id: check_id.to_string(),
+                }
+            }
             Action::EnableAssistantNotifications => {
                 self.platform.enable_assistant_notifications();
                 return;
@@ -1029,11 +1154,11 @@ impl Session {
                 self.open_chat(ui, None, id);
                 return;
             }
-            Action::Attach | Action::TakePhoto => Command::Attach {
-                input: if action == Action::TakePhoto {
-                    AttachmentInput::Camera
-                } else {
-                    AttachmentInput::Picker
+            Action::Attach | Action::TakePhoto | Action::ChoosePhotos => Command::Attach {
+                input: match action {
+                    Action::TakePhoto => AttachmentInput::Camera,
+                    Action::ChoosePhotos => AttachmentInput::Photos,
+                    _ => AttachmentInput::Picker,
                 },
                 limit: MAX_IMPORTED_FILES.saturating_sub(self.attachments.len()),
             },
@@ -1069,6 +1194,7 @@ impl Session {
                 let target = self.target_id(ui).map(str::to_owned);
                 ui.set_provider_choice(arg);
                 ui.set_override_model("".into());
+                ui.set_request_automatic_model(false);
                 ui.set_request_effort("".into());
                 self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
@@ -1093,7 +1219,42 @@ impl Session {
                 let target = self.target_id(ui).map(str::to_owned);
                 ui.set_provider_choice(index as i32 + 1);
                 ui.set_override_model(model.as_str().into());
+                ui.set_request_automatic_model(false);
                 ui.set_request_effort("".into());
+                self.invalidate_submission();
+                self.update_dispatch_options(ui, target.as_deref());
+                return;
+            }
+            Action::ChooseRequestPreset => {
+                let Some(preset) = self
+                    .state
+                    .model_presets
+                    .items
+                    .iter()
+                    .find(|preset| preset.id == id)
+                else {
+                    return;
+                };
+                let provider = PROVIDERS
+                    .iter()
+                    .position(|provider| provider.id == preset.provider);
+                if provider.is_none() || !self.provider_ready(&preset.provider) {
+                    return;
+                }
+                let target = self.target_id(ui).map(str::to_owned);
+                ui.set_provider_choice(combo_index(provider));
+                ui.set_override_model(preset.model.as_str().into());
+                ui.set_request_automatic_model(
+                    preset.provider == "codex" && preset.model.is_empty(),
+                );
+                ui.set_request_effort(
+                    if preset.effort.is_empty() {
+                        "auto"
+                    } else {
+                        &preset.effort
+                    }
+                    .into(),
+                );
                 self.invalidate_submission();
                 self.update_dispatch_options(ui, target.as_deref());
                 return;
@@ -1324,6 +1485,83 @@ impl Session {
                     ],
                     name: name.clone(),
                 }
+            }
+            Action::SaveModelPreset => {
+                if !self.state.supports("model_presets") {
+                    return;
+                }
+                let provider = setting_provider(ui.get_default_provider());
+                let model = selected_model(ui, provider).trim().to_owned();
+                let name = ui.get_preset_name().trim().to_owned();
+                if name.is_empty()
+                    || name.chars().count() > 40
+                    || (model.is_empty() && provider != "codex")
+                    || model.chars().count() > 120
+                {
+                    notice(
+                        ui,
+                        "请输入 1 到 40 个字的方案名称，并选择有效的模型。",
+                        true,
+                    );
+                    return;
+                }
+                let id = nonempty(&ui.get_preset_edit_id())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                ui.set_preset_edit_id(id.as_str().into());
+                Command::ModelPreset(PresetChange::Save(ModelPreset {
+                    id,
+                    name,
+                    provider: provider.to_owned(),
+                    model,
+                    effort: ui.get_default_effort().to_string(),
+                }))
+            }
+            Action::EditModelPreset => {
+                let Some(preset) = self
+                    .state
+                    .model_presets
+                    .items
+                    .iter()
+                    .find(|preset| preset.id == id)
+                else {
+                    return;
+                };
+                let provider = preset.provider.as_str();
+                ui.set_preset_edit_id(preset.id.as_str().into());
+                ui.set_preset_name(preset.name.as_str().into());
+                ui.set_default_provider(setting_provider_index(provider));
+                ui.set_model_key("".into());
+                ui.set_model_base_url("".into());
+                set_selected_model(ui, provider, &preset.model);
+                ui.set_custom_model(false);
+                ui.set_default_effort(preset.effort.as_str().into());
+                ui.set_default_effort_edited(true);
+                self.render_connection(ui);
+                self.load_model_catalog(ui);
+                return;
+            }
+            Action::CancelModelPreset => {
+                self.clear_preset_editor(ui);
+                self.render_connection(ui);
+                return;
+            }
+            Action::DefaultModelPreset => {
+                let ready = self
+                    .state
+                    .model_presets
+                    .items
+                    .iter()
+                    .any(|preset| preset.id == id && self.provider_ready(&preset.provider));
+                if !ready {
+                    return;
+                }
+                Command::ModelPreset(PresetChange::Default(id.to_owned()))
+            }
+            Action::RemoveModelPreset => {
+                if id == self.state.model_presets.default {
+                    return;
+                }
+                Command::ModelPreset(PresetChange::Remove(id.to_owned()))
             }
             Action::SaveModels => {
                 let provider = setting_provider(ui.get_default_provider());
@@ -1848,6 +2086,7 @@ impl Session {
             workspace_id,
             provider: provider.to_owned(),
             model,
+            automatic_model: ui.get_request_automatic_model(),
             effort: ui.get_request_effort().to_string(),
             attachments,
             manage_files: ui.get_manage_files() && ui.get_allow_manage(),
@@ -2055,7 +2294,7 @@ impl Session {
                 .models
                 .iter()
                 .find(|model| model.default)
-                .map_or("跟随 Codex 默认", |model| model.name.as_str())
+                .map_or("由 Codex 选择型号", |model| model.name.as_str())
         } else {
             "未选择模型"
         }
@@ -2100,7 +2339,9 @@ impl Session {
             chosen
         };
         let model = ui.get_override_model();
-        let model = if model.is_empty() {
+        let model = if ui.get_request_automatic_model() {
+            "".into()
+        } else if model.is_empty() {
             self.state.models.get(provider).into()
         } else {
             model
@@ -2168,10 +2409,19 @@ impl Session {
         ui.set_request_default_model(if connection.is_empty() {
             "选择可用模型".into()
         } else if chosen.is_empty() {
-            format!("默认 · {} · {model_label}", provider_name(connection)).into()
+            format!("新对话默认 · {} · {model_label}", provider_name(connection)).into()
         } else {
             format!("{} · {model_label}", provider_name(connection)).into()
         });
+        ui.set_request_model_presets(rows(
+            self.state
+                .model_presets
+                .items
+                .iter()
+                .filter(|preset| self.provider_ready(&preset.provider))
+                .map(|preset| self.preset_row(preset))
+                .collect(),
+        ));
         let groups: Vec<_> = model_providers_in_order(&self.state)
             .filter(|provider| self.provider_ready(provider))
             .filter_map(|provider| {
@@ -2201,9 +2451,9 @@ impl Session {
                         choices
                             .iter()
                             .map(|id| match (id.is_empty(), saved.is_empty()) {
-                                (true, true) => "默认模型".into(),
+                                (true, true) => "使用连接设置".into(),
                                 (true, false) => {
-                                    format!("默认模型 · {}", self.model_label(provider, saved))
+                                    format!("连接设置 · {}", self.model_label(provider, saved))
                                         .into()
                                 }
                                 (false, _) => self.model_label(provider, id).into(),
@@ -2222,15 +2472,15 @@ impl Session {
             .filter(|saved| efforts.contains(saved));
         let current = ui.get_request_effort();
         let first = stored.map_or_else(
-            || "跟随设置".to_owned(),
-            |value| format!("设置 · {}", effort_name(value)),
+            || "跟随所选方案".to_owned(),
+            |value| format!("当前设置 · {}", effort_name(value)),
         );
         ui.set_request_effort_labels(if efforts.is_empty() && stored.is_none() {
             rows(Vec::new())
         } else {
             rows(
                 std::iter::once(first.into())
-                    .chain(["模型默认".into()])
+                    .chain(["由模型决定".into()])
                     .chain(efforts.iter().map(|value| effort_name(value).into()))
                     .collect(),
             )
@@ -2247,7 +2497,7 @@ impl Session {
         } else if !usable && chosen.is_empty() && !connection.is_empty() {
             "默认模型暂不可用。可检查连接或选择其他可用模型。"
         } else if groups.is_empty() {
-            "请在「设置 → 模型连接」接入服务并选择模型。"
+            "请在「设置 → 模型」接入服务并选择型号。"
         } else if !usable {
             "请选择一个可用模型。"
         } else {
@@ -2278,11 +2528,33 @@ impl Session {
         }
         let default = self.state.default.as_str();
         ui.set_model_is_default(provider == default);
+        ui.set_presets_available(self.state.supports("model_presets"));
+        ui.set_model_presets(rows(
+            self.state
+                .model_presets
+                .items
+                .iter()
+                .map(|preset| self.preset_row(preset))
+                .collect(),
+        ));
         ui.set_chat_default_summary(if default.is_empty() {
-            "聊天默认 · 尚未设置".into()
+            "尚未设置".into()
+        } else if let Some(preset) = self
+            .state
+            .model_presets
+            .items
+            .iter()
+            .find(|preset| preset.id == self.state.model_presets.default)
+        {
+            let entry = self.preset_row(preset);
+            if entry.name == provider_name(&preset.provider) {
+                entry.summary
+            } else {
+                format!("{} · {}", entry.name, entry.summary).into()
+            }
         } else {
             let model = self.configured_model_label(default, self.state.models.get(default));
-            format!("聊天默认 · {} · {model}", provider_name(default)).into()
+            format!("{} · {model}", provider_name(default)).into()
         });
         render_model_connection(ui, &self.state, provider);
         let ids = self.setting_models(provider);
@@ -2301,17 +2573,19 @@ impl Session {
             saved
         };
         let selected_effort = efforts.iter().position(|level| level == effort);
-        ui.set_default_effort(if selected_effort.is_some() {
-            effort.into()
-        } else {
-            "".into()
-        });
+        ui.set_default_effort(
+            if selected_effort.is_some() || (efforts.is_empty() && ui.get_default_effort_edited()) {
+                effort.into()
+            } else {
+                "".into()
+            },
+        );
         ui.set_default_effort_choice(combo_index(selected_effort));
         ui.set_default_effort_labels(if efforts.is_empty() {
             rows(Vec::new())
         } else {
             rows(
-                std::iter::once("模型默认".into())
+                std::iter::once("由模型决定".into())
                     .chain(efforts.iter().map(|value| effort_name(value).into()))
                     .collect(),
             )
@@ -2322,7 +2596,7 @@ impl Session {
             ids.iter()
                 .map(|id| {
                     if id.is_empty() {
-                        "跟随 Codex 默认".into()
+                        "由 Codex 选择型号".into()
                     } else {
                         self.model_label(provider, id).into()
                     }
@@ -2366,6 +2640,31 @@ impl Session {
         };
         ui.set_model_catalog_status(status.into());
         self.render_cloud_codex(ui);
+    }
+
+    fn preset_row(&self, preset: &ModelPreset) -> ModelPresetItem {
+        let model = self.configured_model_label(&preset.provider, &preset.model);
+        ModelPresetItem {
+            id: preset.id.as_str().into(),
+            name: preset.name.as_str().into(),
+            summary: format!(
+                "{} · {model} · {}",
+                provider_name(&preset.provider),
+                effort_name(&preset.effort)
+            )
+            .into(),
+            is_default: preset.id == self.state.model_presets.default,
+            available: self.provider_ready(&preset.provider),
+        }
+    }
+
+    fn clear_preset_editor(&self, ui: &MainWindow) {
+        ui.set_preset_edit_id("".into());
+        ui.set_preset_name("".into());
+        ui.set_default_effort_edited(false);
+        ui.set_custom_model(false);
+        let provider = setting_provider(ui.get_default_provider());
+        set_selected_model(ui, provider, self.state.models.get(provider));
     }
 
     fn render_cloud_codex(&self, ui: &MainWindow) {
@@ -2653,6 +2952,7 @@ impl Session {
             workspace_id: None,
             provider: String::new(),
             model: String::new(),
+            automatic_model: false,
             effort: String::new(),
             attachments: Vec::new(),
             manage_files: false,
@@ -2749,6 +3049,9 @@ impl Session {
             .or(project)
             .unwrap_or_else(|| self.project.clone());
         if self.project != project || self.conversation != conversation {
+            if self.conversation != conversation {
+                self.thumbnails.discard();
+            }
             self.stash_composer(ui);
             self.project = project;
             self.conversation = conversation.to_owned();
@@ -3079,7 +3382,6 @@ impl Session {
                 | Flight::CloudCodex
                 | Flight::Preview(_)
                 | Flight::PreviewThumbnail(_)
-                | Flight::Thumbnail
         ) {
             ui.set_busy(true);
             let label = match &command {
@@ -3098,6 +3400,10 @@ impl Session {
                     input: AttachmentInput::Camera,
                     ..
                 } => "打开相机…",
+                Command::Attach {
+                    input: AttachmentInput::Photos,
+                    ..
+                } => "请选择要添加的照片。",
                 Command::Attach { .. } => "正在读取收到的文件…",
                 Command::Download { .. } | Command::DownloadReference { .. } => "正在准备文件…",
                 Command::Search { .. } => "正在搜索…",
@@ -3127,12 +3433,7 @@ impl Session {
 
     fn complete(&mut self, ui: &MainWindow, result: Result<Event, Error>) {
         let flight = self.active.take().unwrap_or(Flight::Poll);
-        let thumbnail = if flight == Flight::Thumbnail {
-            self.pending_thumbnail.take()
-        } else {
-            None
-        };
-        if !matches!(flight, Flight::Thumbnail | Flight::CloudCodex) {
+        if flight != Flight::CloudCodex {
             self.next_poll = Instant::now() + SYNC_INTERVAL;
         }
         ui.set_busy(self.submit_after_draft.is_some());
@@ -3143,7 +3444,7 @@ impl Session {
                 local_client,
                 local_executor,
                 snapshot,
-                replies,
+                connection,
                 notice: warning,
             }) => {
                 self.local_client = local_client;
@@ -3152,7 +3453,12 @@ impl Session {
                 ui.set_center_url(url.as_str().into());
                 ui.set_center_token("".into());
                 if let Some((mut state, scope)) = snapshot {
-                    self.replies.connect(replies);
+                    if self.draft_scope.as_deref() != Some(scope.as_str()) {
+                        self.thumbnails.discard();
+                    }
+                    self.thumbnails.connection = connection.clone();
+                    self.replies
+                        .connect(connection.filter(|_| state.supports("live_replies")));
                     self.replies_refresh = false;
                     self.stash_composer(ui);
                     self.drafts
@@ -3316,6 +3622,7 @@ impl Session {
                             .position(|provider| provider.id == draft.provider);
                         ui.set_provider_choice(combo_index(provider));
                         ui.set_override_model(draft.model.as_str().into());
+                        ui.set_request_automatic_model(draft.automatic_model);
                         ui.set_request_effort(draft.effort.as_str().into());
                         self.update_dispatch_options(ui, Some(&draft.target));
                         self.update_workspaces(ui, Some(workspace));
@@ -3421,16 +3728,13 @@ impl Session {
                 }
                 notice(ui, "项目记录已保存。", false);
             }
-            Ok(Event::Preview { pages, image }) => {
-                let image = Image::from_rgba8(image);
-                if let Some(item) = thumbnail {
-                    media::show_thumbnail(ui, &item, image, pages);
-                } else if (flight == Flight::Preview(self.preview_version)
+            Ok(Event::Preview(PreviewFrame { pages, image })) => {
+                if (flight == Flight::Preview(self.preview_version)
                     || flight == Flight::PreviewThumbnail(self.preview_version))
                     && ui.get_preview_open()
                     && let Some(gallery) = &mut self.gallery
                 {
-                    gallery.received(ui, image, pages);
+                    gallery.received(ui, Image::from_rgba8(image), pages);
                     if flight == Flight::PreviewThumbnail(self.preview_version) {
                         self.sharpen_pdf(ui);
                     }
@@ -3611,6 +3915,11 @@ impl Session {
                 notice(ui, "模型设置已保存。", false);
                 self.next_poll = Instant::now();
             }
+            Ok(Event::ModelPresetChanged(message)) => {
+                self.clear_preset_editor(ui);
+                notice(ui, message, false);
+                self.next_poll = Instant::now();
+            }
             Ok(Event::DeviceRenamed) => {
                 ui.set_name_dialog(NameDialog::Closed);
                 notice(ui, "设备名称已保存。", false);
@@ -3645,8 +3954,6 @@ impl Session {
                         ui.set_preview_loading(false);
                         ui.set_preview_error(error.message.into());
                     }
-                } else if flight == Flight::Thumbnail {
-                    // The thumbnail stays a file tile and the user can still open it.
                 } else if matches!(flight, Flight::ModelCatalog(_)) {
                     self.render_connection(ui);
                     self.render_request_models(ui);
@@ -3771,6 +4078,15 @@ impl Session {
     }
 
     fn set_models(&self, ui: &MainWindow, provider: &str, models: &Models, force: bool) {
+        if force {
+            ui.set_preset_edit_id("".into());
+            ui.set_preset_name("".into());
+        } else if ui.get_settings_open()
+            && ui.get_settings_tab() == SettingsTab::Models
+            && (!ui.get_preset_edit_id().is_empty() || !ui.get_preset_name().is_empty())
+        {
+            return;
+        }
         let preserve_edits =
             !force && ui.get_settings_open() && ui.get_settings_tab() == SettingsTab::Models;
         let active_before = setting_provider(ui.get_default_provider());
@@ -3812,7 +4128,8 @@ impl Session {
         self.state = State::default();
         self.gallery = None;
         self.preview_origin = None;
-        self.pending_thumbnail = None;
+        self.thumbnails.connection = None;
+        self.thumbnails.discard();
         self.model_catalogs.clear();
         self.cloud_codex = CloudCodex::default();
         self.next_cloud_poll = Instant::now();
@@ -3894,7 +4211,7 @@ fn setting_provider_index(provider: &str) -> i32 {
     PROVIDERS
         .iter()
         .position(|definition| definition.id == provider)
-        .unwrap_or(2) as i32
+        .unwrap_or(0) as i32
 }
 
 fn uses_api_model_field(provider: &str) -> bool {
@@ -3931,4 +4248,96 @@ fn composer_provider(index: i32) -> &'static str {
 fn notice(ui: &MainWindow, label: &str, alert: bool) {
     ui.set_notice(label.into());
     ui.set_alert(alert);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Settings;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        while !line.ends_with("\r\n\r\n") {
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        }
+        let headers = line.to_ascii_lowercase();
+        assert!(headers.contains("\r\nauthorization: bearer thumbnail-qa\r\n"));
+        if let Some(length) = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+        {
+            let mut body = vec![0; length.parse().unwrap()];
+            reader.read_exact(&mut body).unwrap();
+        }
+        line.lines().next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_slow_thumbnail_leaves_foreground_requests_free_and_discards_its_old_target() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let connection = Arc::new(
+            Connection::new(&Settings {
+                url: format!("http://{}", listener.local_addr().unwrap()),
+                token: "thumbnail-qa".into(),
+            })
+            .unwrap_or_else(|error| panic!("{}", error.message)),
+        );
+        let (started, started_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut thumbnail = listener.accept().unwrap().0;
+            assert_eq!(
+                read_request(&mut thumbnail),
+                "GET /api/previews/file/attachment/1?thumbnail=true HTTP/1.1"
+            );
+            started.send(()).unwrap();
+            let mut foreground = listener.accept().unwrap().0;
+            assert_eq!(read_request(&mut foreground), "POST /api/jobs HTTP/1.1");
+            foreground
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            thumbnail
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let (wake, ready) = mpsc::channel();
+        let mut lane = ThumbnailLane::start(move || wake.send(()).unwrap()).unwrap();
+        lane.connection = Some(connection.clone());
+        let location = Location {
+            scope: "qa".into(),
+            project: String::new(),
+            conversation: "first".into(),
+        };
+        let target = || ThumbnailTarget::Output {
+            job: "first".into(),
+            id: "file".into(),
+        };
+        let command = || Command::Preview {
+            job: "file".into(),
+            page: 1,
+            original: true,
+            thumbnail: true,
+            modern: true,
+        };
+        assert!(lane.request(location.clone(), target(), command()));
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        connection
+            .post(&["api", "jobs"], &serde_json::json!({}))
+            .unwrap_or_else(|error| panic!("{}", error.message));
+        lane.discard();
+        assert!(!lane.request(location.clone(), target(), command()));
+        release.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(lane.completed(Some(&location)).is_none());
+        assert!(lane.pending.is_none());
+        server.join().unwrap();
+    }
 }

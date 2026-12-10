@@ -45,6 +45,8 @@ pub(crate) struct State {
     #[serde(default)]
     pub model_efforts: BTreeMap<String, String>,
     #[serde(default)]
+    pub model_presets: ModelPresets,
+    #[serde(default)]
     pub connections: Option<BTreeMap<String, ModelConnection>>,
     #[serde(default)]
     pub features: Vec<String>,
@@ -138,6 +140,7 @@ pub(crate) struct StatePatch {
     pub default: Option<String>,
     pub models: Option<Models>,
     model_efforts: Option<BTreeMap<String, String>>,
+    model_presets: Option<ModelPresets>,
     features: Option<Vec<String>>,
     #[serde(deserialize_with = "present")]
     connections: Option<Option<BTreeMap<String, ModelConnection>>>,
@@ -176,6 +179,7 @@ impl StatePatch {
             default,
             models,
             model_efforts,
+            model_presets,
             features,
             connections,
             dot,
@@ -261,6 +265,10 @@ pub(crate) struct Followup {
     pub conversation: String,
     pub status: String,
     pub next_check: Option<f64>,
+    pub last_check: Option<f64>,
+    pub last_result: Option<String>,
+    pub detail: Option<String>,
+    pub check_id: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -285,6 +293,21 @@ pub(crate) struct Models {
     pub codex: String,
     #[serde(flatten)]
     extra: BTreeMap<String, String>,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+pub(crate) struct ModelPresets {
+    pub default: String,
+    pub items: Vec<ModelPreset>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub(crate) struct ModelPreset {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
 }
 
 #[derive(Default, Deserialize, PartialEq)]

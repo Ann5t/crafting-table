@@ -11,7 +11,7 @@
 在电脑上登录 GitHub，从发布页下载适合云机的服务包。打开终端，进入安装包所在目录。下面以 x64 为例，换成自己的 SSH 用户和公网 IP。ARM64 机器把命令里的 `x86_64` 换成 `aarch64`。 [工作台发布页](https://github.com/Ann5t/crafting-table/releases)
 
 ```sh
-scp ./crafting-table-0.3.6-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+scp ./crafting-table-0.3.7-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
 ssh ubuntu@203.0.113.10
 ```
 
@@ -20,8 +20,8 @@ ssh ubuntu@203.0.113.10
 ```sh
 sudo apt-get update
 sudo apt-get install -y ca-certificates python3 poppler-utils
-tar -xzf ~/crafting-table-0.3.6-x86_64-unknown-linux-gnu.tar.gz
-cd ~/crafting-table-0.3.6-x86_64-unknown-linux-gnu
+tar -xzf ~/crafting-table-0.3.7-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-0.3.7-x86_64-unknown-linux-gnu
 sudo ./install-server.sh --guided
 ```
 
@@ -142,8 +142,8 @@ sudo chown -R crafting-table:crafting-table /var/lib/crafting-table-restored
 2. 把 `pi4.device.json` 和 Linux ARM64 安装包传到树莓派的主目录。SSH 登录树莓派，运行以下命令。
 
    ```sh
-   tar -xzf ~/crafting-table-0.3.6-aarch64-unknown-linux-gnu.tar.gz
-   cd ~/crafting-table-0.3.6-aarch64-unknown-linux-gnu
+   tar -xzf ~/crafting-table-0.3.7-aarch64-unknown-linux-gnu.tar.gz
+   cd ~/crafting-table-0.3.7-aarch64-unknown-linux-gnu
    sudo ./install-server.sh --worker-only --device-config ~/pi4.device.json
    ```
 

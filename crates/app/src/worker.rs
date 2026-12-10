@@ -1,11 +1,10 @@
 use crate::api::{
     CapabilityChange, CloudCodex, Connection, DeviceCapabilities, Error, ExternalSources,
-    MaterialHistory, ModelCatalog, Models, PreparedFile, ProjectTimeline, ReferenceInput,
-    SearchPage, State, StateUpdate, UploadField,
+    MaterialHistory, ModelCatalog, ModelPreset, Models, PreparedFile, ProjectTimeline,
+    ReferenceInput, SearchPage, State, StateUpdate, UploadField,
 };
 use crate::image_upload::{self, Originals};
-use crate::{InputFile, LocalRecord, Platform, Settings};
-use serde_json::Value;
+use crate::{InputFile, LocalRecord, MAX_IMPORTED_FILES, Platform, Settings};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
@@ -25,6 +24,7 @@ pub(crate) struct Draft {
     pub workspace_id: Option<String>,
     pub provider: String,
     pub model: String,
+    pub automatic_model: bool,
     pub effort: String,
     pub attachments: Vec<DraftAttachment>,
     pub manage_files: bool,
@@ -59,6 +59,9 @@ impl Draft {
             digest.update([2]);
             digest.update(workspace);
         }
+        if self.automatic_model {
+            digest.update([3]);
+        }
         Some(format!("{:x}", digest.finalize()))
     }
 }
@@ -70,11 +73,11 @@ struct StagedAttachment {
     id: String,
     name: String,
     file: Mutex<PreparedFile>,
-    image_preview: Option<Value>,
+    image_preview: Option<image_upload::StagedImage>,
 }
 
 impl DraftAttachment {
-    pub fn new(file: PreparedFile, image_preview: Option<Value>) -> Self {
+    pub fn new(file: PreparedFile, image_preview: Option<image_upload::StagedImage>) -> Self {
         Self(Arc::new(StagedAttachment {
             id: Uuid::new_v4().to_string(),
             name: file.name.clone(),
@@ -85,6 +88,15 @@ impl DraftAttachment {
 
     pub fn name(&self) -> &str {
         &self.0.name
+    }
+
+    pub fn thumbnail(&self) -> slint::Image {
+        self.0
+            .image_preview
+            .as_ref()
+            .map_or_else(slint::Image::default, |image| {
+                slint::Image::from_rgba8(image.thumbnail.clone())
+            })
     }
 }
 
@@ -120,6 +132,12 @@ pub(crate) enum ModelConnectionChange {
     Clear,
 }
 
+pub(crate) enum PresetChange {
+    Save(ModelPreset),
+    Default(String),
+    Remove(String),
+}
+
 pub(crate) enum ExternalSourceChange {
     Add(String),
     Remove(String),
@@ -128,16 +146,18 @@ pub(crate) enum ExternalSourceChange {
 pub(crate) enum AttachmentInput {
     Picker,
     Camera,
+    Photos,
     #[cfg(not(target_os = "android"))]
     Paths(Vec<PathBuf>),
     Streams(Vec<InputFile>),
 }
 
 impl AttachmentInput {
-    fn open(self, platform: &dyn Platform, multiple: bool) -> Result<Vec<InputFile>, Error> {
+    fn open(self, platform: &dyn Platform, maximum: usize) -> Result<Vec<InputFile>, Error> {
         match self {
-            Self::Picker => Ok(platform.pick_inputs(multiple)?),
+            Self::Picker => Ok(platform.pick_inputs(maximum > 1)?),
             Self::Camera => Ok(platform.take_photo()?.into_iter().collect()),
+            Self::Photos => Ok(platform.pick_photos(maximum)?),
             Self::Streams(files) => Ok(files),
             #[cfg(not(target_os = "android"))]
             Self::Paths(paths) => paths
@@ -210,6 +230,7 @@ pub(crate) enum Command {
         effort: Option<String>,
         legacy: Option<Models>,
     },
+    ModelPreset(PresetChange),
     ReadModels(&'static str),
     ReadCloudCodex,
     StartCloudCodex,
@@ -279,6 +300,10 @@ pub(crate) enum Command {
         conversation: String,
         paused: bool,
     },
+    CheckFollowup {
+        conversation: String,
+        check_id: String,
+    },
     AssignConversation {
         id: String,
         project: Option<String>,
@@ -305,7 +330,7 @@ pub(crate) enum Event {
         local_client: Option<String>,
         local_executor: Option<String>,
         snapshot: Option<(State, String)>,
-        replies: Option<Arc<Connection>>,
+        connection: Option<Arc<Connection>>,
         notice: Option<Error>,
     },
     SignedOut(Option<String>),
@@ -338,10 +363,7 @@ pub(crate) enum Event {
         timeline: ProjectTimeline,
     },
     TimelineRecorded(String),
-    Preview {
-        pages: Option<u16>,
-        image: SharedPixelBuffer<Rgba8Pixel>,
-    },
+    Preview(PreviewFrame),
     AttachmentText(String),
     Retried(String),
     AssignedConversation {
@@ -377,12 +399,47 @@ pub(crate) enum Event {
     Changed(&'static str),
     Downloaded,
     ModelsSaved,
+    ModelPresetChanged(&'static str),
     DeviceRenamed,
     DeviceCapabilities {
         report: DeviceCapabilities,
         changed: bool,
     },
     Cancelled,
+}
+
+pub(crate) struct PreviewFrame {
+    pub pages: Option<u16>,
+    pub image: SharedPixelBuffer<Rgba8Pixel>,
+}
+
+pub(crate) fn fetch_preview(
+    connection: &Connection,
+    command: Command,
+) -> Result<PreviewFrame, Error> {
+    let (image, pages) = match command {
+        Command::Preview {
+            job,
+            page,
+            original,
+            thumbnail,
+            modern,
+        } => connection.preview(&job, page, original, thumbnail, modern)?,
+        Command::ImagePreview(path) => {
+            let path: Vec<_> = path.iter().map(String::as_str).collect();
+            (connection.image_preview(&path)?, None)
+        }
+        Command::PdfPreview {
+            path,
+            page,
+            thumbnail,
+        } => {
+            let path: Vec<_> = path.iter().map(String::as_str).collect();
+            connection.pdf_preview(&path, page, thumbnail)?
+        }
+        _ => unreachable!("only preview requests reach the preview worker"),
+    };
+    Ok(PreviewFrame { pages, image })
 }
 
 pub(crate) struct Worker<'a> {
@@ -476,7 +533,7 @@ impl<'a> Worker<'a> {
                     local_client: None,
                     local_executor: None,
                     snapshot: None,
-                    replies: None,
+                    connection: None,
                     notice: None,
                 })
             };
@@ -498,7 +555,7 @@ impl<'a> Worker<'a> {
                 local_client: None,
                 local_executor: None,
                 snapshot: None,
-                replies: None,
+                connection: None,
                 notice: None,
             });
         }
@@ -513,7 +570,7 @@ impl<'a> Worker<'a> {
                 local_client: None,
                 local_executor: None,
                 snapshot: None,
-                replies: None,
+                connection: None,
                 notice: Some(error),
             }),
         }
@@ -540,7 +597,6 @@ impl<'a> Worker<'a> {
         #[cfg(not(windows))]
         let (local_executor, executor_notice) = (None, None);
         let connection = Arc::new(connection);
-        let replies = state.supports("live_replies").then(|| connection.clone());
         self.originals = if state.supports("background_image_upload") {
             self.platform
                 .image_outbox()
@@ -548,7 +604,7 @@ impl<'a> Worker<'a> {
         } else {
             None
         };
-        self.connection = Some(connection);
+        self.connection = Some(connection.clone());
         self.last_presence = Instant::now();
         Event::Link {
             url,
@@ -556,7 +612,7 @@ impl<'a> Worker<'a> {
             local_client: self.client_id.clone(),
             local_executor,
             snapshot: Some((state, scope)),
-            replies,
+            connection: Some(connection),
             notice: notice.or(executor_notice),
         }
     }
@@ -604,7 +660,10 @@ impl<'a> Worker<'a> {
                 Ok(Event::Changed("已加入项目资料。"))
             }
             Command::Attach { input, limit } => {
-                let sources = input.open(self.platform, true)?;
+                if limit == 0 {
+                    return Err(format!("这条消息最多可添加 {MAX_IMPORTED_FILES} 份附件。").into());
+                }
+                let sources = input.open(self.platform, limit)?;
                 if sources.is_empty() {
                     return Ok(Event::Cancelled);
                 }
@@ -615,10 +674,7 @@ impl<'a> Worker<'a> {
                 let mut attachments = Vec::with_capacity(sources.len());
                 for source in sources {
                     let file = PreparedFile::new(self.platform, source)?;
-                    let image_preview = self
-                        .originals
-                        .as_ref()
-                        .and_then(|_| image_upload::preview(&file));
+                    let image_preview = image_upload::preview(&file, self.originals.is_some());
                     attachments.push(DraftAttachment::new(file, image_preview));
                 }
                 Ok(Event::Attached(attachments))
@@ -638,6 +694,9 @@ impl<'a> Worker<'a> {
                 });
                 if let Some(workspace) = &fields.workspace_id {
                     value["workspace_id"] = json!(workspace);
+                }
+                if fields.automatic_model {
+                    value["model_auto"] = json!(true);
                 }
                 if !fields.effort.is_empty() {
                     value["effort"] = json!(fields.effort);
@@ -674,17 +733,21 @@ impl<'a> Worker<'a> {
                         .file
                         .lock()
                         .map_err(|_| "该附件已不可用，请重新选择。")?;
-                    let queued = if let (Some(queue), Some(preview)) =
-                        (&self.originals, &attachment.0.image_preview)
-                    {
-                        value["attachment"] = preview.clone();
-                        queue
-                            .stage(&submission.id, &value, &file)
-                            .ok()
-                            .map(|_| queue)
-                    } else {
-                        None
-                    };
+                    let prepared_preview = attachment
+                        .0
+                        .image_preview
+                        .as_ref()
+                        .and_then(|image| image.upload.as_ref());
+                    let queued =
+                        if let (Some(queue), Some(preview)) = (&self.originals, prepared_preview) {
+                            value["attachment"] = preview.clone();
+                            queue
+                                .stage(&submission.id, &value, &file)
+                                .ok()
+                                .map(|_| queue)
+                        } else {
+                            None
+                        };
                     if let Some(queue) = queued {
                         progress("正在发送图片…");
                         let sent = connection.post(&["api", "jobs"], &value);
@@ -728,7 +791,12 @@ impl<'a> Worker<'a> {
                 streaming,
                 input,
             } => {
-                let sources = input.open(self.platform, previous.is_none())?;
+                let maximum = if previous.is_some() {
+                    1
+                } else {
+                    MAX_IMPORTED_FILES
+                };
+                let sources = input.open(self.platform, maximum)?;
                 let total = sources.len();
                 if total == 0 {
                     return Ok(Event::Cancelled);
@@ -835,6 +903,23 @@ impl<'a> Worker<'a> {
                 connection.post(&["api", "config"], &body)?;
                 Ok(Event::ModelsSaved)
             }
+            Command::ModelPreset(change) => {
+                let (body, message) = match change {
+                    PresetChange::Save(preset) => (
+                        json!({"action":"save","id":preset.id,"name":preset.name,
+                               "provider":preset.provider,"model":preset.model,"effort":preset.effort}),
+                        "模型方案已保存。",
+                    ),
+                    PresetChange::Default(id) => {
+                        (json!({"action":"default","id":id}), "已设为新对话默认。")
+                    }
+                    PresetChange::Remove(id) => {
+                        (json!({"action":"remove","id":id}), "模型方案已删除。")
+                    }
+                };
+                connection.post(&["api", "model-presets"], &body)?;
+                Ok(Event::ModelPresetChanged(message))
+            }
             Command::ReadModels(provider) => Ok(Event::ModelCatalog {
                 provider,
                 catalog: connection.model_catalog(provider)?,
@@ -935,36 +1020,15 @@ impl<'a> Worker<'a> {
                 )?;
                 Ok(Event::TimelineRecorded(project))
             }
-            Command::Preview {
-                job,
-                page,
-                original,
-                thumbnail,
-                modern,
-            } => {
-                let (image, pages) = connection.preview(&job, page, original, thumbnail, modern)?;
-                Ok(Event::Preview { pages, image })
-            }
+            command @ (Command::Preview { .. }
+            | Command::ImagePreview(_)
+            | Command::PdfPreview { .. }) => fetch_preview(connection, command).map(Event::Preview),
             Command::AttachmentText(job) => {
                 Ok(Event::AttachmentText(connection.attachment_text(&job)?))
             }
             Command::TextPreview(path) => {
                 let path: Vec<_> = path.iter().map(String::as_str).collect();
                 Ok(Event::AttachmentText(connection.text_preview(&path)?))
-            }
-            Command::ImagePreview(path) => {
-                let path: Vec<_> = path.iter().map(String::as_str).collect();
-                let image = connection.image_preview(&path)?;
-                Ok(Event::Preview { pages: None, image })
-            }
-            Command::PdfPreview {
-                path,
-                page,
-                thumbnail,
-            } => {
-                let path: Vec<_> = path.iter().map(String::as_str).collect();
-                let (image, pages) = connection.pdf_preview(&path, page, thumbnail)?;
-                Ok(Event::Preview { pages, image })
             }
             Command::StopReply(job) => {
                 #[derive(serde::Deserialize)]
@@ -1010,6 +1074,16 @@ impl<'a> Worker<'a> {
                     "已恢复跟进。"
                 }))
             }
+            Command::CheckFollowup {
+                conversation,
+                check_id,
+            } => {
+                connection.post(
+                    &["api", "assistant", "followups", &conversation],
+                    &json!({"check_now":true,"check_id":check_id}),
+                )?;
+                Ok(Event::Changed("已提交复查。"))
+            }
             Command::AssignConversation { id, project } => {
                 connection.post(
                     &["api", "conversations", &id, "project"],
@@ -1052,6 +1126,92 @@ impl<'a> Worker<'a> {
                 })
             }
             Command::Restore { .. } | Command::Connect(_) | Command::SignOut(_) => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use std::io::Cursor;
+
+    struct PhotoPlatform {
+        limit: usize,
+        names: &'static [&'static str],
+    }
+
+    impl Platform for PhotoPlatform {
+        fn load_local(&self, _: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {
+            Ok(None)
+        }
+
+        fn store_local(&self, _: LocalRecord, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn pick_inputs(&self, _: bool) -> Result<Vec<InputFile>, String> {
+            panic!("the photos action must use the image-only picker");
+        }
+
+        fn pick_photos(&self, maximum: usize) -> Result<Vec<InputFile>, String> {
+            assert_eq!(maximum, self.limit);
+            let mut jpeg = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 3, Rgb([20, 80, 45])))
+                .write_to(&mut jpeg, ImageFormat::Jpeg)
+                .unwrap();
+            Ok(self
+                .names
+                .iter()
+                .map(|name| InputFile {
+                    name: (*name).into(),
+                    read: Box::new(Cursor::new(jpeg.get_ref().clone())),
+                })
+                .collect())
+        }
+
+        fn pick_output(&self, _: &str) -> Result<Option<Box<dyn std::io::Write + Send>>, String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn gallery_respects_remaining_capacity_and_uses_the_draft_attachment_path() {
+        for (limit, names) in [
+            (2, &["第一张.jpg", "第二张.jpg"][..]),
+            (1, &["最后一张.jpg"][..]),
+            (1, &[][..]),
+        ] {
+            let platform = PhotoPlatform { limit, names };
+            let mut worker = Worker::new(&platform);
+            worker.connection = Some(Arc::new(
+                Connection::new(&Settings {
+                    url: "http://127.0.0.1:9".into(),
+                    token: "photo-picker-qa".into(),
+                })
+                .unwrap_or_else(|error| panic!("{}", error.message)),
+            ));
+            let result = worker
+                .execute(
+                    Command::Attach {
+                        input: AttachmentInput::Photos,
+                        limit,
+                    },
+                    |_| {},
+                )
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            if names.is_empty() {
+                assert!(matches!(result, Event::Cancelled));
+            } else {
+                let Event::Attached(files) = result else {
+                    panic!("the selected photos should appear in the draft");
+                };
+                assert_eq!(
+                    files.iter().map(DraftAttachment::name).collect::<Vec<_>>(),
+                    names
+                );
+                assert!(files.iter().all(|file| file.thumbnail().size().width > 0));
+            }
         }
     }
 }

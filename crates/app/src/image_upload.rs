@@ -11,6 +11,7 @@ use image::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use slint::{Rgba8Pixel, SharedPixelBuffer};
 use uuid::Uuid;
 
 use crate::api::{Connection, PreparedFile};
@@ -18,10 +19,16 @@ use crate::api::{Connection, PreparedFile};
 const MAX_PREVIEW_BYTES: usize = 128 * 1024;
 const MAX_PENDING: usize = 8;
 
-pub(crate) fn preview(source: &PreparedFile) -> Option<Value> {
+pub(crate) struct StagedImage {
+    pub thumbnail: SharedPixelBuffer<Rgba8Pixel>,
+    pub upload: Option<Value>,
+}
+
+pub(crate) fn preview(source: &PreparedFile, may_defer_original: bool) -> Option<StagedImage> {
     let mut original = source.original().ok()?;
     let size = original.metadata().ok()?.len();
-    if size <= 192 * 1024 {
+    let defer_original = may_defer_original && size > 192 * 1024;
+    if !defer_original && size > 192 * 1024 {
         return None;
     }
     let mut reader = ImageReader::new(BufReader::new(&mut original))
@@ -40,11 +47,23 @@ pub(crate) fn preview(source: &PreparedFile) -> Option<Value> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok()?;
-    let profile = decoder.icc_profile().ok()?;
+    let profile = if defer_original {
+        decoder.icc_profile().ok()?
+    } else {
+        None
+    };
+    let preview_edge = if defer_original { 512 } else { 96 };
     let mut small = DynamicImage::from_decoder(decoder)
         .ok()?
-        .thumbnail(512, 512);
+        .thumbnail(preview_edge, preview_edge);
     small.apply_orientation(orientation);
+    if !defer_original {
+        return Some(StagedImage {
+            thumbnail: thumbnail_buffer(small),
+            upload: None,
+        });
+    }
+    let thumbnail = thumbnail_buffer(small.thumbnail(96, 96));
     let small = if small.color().has_alpha() {
         let pixels = small.into_rgba8();
         image::RgbImage::from_fn(pixels.width(), pixels.height(), |x, y| {
@@ -55,20 +74,42 @@ pub(crate) fn preview(source: &PreparedFile) -> Option<Value> {
     } else {
         small.into_rgb8()
     };
+    let upload = upload_preview(
+        &mut original,
+        &source.name,
+        &small,
+        profile.as_deref(),
+        size,
+    );
+    Some(StagedImage { thumbnail, upload })
+}
+
+fn thumbnail_buffer(image: DynamicImage) -> SharedPixelBuffer<Rgba8Pixel> {
+    let rgba = image.into_rgba8();
+    SharedPixelBuffer::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height())
+}
+
+fn upload_preview(
+    original: &mut File,
+    name: &str,
+    image: &image::RgbImage,
+    profile: Option<&[u8]>,
+    size: u64,
+) -> Option<Value> {
     let mut jpeg = Vec::new();
     for quality in [76, 60] {
         jpeg.clear();
         let mut encoder = JpegEncoder::new_with_quality(&mut jpeg, quality);
-        if let Some(profile) = &profile {
-            encoder.set_icc_profile(profile.clone()).ok()?;
+        if let Some(profile) = profile {
+            encoder.set_icc_profile(profile.to_vec()).ok()?;
         }
-        encoder.encode_image(&small).ok()?;
+        encoder.encode_image(image).ok()?;
         if jpeg.len() <= MAX_PREVIEW_BYTES {
             let mut sha = Sha256::new();
             original.rewind().ok()?;
-            io::copy(&mut original, &mut sha).ok()?;
+            io::copy(original, &mut sha).ok()?;
             return Some(json!({
-                "name": source.name,
+                "name": name,
                 "data": STANDARD.encode(jpeg),
                 "original": {"sha":format!("{:x}", sha.finalize()),"bytes":size},
             }));

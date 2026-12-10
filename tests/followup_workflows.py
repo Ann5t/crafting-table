@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import sqlite3
 import tempfile
+from threading import Event
 import time
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from native_e2e import CENTER_BIN, WORKER_BIN, ModelFixture, api, until
@@ -21,12 +23,20 @@ class EvidenceFixture(ModelFixture):
                    "转载说从周五开始，这款会有五百元减免。"),
     }
     saw_previous_update = False
+    search_started = Event()
+    allow_search = None
 
     def do_POST(self):
         assert self.headers.get("Authorization") == "Bearer local-fixture-only"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         mode = type(self).mode
         if self.path == "/v1/tools/search":
+            type(self).search_started.set()
+            if self.allow_search is not None:
+                assert self.allow_search.wait(10), "fixture did not release held search"
+            if mode == "search_error":
+                self.json_response(503, {"error": "search temporarily unavailable"})
+                return
             item = self.evidence.get(mode, ("https://qa-notice.example.org/old", "旧资料", "目前暂无已确认的新活动。", ""))
             self.json_response(200, {"results": [{"url": item[0], "title": item[1], "content": item[2]}]})
             return
@@ -82,26 +92,77 @@ def main():
                       model_handler=EvidenceFixture) as (url, owner, data, _):
             convo = str(uuid4())
             origin = send(url, owner, convo, "北门店这款标准版优惠券要等公布资格，我先等公告再决定。", create=True)
-            _, pending = run_due(data, origin, 0)
-            assert pending == ("followup", "done"), pending
+            path = f"/api/assistant/followups/{convo}"
+
+            def check():
+                return next((item for item in api(url, "/api/state", owner)["assistant_followups"]
+                             if item["conversation"] == convo), None)
+
+            def manual(token):
+                return api(url, path, owner, {"check_now": True, "check_id": token})["id"]
+
+            initial = until(lambda: check() if check() and check()["status"] == "scheduled" else None)
+            assert initial["next_check"] > time.time() and initial["last_check"] is None
+            api(url, path, owner, {"paused": True})
+            assert check()["status"] == "paused" and check()["check_id"] is None
+            try:
+                manual(initial["check_id"])
+            except HTTPError as error:
+                assert error.code == 409
+            else:
+                raise AssertionError("manual check ignored a pause")
+            api(url, path, owner, {"paused": False})
+            assert check()["status"] == "scheduled" and check()["check_id"] != initial["check_id"]
+
+            EvidenceFixture.allow_search = Event()
+            token = check()["check_id"]
+            first = manual(token)
+            try:
+                assert EvidenceFixture.search_started.wait(8)
+                running = check()
+                assert running["status"] == "checking" and running["check_id"] is None, running
+                assert manual(token) == first
+            finally:
+                EvidenceFixture.allow_search.set()
+                EvidenceFixture.allow_search = None
+            pending = until(lambda: check() if check()["last_result"] == "no_change" else None)
+            assert pending["status"] == "scheduled" and pending["last_check"] and pending["next_check"] > time.time()
+            assert manual(token) == first and check()["check_id"] == pending["check_id"]
             assert api(url, "/api/state", owner)["dot"]["unread"] is None
+
+            EvidenceFixture.mode = "search_error"
+            failed = manual(pending["check_id"])
+            errored = until(lambda: check() if check()["status"] == "failed" else None)
+            assert errored["check_id"] == f"retry:{failed}" and errored["last_check"]
+            assert "公开搜索暂不可用" in errored["detail"] and errored["last_result"] == "failed"
+            assert api(url, "/api/state", owner)["dot"]["unread"] is None
+
             EvidenceFixture.mode = "valid"
-            found, delivered = run_due(data, origin, 1)
-            assert delivered == ("dot", "done"), delivered
+            found = manual(errored["check_id"])
+            assert manual(errored["check_id"]) == found
+            completed = until(lambda: check() if check()["status"] == "complete" else None)
+            assert completed["last_result"] == "progress" and completed["last_check"]
+            assert completed["next_check"] is None and completed["check_id"] is None
+            assert manual(errored["check_id"]) == found
             state = api(url, "/api/state", owner)
             assert state["dot"]["unread_conversation"] == convo and state["dot"]["unread"] == found
+            progress = next(job for job in state["jobs"] if job["id"] == found)
+            assert progress["conversation"] == convo and "减 500 元" in progress["message"]
+            assert progress["references"][0]["url"] == EvidenceFixture.evidence["valid"][0]
             EvidenceFixture.mode = "mirror"
             second = send(url, owner, convo, "标准版优惠资格什么时候截止？我等有准信再决定。")
-            _, duplicate = run_due(data, second, 0)
-            assert duplicate == ("followup", "done")
+            assert second != origin
+            manual(check()["check_id"])
+            duplicate = until(lambda: check() if check()["last_result"] == "no_change" else None)
+            assert duplicate["next_check"] > time.time()
             assert EvidenceFixture.saw_previous_update
             assert api(url, "/api/state", owner)["dot"]["unread"] == found
             send(url, owner, convo, "我已经买了，不用再查优惠。")
             assert not query(data, "SELECT id FROM jobs WHERE conversation=? AND kind='followup' "
                                    "AND status IN ('queued','running')", (convo,))
             assert query(data, "SELECT count(*) FROM dot_updates") == [(1,)]
-            print("PASS QA center and worker: ordinary chat, quiet and durable recheck, cited progress in original chat, "
-                  "same-fact mirror ignored, and natural close")
+            print("PASS follow-up scheduled, pause/resume, immediate check with idempotent taps, waiting without a message, "
+                  "visible search failure, retry, exact cited update in original chat and duplicate suppression")
 
 
 if __name__ == "__main__":

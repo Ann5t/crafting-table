@@ -169,10 +169,13 @@ pub fn chat(
                 if provider == "minimax" {
                     request["reasoning_split"] = Value::Bool(true);
                 }
-                let response = api.completion(&mut request, &mut receipt, reply).ok()?;
+                let response = api
+                    .completion(&mut request, &mut receipt, reply)
+                    .map_err(|failure| failure.code)?;
                 response["choices"][0]["message"]["content"]
                     .as_str()
                     .map(str::to_owned)
+                    .ok_or("provider")
             },
         );
         return Ok(json!({"followup":review}));

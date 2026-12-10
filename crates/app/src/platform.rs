@@ -140,6 +140,16 @@ pub trait Platform: Send + Sync + 'static {
         Err("此设备无法打开系统相机。".to_owned())
     }
 
+    /// Whether the platform has an image-only picker.
+    fn supports_photo_picker(&self) -> bool {
+        false
+    }
+
+    /// Choose up to `maximum` photos. Cancellation returns an empty list.
+    fn pick_photos(&self, _maximum: usize) -> Result<Vec<InputFile>, String> {
+        Err("此设备无法打开系统图库。".to_owned())
+    }
+
     /// Connect a platform-specific file drop source to the application's event loop.
     fn set_file_drop_handler(&self, _handler: FileDropHandler) {}
 

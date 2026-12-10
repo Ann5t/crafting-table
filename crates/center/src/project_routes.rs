@@ -139,7 +139,14 @@ async fn version_preview(
         .run(move |store, db| project_history::version(store, db, &project, &id, revision))
         .await?;
     if !previews::is_pdf(&artifact) {
-        return Err(Problem::missing("该版本没有 PDF 预览。可下载原件查看。"));
+        let image = artifact.name.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["png", "jpg", "jpeg", "webp", "gif"]
+                .iter()
+                .any(|format| ext.eq_ignore_ascii_case(format))
+        });
+        if !image || page != 1 {
+            return Err(Problem::missing("该版本没有此预览。可下载原件查看。"));
+        }
     }
     render_preview(artifact, page, query.thumbnail, permit).await
 }

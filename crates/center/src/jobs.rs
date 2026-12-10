@@ -355,6 +355,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         section("models", &models)?,
         section("default", &default)?,
         section("model_efforts", &model_efforts)?,
+        section("model_presets", &model_settings::presets(&tx)?)?,
         section("projects", &projects)?,
         section("materials", &materials)?,
         section("devices", &device_state)?,
@@ -378,12 +379,14 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "workspace_tools",
                 "material_history",
                 "material_preview",
+                "material_image_preview",
                 "progressive_pdf_preview",
                 "chat_material_saves",
                 "project_timeline",
                 "project_delete",
                 "dot_sources",
                 "conversation_followup",
+                "followup_controls",
                 "device_recovery",
                 "device_capabilities",
                 "windows_executor_pairing",
@@ -394,6 +397,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "conversation_move",
                 "model_connections",
                 "auto_model_default",
+                "model_presets",
                 "model_catalog",
                 COMPATIBLE_API,
                 ANTHROPIC_MESSAGES,
@@ -545,7 +549,9 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
             ));
         }
         let preference = optional_text(&body, "model", 120)?;
-        let model = if preference.is_empty() {
+        let model = if provider == "codex" && body["model_auto"] == true {
+            ""
+        } else if preference.is_empty() {
             configuration
                 .models
                 .get(provider)

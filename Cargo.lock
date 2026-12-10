@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-app"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "base64 0.22.1",
  "bzip2",
@@ -1203,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-center"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-mobile-platform"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "crafting-table-app",
  "jni 0.22.4",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "crafting-table-worker"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

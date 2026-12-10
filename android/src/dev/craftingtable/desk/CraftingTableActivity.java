@@ -19,6 +19,7 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.DragAndDropPermissions;
 import android.view.DragEvent;
+import android.view.View;
 import android.webkit.MimeTypeMap;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -26,6 +27,7 @@ import android.window.OnBackInvokedDispatcher;
 import java.io.File;
 import java.io.IOException;
 import java.security.GeneralSecurityException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -40,6 +42,8 @@ public final class CraftingTableActivity extends NativeActivity {
     private static final int CREATE_DOCUMENT = 2;
     private static final int NOTIFICATION_PERMISSION = 3;
     private static final int CAPTURE_PHOTO = 4;
+    private static final int PICK_PHOTOS = 5;
+    private static final int MAX_PENDING_SHARES = 12;
     private static final int CAPTURE_GRANT =
             Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
 
@@ -57,7 +61,7 @@ public final class CraftingTableActivity extends NativeActivity {
     private long nextDropTicket = 1;
     private boolean openingDrop;
     private boolean openingShare;
-    private Intent pendingShare;
+    private final ArrayDeque<Intent> pendingShares = new ArrayDeque<>();
     private boolean previewHandlesBack;
     private Runnable unregisterPreviewBack;
 
@@ -75,15 +79,20 @@ public final class CraftingTableActivity extends NativeActivity {
         if (state == null) {
             handleShareIntent(getIntent());
         }
-        getWindow().getDecorView().setOnDragListener((view, event) -> {
+        View decor = getWindow().getDecorView();
+        decor.setOnDragListener((view, event) -> {
             switch (event.getAction()) {
                 case DragEvent.ACTION_DRAG_STARTED:
-                    return event.getClipDescription() != null && importLimit > 0 && !openingDrop;
+                    transferStatus("drag-start", event.getClipDescription() == null ? 0 : 1);
+                    return importLimit > 0 && !openingDrop;
                 case DragEvent.ACTION_DRAG_ENTERED:
                     documentDragChanged(true);
                     return true;
                 case DragEvent.ACTION_DRAG_EXITED:
+                    documentDragChanged(false);
+                    return true;
                 case DragEvent.ACTION_DRAG_ENDED:
+                    transferStatus("drag-end", event.getResult() ? 1 : 0);
                     documentDragChanged(false);
                     return true;
                 case DragEvent.ACTION_DROP:
@@ -194,32 +203,16 @@ public final class CraftingTableActivity extends NativeActivity {
     public void setDocumentImportLimit(int maximum) {
         runOnUiThread(() -> {
             importLimit = maximum;
-            Intent share = pendingShare;
-            pendingShare = null;
-            handleShareIntent(share);
+            receivePendingShares();
         });
     }
 
-    @SuppressWarnings("deprecation")
-    private static List<Uri> sharedUris(Intent intent, int maximum) {
+    private static List<Uri> intentDocumentUris(Intent intent, int maximum) {
         List<Uri> uris = new ArrayList<>();
-        if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
-            ArrayList<Uri> streams = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            if (streams != null) {
-                if (streams.size() > maximum) {
-                    throw new IllegalArgumentException("一次最多添加 " + maximum + " 个文件。");
-                }
-                for (Uri uri : streams) {
-                    addDocumentUri(uris, uri);
-                }
-            }
-        } else {
-            Uri stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (stream != null) {
-                addDocumentUri(uris, stream);
-            }
-        }
-        return uris.isEmpty() ? documentUris(intent.getClipData(), intent.getData(), maximum) : uris;
+        collectStreams(uris, intent, maximum);
+        collectClip(uris, intent.getClipData(), maximum, 1);
+        addDocumentUri(uris, intent.getData(), maximum);
+        return requireDocuments(uris);
     }
 
     private void handleShareIntent(Intent intent) {
@@ -227,58 +220,75 @@ public final class CraftingTableActivity extends NativeActivity {
                 || Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction()))) {
             return;
         }
-        // The activity can be launched before the Rust window has registered its listener.
-        if (importLimit == 0) {
-            pendingShare = intent;
-            return;
-        }
-        if (openingShare) {
+        if (pendingShares.size() >= MAX_PENDING_SHARES) {
             sharedDocumentsResult(null, null, "请先完成当前的文件导入。");
             return;
         }
-        List<Uri> uris;
-        try {
-            uris = sharedUris(intent, importLimit);
-            for (Uri uri : uris) {
-                if (checkUriPermission(uri, Process.myPid(), Process.myUid(),
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
-                    sharedDocumentsResult(null, null, "没有获得所分享文件的读取权限。");
-                    return;
-                }
-            }
-        } catch (IllegalArgumentException error) {
-            sharedDocumentsResult(null, null, error.getMessage());
-            return;
-        } catch (RuntimeException error) {
-            sharedDocumentsResult(null, null, "无法识别所分享的文件。");
-            return;
-        }
-        openingShare = true;
-        documents.execute(() -> {
+        // A host can deliver many single-file intents in succession, even while this window starts.
+        pendingShares.addLast(intent);
+        receivePendingShares();
+    }
+
+    private void receivePendingShares() {
+        while (importLimit > 0 && !openingShare && !pendingShares.isEmpty()) {
+            Intent intent = pendingShares.removeFirst();
+            List<Uri> uris;
             try {
-                openDocuments(uris, false, "无法读取所分享的文件。", CraftingTableActivity::sharedDocumentsResult);
-            } finally {
-                runOnUiThread(() -> openingShare = false);
+                uris = intentDocumentUris(intent, importLimit);
+                transferStatus("share", uris.size());
+                for (Uri uri : uris) {
+                    if (checkUriPermission(uri, Process.myPid(), Process.myUid(),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
+                        throw new SecurityException();
+                    }
+                }
+            } catch (IllegalArgumentException error) {
+                sharedDocumentsResult(null, null, error.getMessage());
+                continue;
+            } catch (SecurityException error) {
+                sharedDocumentsResult(null, null, "没有获得所分享文件的读取权限。");
+                continue;
+            } catch (RuntimeException error) {
+                sharedDocumentsResult(null, null, "无法识别所分享的文件。");
+                continue;
             }
-        });
+            openingShare = true;
+            documents.execute(() -> {
+                try {
+                    openDocuments(uris, false, "无法读取所分享的文件。", CraftingTableActivity::sharedDocumentsResult);
+                } finally {
+                    runOnUiThread(() -> {
+                        openingShare = false;
+                        receivePendingShares();
+                    });
+                }
+            });
+        }
     }
 
     private boolean dropDocument(DragEvent event) {
         if (openingDrop || importLimit < 1) {
             return false;
         }
+        ClipData clip = event.getClipData();
+        transferStatus("drop", clip == null ? 0 : clip.getItemCount());
         long ticket = nextDropTicket++;
         documentDropStarted(ticket);
-        List<Uri> uris;
+        List<Uri> uris = new ArrayList<>();
         DragAndDropPermissions permission;
         try {
-            uris = documentUris(event.getClipData(), null, importLimit);
+            collectClip(uris, clip, importLimit, 1);
+            requireDocuments(uris);
             permission = requestDragAndDropPermissions(event);
+            transferStatus("drop-documents", uris.size());
         } catch (IllegalArgumentException error) {
             documentDropResult(ticket, null, null, error.getMessage());
             return true;
         } catch (SecurityException error) {
             documentDropResult(ticket, null, null, "无法获得拖入文件的读取权限。");
+            return true;
+        } catch (RuntimeException error) {
+            documentDropResult(ticket, null, null, "无法识别拖入的文件。");
             return true;
         }
         openingDrop = true;
@@ -298,33 +308,63 @@ public final class CraftingTableActivity extends NativeActivity {
         return true;
     }
 
-    private static List<Uri> documentUris(ClipData clip, Uri data, int maximum) {
-        List<Uri> uris = new ArrayList<>();
-        int count = clip == null ? 0 : clip.getItemCount();
-        if (count > maximum) {
-            throw new IllegalArgumentException("一次最多添加 " + maximum + " 个文件。");
+    private void transferStatus(String step, int count) {
+        if ("dev.craftingtable.desk.qa".equals(getPackageName())) {
+            Log.i("CTFileTransfer", step + " " + count);
         }
-        for (int index = 0; index < count; index++) {
+    }
+
+    private static void collectClip(List<Uri> uris, ClipData clip, int maximum, int nesting) {
+        if (clip == null) {
+            return;
+        }
+        for (int index = 0; index < clip.getItemCount(); index++) {
             ClipData.Item item = clip.getItemAt(index);
-            Uri uri = item.getUri();
-            if (uri == null && item.getIntent() != null) {
-                uri = item.getIntent().getData();
+            addDocumentUri(uris, item.getUri(), maximum);
+            Intent intent = item.getIntent();
+            if (intent != null) {
+                addDocumentUri(uris, intent.getData(), maximum);
+                collectStreams(uris, intent, maximum);
+                if (nesting > 0) {
+                    collectClip(uris, intent.getClipData(), maximum, nesting - 1);
+                }
             }
-            addDocumentUri(uris, uri);
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void collectStreams(List<Uri> uris, Intent intent, int maximum) {
+        Bundle extras = intent.getExtras();
+        Object stream = extras == null ? null : extras.get(Intent.EXTRA_STREAM);
+        if (stream instanceof Uri) {
+            addDocumentUri(uris, (Uri) stream, maximum);
+        } else if (stream instanceof ArrayList<?>) {
+            for (Object value : (ArrayList<?>) stream) {
+                if (value instanceof Uri) {
+                    addDocumentUri(uris, (Uri) value, maximum);
+                }
+            }
+        }
+    }
+
+    private static List<Uri> requireDocuments(List<Uri> uris) {
         if (uris.isEmpty()) {
-            addDocumentUri(uris, data);
+            throw new IllegalArgumentException("没有收到可读取的文件。请尝试系统文件选择器或分享。");
         }
         return uris;
     }
 
-    private static void addDocumentUri(List<Uri> uris, Uri uri) {
+    private static void addDocumentUri(List<Uri> uris, Uri uri, int maximum) {
         if (uri == null || !"content".equals(uri.getScheme()) || uri.getAuthority() == null) {
-            throw new IllegalArgumentException("没有收到可读取的文件。请尝试系统文件选择器。");
+            return;
         }
-        if (!uris.contains(uri)) {
-            uris.add(uri);
+        if (uris.contains(uri)) {
+            return;
         }
+        if (uris.size() >= maximum) {
+            throw new IllegalArgumentException("一次最多添加 " + maximum + " 个文件。");
+        }
+        uris.add(uri);
     }
 
     public String cachePath() {
@@ -395,31 +435,53 @@ public final class CraftingTableActivity extends NativeActivity {
     }
 
     public void requestDocument(long ticket, String outputName, int maximum) {
-        runOnUiThread(() -> launchPicker(ticket, outputName, maximum));
+        runOnUiThread(() -> launchPicker(ticket, outputName, maximum, false));
     }
 
-    private void launchPicker(long ticket, String outputName, int maximum) {
+    public void requestPhotos(long ticket, int maximum) {
+        runOnUiThread(() -> launchPicker(ticket, null, maximum, true));
+    }
+
+    private void launchPicker(long ticket, String outputName, int maximum, boolean photos) {
         if (isFinishing() || isDestroyed() || pickerTicket != 0) {
-            documentResult(ticket, null, null, "文件选择器暂不可用。");
+            documentResult(ticket, null, null, photos ? "图库暂不可用。" : "文件选择器暂不可用。");
             return;
         }
         boolean writing = outputName != null;
+        pickerTicket = ticket;
+        pickerRequest = photos ? PICK_PHOTOS : writing ? CREATE_DOCUMENT : OPEN_DOCUMENT;
+        pickerLimit = maximum;
+        if (photos && Build.VERSION.SDK_INT >= 33 && launchSystemPhotoPicker(maximum)) {
+            return;
+        }
+
         Intent intent = new Intent(writing ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         if (writing) {
             intent.setType(mimeType(outputName));
             intent.putExtra(Intent.EXTRA_TITLE, outputName);
         } else {
-            intent.setType("*/*");
+            intent.setType(photos ? "image/*" : "*/*");
             intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, maximum > 1);
         }
-        pickerTicket = ticket;
-        pickerRequest = writing ? CREATE_DOCUMENT : OPEN_DOCUMENT;
-        pickerLimit = maximum;
         try {
             startActivityForResult(intent, pickerRequest);
         } catch (ActivityNotFoundException | SecurityException error) {
-            finishPicker(ticket, "无法打开系统文件选择器。");
+            finishPicker(ticket, photos ? "无法打开系统图片选择器。" : "无法打开系统文件选择器。");
+        }
+    }
+
+    @TargetApi(33)
+    private boolean launchSystemPhotoPicker(int maximum) {
+        Intent intent = new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*");
+        if (maximum > 1) {
+            intent.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maximum);
+        }
+        try {
+            startActivityForResult(intent, PICK_PHOTOS);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException error) {
+            return false;
         }
     }
 
@@ -441,13 +503,17 @@ public final class CraftingTableActivity extends NativeActivity {
         }
         List<Uri> uris;
         try {
-            uris = documentUris(data.getClipData(), data.getData(), pickerLimit);
+            uris = intentDocumentUris(data, pickerLimit);
         } catch (IllegalArgumentException error) {
             finishPicker(ticket, error.getMessage());
             return;
+        } catch (RuntimeException error) {
+            finishPicker(ticket, "无法识别系统文件选择器的结果。");
+            return;
         }
         boolean writing = requestCode == CREATE_DOCUMENT;
-        String failure = writing ? "无法写入所选位置。" : "无法读取所选文件。";
+        String failure = requestCode == PICK_PHOTOS ? "无法读取所选照片。"
+                : writing ? "无法写入所选位置。" : "无法读取所选文件。";
         documents.execute(() -> openDocuments(uris, writing, failure,
                 (descriptors, names, error) -> publishPicker(ticket, descriptors, names, error)));
     }
@@ -515,6 +581,7 @@ public final class CraftingTableActivity extends NativeActivity {
         if (pickerTicket != 0) {
             finishPicker(pickerTicket, null);
         }
+        pendingShares.clear();
         discardCapture();
         documents.shutdown();
         super.onDestroy();

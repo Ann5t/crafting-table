@@ -101,7 +101,20 @@ def verify_material_previews(url, owner, project, pdf, first, second):
     assert abs(w1 * h2 - w2 * h1) <= max(w2, h2)
     assert api(url, original, owner, raw=True) == pdf
     assert api(url, f"{materials}/{pdf_id}/versions/2", owner, raw=True) == swapped
-    assert {"material_preview", "progressive_pdf_preview"} <= set(api(url, "/api/state", owner)["features"])
+    image_id = str(uuid4())
+    image_version = f"{materials}/{image_id}/versions/1"
+    save(image_id, "预览样本.PNG", first)
+    image_preview = preview(url, image_version + "/preview/1?thumbnail=true", owner, 320, 1)
+    assert len(image_preview) < len(first)
+    assert api(url, image_version, owner, raw=True) == first
+    try:
+        preview(url, image_version + "/preview/2?thumbnail=true", owner, 320, 1)
+    except HTTPError as error:
+        assert error.code == 404
+    else:
+        raise AssertionError("a single image was treated as a multipage document")
+    features = set(api(url, "/api/state", owner)["features"])
+    assert {"material_preview", "material_image_preview", "progressive_pdf_preview"} <= features
 
     def word(text):
         document = io.BytesIO()

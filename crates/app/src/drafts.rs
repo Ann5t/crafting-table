@@ -40,6 +40,7 @@ pub(crate) struct ComposerDraft {
     pub workspace_id: Option<String>,
     pub provider: i32,
     pub model: String,
+    pub automatic_model: bool,
     pub effort: String,
     pub manage_files: bool,
     pub pending: Option<Submission>,
@@ -53,6 +54,7 @@ impl ComposerDraft {
             && self.workspace_id.is_none()
             && self.provider == 0
             && self.model.is_empty()
+            && !self.automatic_model
             && self.effort.is_empty()
             && !self.manage_files
             && self.pending.is_none()

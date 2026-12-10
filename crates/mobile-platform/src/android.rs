@@ -258,6 +258,30 @@ impl Platform for AndroidPlatform {
         self.request_document(None, maximum).map(input_files)
     }
 
+    fn supports_photo_picker(&self) -> bool {
+        // ACTION_OPEN_DOCUMENT is available on the minimum supported Android version.
+        true
+    }
+
+    fn pick_photos(&self, maximum: usize) -> Result<Vec<InputFile>, String> {
+        if maximum == 0 {
+            return Ok(Vec::new());
+        }
+        let maximum = maximum.min(MAX_IMPORTED_FILES) as jint;
+        self.await_documents(|ticket| {
+            self.call("无法打开系统图库。", |env| {
+                env.call_method(
+                    &self.activity,
+                    jni_str!("requestPhotos"),
+                    jni_sig!((long, int) -> void),
+                    &[JValue::Long(ticket), JValue::Int(maximum)],
+                )?
+                .v()
+            })
+        })
+        .map(input_files)
+    }
+
     fn supports_camera(&self) -> bool {
         self.call("无法查询系统相机。", |env| {
             env.call_method(

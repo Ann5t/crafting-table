@@ -1,4 +1,11 @@
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS model_presets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, hash TEXT NOT NULL, seen REAL DEFAULT 0, caps TEXT DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS executor_names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS executor_capability_reports (
@@ -34,6 +41,8 @@ CREATE TABLE IF NOT EXISTS job_extra_attachments (
 CREATE TABLE IF NOT EXISTS conversation_archives (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS conversation_projects (id TEXT PRIMARY KEY, project TEXT);
 CREATE TABLE IF NOT EXISTS assistant_pauses (conversation TEXT PRIMARY KEY, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS assistant_manual_checks (request TEXT PRIMARY KEY, job TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS assistant_manual_job ON assistant_manual_checks(job);
 CREATE TABLE IF NOT EXISTS retired_codex_sessions (session TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL, ai_write INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS materials (
@@ -74,4 +83,5 @@ CREATE TABLE IF NOT EXISTS dot_updates (
 );
 INSERT OR IGNORE INTO settings VALUES ('models','{"deepseek":"deepseek-flash","minimax":"MiniMax-M4","codex":""}');
 INSERT OR IGNORE INTO settings VALUES ('default','');
+INSERT OR IGNORE INTO settings VALUES ('default_model_preset','');
 INSERT OR IGNORE INTO settings VALUES ('model_efforts','{}');

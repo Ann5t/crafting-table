@@ -1,4 +1,4 @@
-use crate::{Action, MainWindow, MediaKind, TimelineItem, worker::Command};
+use crate::{Action, MAX_IMPORTED_FILES, MainWindow, MediaKind, TimelineItem, worker::Command};
 use slint::{Image, Model, SharedString};
 
 #[derive(Clone)]
@@ -59,6 +59,18 @@ pub(crate) struct Gallery {
 
 fn extension(name: &str) -> &str {
     name.rsplit_once('.').map_or("", |(_, ext)| ext)
+}
+
+pub(crate) fn file_format(name: &str) -> SharedString {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("");
+    if ext.len() <= 8 && ext.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        ext.to_ascii_uppercase().into()
+    } else {
+        SharedString::default()
+    }
 }
 
 fn office(ext: &str) -> bool {
@@ -271,22 +283,51 @@ impl Gallery {
     }
 }
 
-pub(crate) fn next_thumbnail(ui: &MainWindow) -> Option<(MediaItem, Command)> {
+pub(crate) enum ThumbnailTarget {
+    Chat(MediaItem),
+    Output { job: SharedString, id: SharedString },
+}
+
+pub(crate) fn next_thumbnail(
+    ui: &MainWindow,
+    supports_output: impl Fn(&str) -> bool,
+    output_version: impl Fn(&str, i32) -> Option<Vec<String>>,
+) -> Option<(ThumbnailTarget, Command)> {
+    let renderable = |kind| matches!(kind, MediaKind::Image | MediaKind::Pdf);
     let model = ui.get_turns();
     for (index, mut row) in (0..model.row_count())
         .rev()
         .filter_map(|index| model.row_data(index).map(|row| (index, row)))
         .filter(|(_, row)| {
-            matches!(row.media, MediaKind::Image | MediaKind::Pdf) || row.page_files.row_count() > 0
+            renderable(row.media)
+                || row
+                    .extra_attachments
+                    .iter()
+                    .any(|file| renderable(file.kind))
+                || row.page_files.row_count() > 0
+                || row.outputs.iter().any(|file| supports_output(&file.format))
         })
         .take(8)
     {
-        if matches!(row.media, MediaKind::Image | MediaKind::Pdf) && !row.thumbnail_requested {
+        if renderable(row.media) && !row.thumbnail_requested {
             row.thumbnail_requested = true;
             let item = MediaItem::from(&row);
             model.set_row_data(index, row);
             let command = item.preview(1, true, true);
-            return Some((item, command));
+            return Some((ThumbnailTarget::Chat(item), command));
+        }
+        if let Some((index, mut file)) = row
+            .extra_attachments
+            .iter()
+            .take(MAX_IMPORTED_FILES)
+            .enumerate()
+            .find(|(_, file)| renderable(file.kind) && !file.thumbnail_requested)
+        {
+            file.thumbnail_requested = true;
+            let item = MediaItem::extra(file.clone());
+            row.extra_attachments.set_row_data(index, file);
+            let command = item.preview(1, true, true);
+            return Some((ThumbnailTarget::Chat(item), command));
         }
         if let Some((index, mut file)) = row
             .page_files
@@ -299,14 +340,61 @@ pub(crate) fn next_thumbnail(ui: &MainWindow) -> Option<(MediaItem, Command)> {
             let item = MediaItem::result(&row, index, file.name.clone());
             row.page_files.set_row_data(index, file);
             let command = item.preview(item.page, true, true);
-            return Some((item, command));
+            return Some((ThumbnailTarget::Chat(item), command));
+        }
+        if let Some((index, mut output, path)) = row
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| supports_output(&output.format))
+            .take(6)
+            .filter(|(_, output)| !output.thumbnail_requested)
+            .find_map(|(index, output)| {
+                output_version(&row.id, index as i32).map(|path| (index, output, path))
+            })
+        {
+            let target = ThumbnailTarget::Output {
+                job: row.id,
+                id: output.id.clone(),
+            };
+            output.thumbnail_requested = true;
+            row.outputs.set_row_data(index, output);
+            return Some((
+                target,
+                Command::PdfPreview {
+                    path,
+                    page: 1,
+                    thumbnail: true,
+                },
+            ));
         }
     }
     None
 }
 
-pub(crate) fn show_thumbnail(ui: &MainWindow, item: &MediaItem, image: Image, pages: Option<u16>) {
+pub(crate) fn show_thumbnail(
+    ui: &MainWindow,
+    target: &ThumbnailTarget,
+    image: Image,
+    pages: Option<u16>,
+) {
     let model = ui.get_turns();
+    let item = match target {
+        ThumbnailTarget::Chat(item) => item,
+        ThumbnailTarget::Output { job, id } => {
+            if let Some(row) = model.iter().find(|row| row.id == *job)
+                && let Some((index, mut file)) = row
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, file)| file.id == *id)
+            {
+                file.thumbnail = image;
+                row.outputs.set_row_data(index, file);
+            }
+            return;
+        }
+    };
     if let Some((index, mut row)) = model.iter().enumerate().find(|(_, row)| row.id == item.id) {
         if item.kind == MediaKind::Pages {
             let index = usize::from(item.page - 1);
@@ -323,5 +411,106 @@ pub(crate) fn show_thumbnail(ui: &MainWindow, item: &MediaItem, image: Image, pa
             }
             model.set_row_data(index, row);
         }
+    } else {
+        for row in model.iter() {
+            if let Some((index, mut file)) = row
+                .extra_attachments
+                .iter()
+                .enumerate()
+                .find(|(_, file)| file.id == item.id)
+            {
+                file.thumbnail = image;
+                row.extra_attachments.set_row_data(index, file);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use slint::platform::{
+        Platform, WindowAdapter,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    };
+
+    use super::*;
+    use crate::{ExtraChatFile, OutputFileItem, view::rows};
+
+    struct TestPlatform;
+
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    #[test]
+    fn thumbnail_window_counts_renderable_turns_and_reaches_the_last_attachment() {
+        slint::platform::set_platform(Box::new(TestPlatform)).unwrap();
+        let ui = MainWindow::new().unwrap();
+        let mut extras = vec![
+            ExtraChatFile {
+                kind: MediaKind::File,
+                ..Default::default()
+            };
+            MAX_IMPORTED_FILES - 1
+        ];
+        extras.push(ExtraChatFile {
+            id: "last-image".into(),
+            kind: MediaKind::Image,
+            ..Default::default()
+        });
+        let files = rows(extras);
+        let outputs = rows(
+            (0..7)
+                .map(|index| OutputFileItem {
+                    id: index.to_string().into(),
+                    format: if index == 6 { "PDF" } else { "ZIP" }.into(),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let mut turns = vec![TimelineItem {
+            id: "with-media".into(),
+            extra_attachments: files.clone(),
+            outputs: outputs.clone(),
+            ..Default::default()
+        }];
+        turns.extend((0..9).map(|_| TimelineItem {
+            extra_attachments: rows(vec![ExtraChatFile {
+                kind: MediaKind::File,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }));
+        ui.set_turns(rows(turns));
+        let pdf = |format: &str| format == "PDF";
+        let version = |job: &str, index: i32| {
+            assert_eq!((job, index), ("with-media", 6));
+            Some(vec!["fixture-version".into()])
+        };
+
+        let (_, first) = next_thumbnail(&ui, pdf, version).unwrap();
+        assert!(
+            matches!(first, Command::Preview { job, thumbnail: true, .. } if job == "last-image")
+        );
+        assert!(
+            files
+                .row_data(MAX_IMPORTED_FILES - 1)
+                .unwrap()
+                .thumbnail_requested
+        );
+
+        let (target, second) = next_thumbnail(&ui, pdf, version).unwrap();
+        assert!(
+            matches!(second, Command::PdfPreview { path, page: 1, thumbnail: true } if path == ["fixture-version"])
+        );
+        let pixel = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(1, 1);
+        show_thumbnail(&ui, &target, Image::from_rgba8(pixel), Some(2));
+        assert_eq!(outputs.row_data(6).unwrap().thumbnail.size().width, 1);
+        assert!(next_thumbnail(&ui, pdf, version).is_none());
     }
 }

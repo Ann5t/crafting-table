@@ -21,7 +21,7 @@ const DAILY_LIMIT: u32 = 8;
 
 pub(crate) fn cancel(db: &Connection, conversation: &str) -> Result<()> {
     db.execute(
-        "UPDATE jobs SET status='error',prompt='' WHERE conversation=?1 AND kind='followup'
+        "UPDATE jobs SET status='stopped',prompt='' WHERE conversation=?1 AND kind='followup'
          AND status IN ('queued','running')",
         [conversation],
     )?;
@@ -35,37 +35,106 @@ pub(crate) struct Check {
     project: Option<String>,
     status: &'static str,
     next_check: Option<f64>,
+    last_check: Option<f64>,
+    last_result: Option<&'static str>,
+    detail: Option<&'static str>,
+    check_id: Option<String>,
+}
+
+fn failure_detail(code: &str) -> &'static str {
+    match code {
+        "search" => "公开搜索暂不可用。请核对中枢网络和模型连接的搜索权限。",
+        "credential" | "authentication" | "authorization" => {
+            "提交给模型时授权未通过。请检查中枢的模型连接后重试。"
+        }
+        "billing" | "quota" | "rate_limit" => "模型服务暂时限额。额度恢复后可立即复查。",
+        "network" => "未连上模型服务。请检查中枢网络或代理后重试。",
+        "interrupted" => "上次复查中断。中枢上线后可重试。",
+        "evidence" => "未取得支持该进展的出处。可重新复查。",
+        _ => "模型没有完成这次复查。请检查模型连接后重试。",
+    }
 }
 
 pub(crate) fn checks(db: &Connection, clock: f64, online_for: f64) -> Result<Vec<Check>> {
+    let online: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE id='center' AND seen>?1)",
+        [clock - online_for],
+        |row| row.get(0),
+    )?;
     select(
         db,
-        "WITH visible AS (
-             SELECT j.conversation,j.created,substr(source.prompt,1,120) AS title,
-                    source.project,j.status,j.not_before,j.touched
+        "WITH recent AS (
+             SELECT j.id,j.conversation,j.created,substr(source.prompt,1,120) AS title,
+                source.project,j.status,j.not_before,j.touched,j.kind,j.message,j.failure_code
              FROM jobs j JOIN jobs source ON source.id=j.followup_from
-             WHERE j.kind='followup' AND j.status IN ('queued','running') AND source.created>?1
+             WHERE j.kind IN ('followup','dot') AND j.status IN ('queued','running','done','error')
+               AND (j.status<>'error' OR j.touched IS NOT NULL) AND source.created>?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM jobs n WHERE n.kind='chat' AND n.conversation=j.conversation
+                   AND (n.created,n.id)>(source.created,source.id))
+         ), ranked AS (
+             SELECT *,row_number() OVER (PARTITION BY conversation
+                 ORDER BY (status IN ('queued','running')) DESC,coalesce(touched,created) DESC,id DESC) AS priority
+             FROM recent
+         ), completed AS (
+             SELECT *,row_number() OVER (PARTITION BY conversation ORDER BY touched DESC,id DESC) AS priority
+             FROM recent WHERE status IN ('done','error') AND touched IS NOT NULL
+         ), visible AS (
+             SELECT id,conversation,title,project,status,not_before,touched,created FROM ranked WHERE priority=1
              UNION ALL
-             SELECT p.conversation,p.created,substr(source.prompt,1,120),source.project,'paused',NULL,NULL
+             SELECT '',p.conversation,substr(source.prompt,1,120),source.project,'paused',NULL,NULL,p.created
              FROM assistant_pauses p JOIN jobs source ON source.id=(
                  SELECT j.id FROM jobs j WHERE j.conversation=p.conversation AND j.kind='chat'
                  ORDER BY j.created DESC,j.id DESC LIMIT 1)
+             WHERE NOT EXISTS (SELECT 1 FROM ranked r WHERE r.conversation=p.conversation)
          )
          SELECT v.conversation,v.title,CASE WHEN p.id IS NULL THEN v.project ELSE p.project END,
-                v.status,v.not_before,v.touched
+                v.status,v.not_before,v.touched,v.id,(pause.conversation IS NOT NULL),
+                c.touched,c.kind,c.status,c.message,c.failure_code
          FROM visible v LEFT JOIN conversation_projects p ON p.id=v.conversation
+         LEFT JOIN assistant_pauses pause ON pause.conversation=v.conversation
+         LEFT JOIN completed c ON c.conversation=v.conversation AND c.priority=1
          WHERE NOT EXISTS (SELECT 1 FROM conversation_archives WHERE id=v.conversation)
-         ORDER BY (v.status='paused'),v.not_before,v.created DESC,v.conversation LIMIT 100",
+         ORDER BY (v.status NOT IN ('queued','running')),v.created DESC,v.conversation LIMIT 100",
         &[&(clock - TRACK_FOR)],
         |row| {
-            let status: String = row.get(3)?;
+            let result: String = row.get(3)?;
             let due: Option<f64> = row.get(4)?;
             let touched: Option<f64> = row.get(5)?;
-            let status = match status.as_str() {
-                "paused" => "paused",
-                "running" if touched.is_some_and(|time| time > clock - online_for) => "checking",
-                _ if due.is_some_and(|time| time > clock) => "scheduled",
-                _ => "waiting",
+            let id: String = row.get(6)?;
+            let paused: bool = row.get(7)?;
+            let last_check: Option<f64> = row.get(8)?;
+            let last_kind: Option<String> = row.get(9)?;
+            let last_status: Option<String> = row.get(10)?;
+            let last_message: Option<String> = row.get(11)?;
+            let last_failure: Option<String> = row.get(12)?;
+            let status = if paused {
+                "paused"
+            } else {
+                match result.as_str() {
+                    "done" => "complete",
+                    "error" => "failed",
+                    "running" if touched.is_some_and(|time| time > clock - online_for) => "checking",
+                    _ if due.is_some_and(|time| time > clock) => "scheduled",
+                    _ => "waiting",
+                }
+            };
+            let last_result = match (last_kind.as_deref(), last_status.as_deref(), last_message.as_deref()) {
+                (Some("dot"), _, _) => Some("progress"),
+                (_, Some("error"), _) => Some("failed"),
+                (_, Some("done"), Some("closed")) => Some("closed"),
+                (_, Some("done"), _) => Some("no_change"),
+                _ => None,
+            };
+            let detail = if status == "waiting" && !online {
+                Some("等待中枢执行端上线。")
+            } else {
+                last_failure.as_deref().filter(|_| last_result == Some("failed")).map(failure_detail)
+            };
+            let check_id = match (status, result.as_str()) {
+                ("scheduled" | "waiting", "queued") => Some(format!("run:{id}")),
+                ("failed", _) => Some(format!("retry:{id}")),
+                _ => None,
             };
             Ok(Check {
                 conversation: row.get(0)?,
@@ -73,6 +142,10 @@ pub(crate) fn checks(db: &Connection, clock: f64, online_for: f64) -> Result<Vec
                 project: row.get(2)?,
                 status,
                 next_check: due.filter(|_| status == "scheduled"),
+                last_check,
+                last_result,
+                detail,
+                check_id,
             })
         },
     )
@@ -109,6 +182,100 @@ pub(crate) fn set_paused(db: &mut Connection, conversation: &str, body: &Value) 
     }
     tx.commit()?;
     Ok(json!({"id":id,"paused":paused}))
+}
+
+pub(crate) fn request_now(db: &mut Connection, conversation: &str, body: &Value) -> Result<Value> {
+    let conversation = identifier(conversation)?;
+    let token = bounded(&body["check_id"], 48, false)?;
+    let (action, job_id) = token
+        .split_once(':')
+        .ok_or_else(|| Problem::bad("缺少复查编号。"))?;
+    let job = crate::validate::uuid(&json!(job_id))?;
+    if !matches!(action, "run" | "retry") {
+        return Err(Problem::bad("无效的复查操作。"));
+    }
+    let tx = write_transaction(db)?;
+    let previous = tx
+        .query_row(
+            "SELECT m.job FROM assistant_manual_checks m JOIN jobs j ON j.id=m.job
+         WHERE m.request=?1 AND j.conversation=?2",
+            params![token, conversation],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(previous) = previous {
+        return Ok(json!({"id":previous}));
+    }
+    let blocked: (bool, bool) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assistant_pauses WHERE conversation=?1),
+                EXISTS(SELECT 1 FROM conversation_archives WHERE id=?1)",
+        [&conversation],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if blocked.0 {
+        return Err(Problem::conflict("跟进已暂停。请先恢复跟进。"));
+    }
+    if blocked.1 {
+        return Err(Problem::conflict("这段对话已归档。请先恢复对话。"));
+    }
+    let clock = now();
+    let stale = || Problem::conflict("这段对话的复查状态已变化，请刷新后重试。");
+    let (status, source, created, touched) = tx.query_row(
+        "SELECT j.status,s.id,s.created,j.touched FROM jobs j JOIN jobs s ON s.id=j.followup_from
+         WHERE j.id=?1 AND j.conversation=?2 AND j.kind IN ('followup','dot')
+           AND s.created>?3 AND NOT EXISTS (
+             SELECT 1 FROM jobs n WHERE n.kind='chat' AND n.conversation=j.conversation
+               AND (n.created,n.id)>(s.created,s.id))",
+        params![job, conversation, clock - TRACK_FOR],
+        |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, f64>(2)?,
+                  row.get::<_, Option<f64>>(3)?)),
+    ).optional()?.ok_or_else(stale)?;
+    let queued = match (action, status.as_str()) {
+        ("run", "queued") => {
+            tx.execute(
+                "UPDATE jobs SET not_before=min(not_before,?2) WHERE id=?1",
+                params![job, clock],
+            )?;
+            job
+        }
+        ("run", "running" | "done" | "error") => {
+            // An automatic run may claim or finish this row while the button is tapped.
+            return Ok(json!({"id":job}));
+        }
+        ("retry", "error") => {
+            let superseded: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE followup_from=?1 AND id<>?2
+                   AND (status IN ('queued','running') OR
+                       (status IN ('done','error') AND (touched,id)>(?3,?2))))",
+                params![source, job, touched.ok_or_else(stale)?],
+                |row| row.get(0),
+            )?;
+            if superseded {
+                return Err(stale());
+            }
+            let snapshot = review_context(
+                &tx,
+                &conversation,
+                review_turns(&tx, &conversation, &source, created)?,
+            )?;
+            let retry = Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,
+                                  followup_from,not_before,followup_round)
+                 SELECT ?2,fingerprint,conversation,?3,?4,'followup',target,provider,model,context,
+                        followup_from,?3,followup_round FROM jobs WHERE id=?1",
+                params![job,retry,clock,snapshot],
+            )?;
+            retry
+        }
+        _ => return Err(stale()),
+    };
+    tx.execute(
+        "INSERT INTO assistant_manual_checks VALUES (?1,?2)",
+        params![token, queued],
+    )?;
+    tx.commit()?;
+    Ok(json!({"id":queued}))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +592,35 @@ fn previous_updates(db: &Connection, conversation: &str) -> Result<Vec<PreviousU
     )
 }
 
+type ReviewTurn = (String, String, Option<String>);
+
+fn review_turns(
+    db: &Connection,
+    conversation: &str,
+    job: &str,
+    created: f64,
+) -> Result<Vec<ReviewTurn>> {
+    select(
+        db,
+        "SELECT substr(prompt,1,1600),substr(message,1,2600),strftime('%Y-%m-%dT%H:%M:%SZ',created,'unixepoch')
+         FROM jobs WHERE conversation=?1 AND status='done' AND (id=?3 OR created>?2)
+           AND (kind='chat' OR (kind='dot' AND followup_from IS NOT NULL))
+         ORDER BY created DESC,id DESC LIMIT 4",
+        &[&conversation, &(created - MAX_AGE), &job],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+    )
+}
+
+fn review_context(db: &Connection, conversation: &str, turns: Vec<ReviewTurn>) -> Result<String> {
+    let turns: Vec<_> = turns
+        .into_iter()
+        .rev()
+        .map(|(user, answer, sent)| json!({"user":user,"answer":answer,"sent_utc":sent}))
+        .collect();
+    let delivered = previous_updates(db, conversation)?;
+    Ok(json!({"recent_turns":turns,"previous_updates":delivered}).to_string())
+}
+
 pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
     let origin = db
         .query_row(
@@ -456,15 +652,7 @@ pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
     if current == Signal::None || !matches!(provider.as_str(), "deepseek" | "minimax" | "codex") {
         return Ok(());
     }
-    let turns = select(
-        db,
-        "SELECT substr(prompt,1,1600),substr(message,1,2600),strftime('%Y-%m-%dT%H:%M:%SZ',created,'unixepoch')
-         FROM jobs WHERE conversation=?1 AND status='done' AND (id=?3 OR created>?2)
-           AND (kind='chat' OR (kind='dot' AND followup_from IS NOT NULL))
-         ORDER BY created DESC,id DESC LIMIT 4",
-        &[&conversation, &(created - MAX_AGE), &job],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
-    )?;
+    let turns = review_turns(db, &conversation, job, created)?;
     if current == Signal::Continue
         && !continues_review(
             turns
@@ -476,12 +664,7 @@ pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
     {
         return Ok(());
     }
-    let turns: Vec<_> = turns
-        .into_iter()
-        .rev()
-        .map(|(user, answer, sent)| json!({"user":user,"answer":answer,"sent_utc":sent}))
-        .collect();
-    let delivered = previous_updates(db, &conversation)?;
+    let prompt = review_context(db, &conversation, turns)?;
     db.execute(
         "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,
                           followup_from,not_before)
@@ -492,7 +675,7 @@ pub(crate) fn schedule(db: &Connection, job: &str, clock: f64) -> Result<()> {
             Uuid::new_v4().to_string(),
             conversation,
             clock,
-            json!({"recent_turns":turns,"previous_updates":delivered}).to_string(),
+            prompt,
             provider,
             model,
             job,
@@ -513,12 +696,9 @@ pub(crate) fn next_due(
         [clock - DAY],
         |row| row.get(0),
     )?;
-    if used >= DAILY_LIMIT {
-        return Ok(None);
-    }
     let oldest = clock - TRACK_FOR;
     db.execute(
-        "UPDATE jobs SET status='error',prompt='' WHERE target='center' AND kind='followup'
+        "UPDATE jobs SET status='stopped',prompt='' WHERE target='center' AND kind='followup'
             AND status='queued' AND followup_from IN (SELECT id FROM jobs WHERE created<=?1)",
         [oldest],
     )?;
@@ -532,7 +712,8 @@ pub(crate) fn next_due(
         )
         .optional()?;
     if let Some(id) = interrupted {
-        db.execute(
+        let retry = Uuid::new_v4().to_string();
+        let recovered = db.execute(
             "INSERT INTO jobs(id,fingerprint,conversation,created,prompt,kind,target,provider,model,context,
                               followup_from,not_before,followup_round)
              SELECT ?2,j.fingerprint,j.conversation,j.created,j.prompt,j.kind,j.target,j.provider,j.model,
@@ -540,17 +721,33 @@ pub(crate) fn next_due(
              FROM jobs j JOIN jobs source ON source.id=j.followup_from WHERE j.id=?1 AND source.created>?3
              AND NOT EXISTS(SELECT 1 FROM jobs n WHERE n.followup_from=j.followup_from AND n.id<>j.id
                             AND n.followup_round=j.followup_round AND n.touched IS NOT NULL)",
-            params![id, Uuid::new_v4().to_string(), oldest],
+            params![id, retry, oldest],
         )?;
-        db.execute("UPDATE jobs SET status='error',prompt='' WHERE id=?1", [id])?;
+        if recovered == 0 {
+            db.execute(
+                "UPDATE jobs SET status='error',prompt='',touched=?2,failure_code='interrupted' WHERE id=?1",
+                params![id,clock],
+            )?;
+        } else {
+            db.execute(
+                "UPDATE jobs SET status='stopped',prompt='' WHERE id=?1",
+                [&id],
+            )?;
+            db.execute(
+                "UPDATE assistant_manual_checks SET job=?2 WHERE job=?1",
+                params![id, retry],
+            )?;
+        }
     }
     Ok(db
         .query_row(
             "SELECT j.id FROM jobs j JOIN jobs source ON source.id=j.followup_from
              WHERE j.target='center' AND j.kind='followup' AND j.status='queued'
                AND j.not_before<=?1 AND source.created>?2 AND j.provider IN (SELECT value FROM json_each(?3))
-             ORDER BY j.not_before,j.created,j.id LIMIT 1",
-            params![clock, oldest, caps],
+               AND ( ?4 OR EXISTS(SELECT 1 FROM assistant_manual_checks WHERE job=j.id))
+             ORDER BY EXISTS(SELECT 1 FROM assistant_manual_checks WHERE job=j.id) DESC,
+                      j.not_before,j.created,j.id LIMIT 1",
+            params![clock, oldest, caps, used < DAILY_LIMIT],
             |row| row.get(0),
         )
         .optional()?)
@@ -683,7 +880,7 @@ pub(crate) fn finish(db: &Connection, id: &str, body: &Value, clock: f64) -> Res
         )
         .optional()?;
     let review = &body["followup"];
-    let mut checked = false;
+    let mut outcome = None;
     if let Some((conversation, prompt)) = active {
         if let Some(finding) = finding(review) {
             if publish(db, id, &conversation, &finding, clock)? {
@@ -698,19 +895,51 @@ pub(crate) fn finish(db: &Connection, id: &str, body: &Value, clock: f64) -> Res
                 }
                 return Ok(());
             }
-            checked = true;
-        } else if review.as_object().is_some_and(|value| value.len() == 1)
-            && review["pending"] == true
-        {
-            checked = true;
+            outcome = Some("no_change");
+        } else if review.as_object().is_some_and(|value| value.len() == 1) {
+            if review["pending"] == true {
+                outcome = Some("no_change");
+            } else if review["closed"] == true {
+                outcome = Some("closed");
+            }
         }
-        if checked {
+        if outcome == Some("no_change") {
             recheck(db, id, clock, None)?;
         }
     }
+    let failure = if outcome.is_some() {
+        ""
+    } else {
+        review["failed"]
+            .as_str()
+            .or(body["failure_code"].as_str())
+            .filter(|code| {
+                matches!(
+                    *code,
+                    "search"
+                        | "credential"
+                        | "authentication"
+                        | "authorization"
+                        | "billing"
+                        | "quota"
+                        | "rate_limit"
+                        | "network"
+                        | "evidence"
+                        | "interrupted"
+                )
+            })
+            .unwrap_or("provider")
+    };
     db.execute(
-        "UPDATE jobs SET status=?3,touched=?2,prompt='' WHERE id=?1 AND kind='followup' AND status='running'",
-        params![id, clock, if checked { "done" } else { "error" }],
+        "UPDATE jobs SET status=?3,touched=?2,prompt='',message=?4,failure_code=?5
+         WHERE id=?1 AND kind='followup' AND status='running'",
+        params![
+            id,
+            clock,
+            if outcome.is_some() { "done" } else { "error" },
+            outcome.unwrap_or_default(),
+            failure
+        ],
     )?;
     Ok(())
 }
@@ -743,6 +972,60 @@ mod tests {
         )
         .unwrap();
         id
+    }
+
+    #[test]
+    fn manual_request_and_failure_retry_are_idempotent_after_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = || Store::open(folder.path()).unwrap().connect().unwrap();
+        let mut db = open();
+        let conversation = Uuid::new_v4().to_string();
+        answered(
+            &db,
+            &conversation,
+            "门店还没有确认价格，我先等报价再决定。",
+            now(),
+        );
+        let original = checks(&db, now(), 35.0)
+            .unwrap()
+            .remove(0)
+            .check_id
+            .unwrap();
+        let request = json!({"check_id":original});
+        let receipt = request_now(&mut db, &conversation, &request).unwrap();
+        let first = claim_due(&db, now());
+        assert_eq!(receipt["id"], first);
+        finish(&db, &first, &json!({"followup":{"failed":"search"}}), now()).unwrap();
+        let failed = checks(&db, now(), 35.0).unwrap().remove(0);
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.last_result, Some("failed"));
+        assert!(failed.detail.unwrap().contains("公开搜索"));
+        let retry = json!({"check_id":failed.check_id});
+        let receipt_retry = request_now(&mut db, &conversation, &retry).unwrap();
+        let second = claim_due(&db, now());
+        assert_eq!(receipt_retry["id"], second);
+        finish(&db, &second, &json!({"followup":{"pending":true}}), now()).unwrap();
+
+        drop(db);
+        let mut db = open();
+        assert_eq!(
+            request_now(&mut db, &conversation, &request).unwrap(),
+            receipt
+        );
+        assert_eq!(
+            request_now(&mut db, &conversation, &retry).unwrap(),
+            receipt_retry
+        );
+        let status = checks(&db, now(), 35.0).unwrap().remove(0);
+        assert_eq!(status.status, "scheduled");
+        assert_eq!(status.last_result, Some("no_change"));
+        assert!(status.last_check.is_some() && status.next_check.unwrap() > now());
+        assert!(
+            next_due(&db, r#"["deepseek"]"#, now(), now() - 35.0)
+                .unwrap()
+                .is_none()
+        );
+        assert!(json!(super::super::assistant::status(&db).unwrap())["unread"].is_null());
     }
 
     #[test]

@@ -1,9 +1,9 @@
 #![cfg(not(target_os = "android"))]
 
 use crafting_table_app::{
-    Action, CapabilityItem, CitationItem, ConversationTransfer, DeviceItem, Entry, MainWindow,
-    MediaKind, NameDialog, Pane, ProviderSection, ReferencePreview, SearchItem, SettingsTab,
-    TimelineItem,
+    Action, CapabilityItem, CitationItem, ConversationTransfer, DeviceItem, DraftFileItem, Entry,
+    MainWindow, MediaKind, NameDialog, Pane, ProviderSection, ReferencePreview, SearchItem,
+    SettingsTab, TimelineItem,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -69,20 +69,20 @@ fn mobile_swipes_open_and_close_navigation_without_stealing_vertical_scroll() {
         slint::platform::update_timers_and_animations();
     };
 
-    press(65., 160.);
-    move_to(101., 163.);
+    press(38., 160.);
+    move_to(74., 163.);
     assert_eq!(ui.get_navigation_reveal(), 36.);
     assert!(!ui.get_nav_open());
-    release(101., 163.);
+    release(74., 163.);
     assert!(!ui.get_nav_open());
     assert_eq!(ui.get_navigation_reveal(), 0.);
 
-    press(65., 160.);
-    move_to(103., 165.);
+    press(38., 160.);
+    move_to(76., 165.);
     assert_eq!(ui.get_navigation_reveal(), 38.);
-    move_to(224., 166.);
+    move_to(197., 166.);
     assert_eq!(ui.get_navigation_reveal(), 159.);
-    release(224., 166.);
+    release(197., 166.);
     assert!(ui.get_nav_open());
     assert_eq!(ui.get_navigation_reveal(), 360.);
 
@@ -95,10 +95,112 @@ fn mobile_swipes_open_and_close_navigation_without_stealing_vertical_scroll() {
     assert_eq!(ui.get_navigation_reveal(), 0.);
 
     ui.set_settings_open(true);
-    press(65., 160.);
-    move_to(224., 166.);
-    release(224., 166.);
+    press(38., 160.);
+    move_to(197., 166.);
+    release(197., 166.);
     assert!(!ui.get_nav_open());
+}
+
+#[test]
+fn quick_horizontal_swipe_scrolls_attachment_cards_before_the_vertical_view_takes_over() {
+    use crafting_table_app::PageFile;
+    use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
+
+    const WIDTH: usize = 360;
+    const HEIGHT: usize = 680;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::from_millis(10)));
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), clock.clone()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_follow_latest(true);
+    let offset_clock = clock.clone();
+    ui.on_gesture_clock_ms(move || offset_clock.get().as_secs_f32() * 1000.);
+    let pages = (0..6)
+        .map(|index| {
+            let mut thumbnail = SharedPixelBuffer::<Rgb8Pixel>::new(24, 24);
+            thumbnail.make_mut_slice().fill(Rgb8Pixel {
+                r: 63 + index * 31,
+                g: 56,
+                b: 179,
+            });
+            PageFile {
+                name: format!("Page {}", index + 1).into(),
+                requested: true,
+                thumbnail: Image::from_rgb8(thumbnail),
+            }
+        })
+        .collect::<Vec<_>>();
+    ui.set_turns(
+        Rc::new(VecModel::from(vec![TimelineItem {
+            id: "qa-horizontal".into(),
+            result: "The preceding pages.\n\n".repeat(66).into(),
+            status: "已完成".into(),
+            page_files: Rc::new(VecModel::from(pages)).into(),
+            ..Default::default()
+        }]))
+        .into(),
+    );
+    window.set_size(PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+    ui.show().unwrap();
+    let pixels = RefCell::new(vec![Rgb8Pixel::default(); WIDTH * HEIGHT]);
+    let render = || {
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels.borrow_mut(), WIDTH);
+        });
+        pixels.borrow().clone()
+    };
+    let first = |pixel: &Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (63, 56, 179);
+    let initial = render();
+    let first_pixel = initial
+        .iter()
+        .position(first)
+        .expect("the first page is visible");
+    let rail_y = (first_pixel / WIDTH + 22) as f32;
+    let initial_y = ui.get_conversation_offset();
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(309., rail_y),
+        button,
+    });
+    clock.set(Duration::from_millis(39));
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(104., rail_y + 5.),
+    });
+    let moving = render();
+    assert!(
+        !moving.iter().any(first),
+        "a quick swipe moves the first page out of view before release"
+    );
+    assert_eq!(ui.get_conversation_offset(), initial_y);
+    clock.set(Duration::from_millis(75));
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: LogicalPosition::new(86., rail_y + 7.),
+        button,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(190., rail_y),
+        button,
+    });
+    let marker_row = |pixels: &[Rgb8Pixel]| {
+        pixels
+            .iter()
+            .position(|p| p.g == 56 && p.b == 179)
+            .expect("an attachment thumbnail is visible")
+            / WIDTH
+    };
+    let rail_before = marker_row(&render());
+    clock.set(Duration::from_millis(110));
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(197., rail_y + 36.),
+    });
+    assert!(
+        !ui.get_follow_latest() && marker_row(&render()) > rail_before,
+        "a vertical swipe starting on the attachment rail scrolls the chat"
+    );
 }
 
 #[test]
@@ -431,12 +533,17 @@ fn followup_controls_keep_the_conversation_open() {
     ui.set_settings_open(false);
     ui.set_dot_conversation("assistant".into());
     ui.set_selected_thread("assistant".into());
-    ui.set_followup_status("预计 复查".into());
+    ui.set_followup_status("助手 · 等待复查".into());
+    ui.set_followup_can_toggle(true);
+    ui.set_followup_check_id("scheduled-check".into());
     let events = Rc::new(RefCell::new(Vec::new()));
     ui.on_action({
         let events = events.clone();
         move |action, id, flag| {
-            if matches!(action, Action::SetFollowup | Action::OpenAssistantUpdate) {
+            if matches!(
+                action,
+                Action::SetFollowup | Action::CheckFollowup | Action::OpenAssistantUpdate
+            ) {
                 events.borrow_mut().push((action, id.to_string(), flag));
             }
         }
@@ -465,7 +572,19 @@ fn followup_controls_keep_the_conversation_open() {
         events.take(),
         [(Action::SetFollowup, "assistant".into(), 1)]
     );
+    assert!(
+        (760..966).step_by(5).any(|x| {
+            click(x as f32, pause_y);
+            !events.borrow().is_empty()
+        }),
+        "immediate recheck beside the composer"
+    );
+    assert_eq!(
+        events.take(),
+        [(Action::CheckFollowup, "assistant".into(), 0)]
+    );
     ui.set_followup_paused(true);
+    ui.set_followup_check_id("".into());
     click(980., pause_y);
     assert_eq!(
         events.take(),
@@ -1197,6 +1316,13 @@ fn mobile_conversation_hold_releases_to_the_menu_or_moves_to_the_drop_destinatio
         assert!(transfer.get_drag_title().is_empty());
         assert!(ui.get_nav_open());
     }
+    // A compatibility layer may coalesce pointer moves into the release position.
+    hold(positions["project-chat"]);
+    up(chat);
+    assert_eq!(
+        actions.take(),
+        vec![(Action::MoveChatToIndependent, "project-chat".to_owned(), 0)]
+    );
     hold(positions["project-chat"]);
     send(WindowEvent::PointerMoved {
         position: positions["project"],
@@ -1339,7 +1465,11 @@ fn mobile_chat_options_leave_the_draft_intact() {
     ui.set_draft_attachments(
         Rc::new(VecModel::from(
             (1..=10)
-                .map(|file| SharedString::from(format!("附件 {file}.pdf")))
+                .map(|file| DraftFileItem {
+                    name: format!("附件 {file}.pdf").into(),
+                    format: "PDF".into(),
+                    ..Default::default()
+                })
                 .collect::<Vec<_>>(),
         ))
         .into(),
@@ -1351,4 +1481,58 @@ fn mobile_chat_options_leave_the_draft_intact() {
         [(Action::Submit, 0)],
         "the send button remains visible under ten files in split-screen"
     );
+}
+
+#[test]
+fn mobile_attachment_icons_open_each_available_source() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    window.set_size(PhysicalSize::new(360, 500));
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_attachments_available(true);
+    ui.set_camera_available(true);
+    ui.set_photo_picker_available(true);
+    ui.set_draft("验收草稿".into());
+    ui.show().unwrap();
+
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    ui.on_action({
+        let actions = actions.clone();
+        move |action, _, _| actions.borrow_mut().push(action)
+    });
+    let mut frame = vec![slint::Rgb8Pixel::default(); 360 * 500];
+    let mut click = |x, y| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        slint::platform::update_timers_and_animations();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut frame, 360);
+        });
+    };
+    for (x, action) in [
+        (37., Action::Attach),
+        (88., Action::TakePhoto),
+        (139., Action::ChoosePhotos),
+    ] {
+        click(37., 468.);
+        assert!(actions.borrow().is_empty());
+        click(x, 417.);
+        assert_eq!(actions.take(), [action]);
+        assert_eq!(ui.get_draft(), "验收草稿");
+    }
+
+    ui.set_camera_available(false);
+    click(37., 468.);
+    click(88., 417.);
+    assert_eq!(actions.take(), [Action::ChoosePhotos]);
+    ui.set_photo_picker_available(false);
+    click(37., 468.);
+    assert_eq!(actions.take(), [Action::Attach]);
 }

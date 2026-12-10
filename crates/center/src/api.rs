@@ -141,6 +141,10 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
             post(configure).layer(DefaultBodyLimit::max(SMALL_JSON)),
         )
         .route(
+            "/api/model-presets",
+            post(edit_model_presets).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/api/connections/{provider}",
             post(save_connection)
                 .delete(delete_connection)
@@ -548,10 +552,19 @@ async fn set_followup(
     input: JsonInput,
 ) -> Result<Json<Value>> {
     let body = payload(input)?;
-    app.store
-        .run(move |_, db| dot::followup::set_paused(db, &conversation, &body))
-        .await
-        .map(Json)
+    let result = app
+        .store
+        .run(move |_, db| {
+            if body["check_now"] == true {
+                dot::followup::request_now(db, &conversation, &body)
+            } else {
+                dot::followup::set_paused(db, &conversation, &body)
+            }
+        })
+        .await?;
+    app.job_ready.notify_waiters();
+    app.reply_stopped.notify_waiters();
+    Ok(Json(result))
 }
 
 async fn material_action(
@@ -747,6 +760,14 @@ async fn configure(State(app): State<App>, input: JsonInput) -> Result<Json<Valu
     let body = payload(input)?;
     app.store
         .run(move |store, db| crate::model_settings::configure(store, db, &body))
+        .await
+        .map(Json)
+}
+
+async fn edit_model_presets(State(app): State<App>, input: JsonInput) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |store, db| crate::model_settings::edit_presets(store, db, &body))
         .await
         .map(Json)
 }

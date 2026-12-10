@@ -1,7 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
-import { Body, Rule, Theme } from "design.slint";
+import { Body, Icon, Icons, Rule, Theme } from "design.slint";
 
 export enum MessageBlockKind { paragraph, code, equation, divider, table }
+export enum MessageTask { none, unchecked, checked }
 
 export struct MessageSpan {
     text: styled-text,
@@ -22,6 +23,7 @@ export struct MessageBlock {
     font-scale: float,
     indent: int,
     quoted: bool,
+    task: MessageTask,
     table: [MessageTableRow],
     columns: int,
 }
@@ -31,6 +33,7 @@ component MessageText inherits StyledText {
     callback open-link(string);
     default-color: Theme.ink;
     default-font-size: root.size;
+    min-width: 0px;
     link-color: Theme.brand;
     selectable: !Theme.mobile;
     link-clicked(url) => { root.open-link(url); }
@@ -93,6 +96,7 @@ component MessageFlow inherits Rectangle {
         cross-axis-alignment: center;
         cross-axis-line-alignment: start;
         for span in root.spans : MessageFragment {
+            max-width: flow.width;
             span: span;
             size: root.size;
             width-limit: min(root.width, root.width-limit);
@@ -191,6 +195,33 @@ component MessageTable inherits VerticalLayout {
     }
 }
 
+component TaskMarker inherits Rectangle {
+    in property <bool> checked;
+    in property <length> font-size;
+    width: root.font-size;
+    min-height: 1.3 * root.font-size;
+    Rectangle {
+        x: 1px;
+        y: 0.21 * root.font-size;
+        width: root.font-size - 2px;
+        height: self.width;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: root.checked ? Theme.brand : Theme.muted;
+        background: root.checked ? Theme.brand : Theme.surface;
+        accessible-role: checkbox;
+        accessible-checkable: true;
+        accessible-checked: root.checked;
+        accessible-label: root.checked ? "已完成" : "未完成";
+        if root.checked : Icon {
+            width: parent.width;
+            height: parent.height;
+            shape: Icons.check;
+            ink: Theme.on-brand;
+        }
+    }
+}
+
 export component RichMessage inherits VerticalLayout {
     in property <[MessageBlock]> blocks;
     in property <string> original;
@@ -210,6 +241,10 @@ export component RichMessage inherits VerticalLayout {
             if block.quoted : Rectangle {
                 width: 2px;
                 background: Theme.control-line;
+            }
+            if block.task != MessageTask.none : TaskMarker {
+                font-size: root.text-size;
+                checked: block.task == MessageTask.checked;
             }
             MessageInline {
                 spans: block.spans;

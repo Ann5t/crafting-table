@@ -511,20 +511,24 @@ pub(crate) fn chat(
         Some(reply),
     )?;
     if background {
-        let mut finding = Value::Null;
-        if ok.success()
-            && completed
-            && let Some(text) = response.as_deref()
+        let Some(text) = response.as_deref().filter(|_| ok.success() && completed) else {
+            return Ok(
+                json!({"followup":{"failed":failure.map_or("provider", |failure|failure.0)}}),
+            );
+        };
+        if followup::is_closed(text) {
+            return Ok(json!({"followup":{"closed":true}}));
+        }
+        let mut finding = followup::sourced_reply(text, &sources);
+        if finding.is_null()
+            && let Some(id) = thread
+            && let Ok(path) = rollout(id)
+            && let Ok(file) = fs::File::open(path)
         {
-            finding = followup::sourced_reply(text, &sources);
-            if finding.is_null()
-                && text.trim() != "null"
-                && let Some(id) = thread
-                && let Ok(path) = rollout(id)
-                && let Ok(file) = fs::File::open(path)
-            {
-                finding = followup::sourced_reply(text, &rollout_sources(file, id));
-            }
+            finding = followup::sourced_reply(text, &rollout_sources(file, id));
+        }
+        if finding.is_null() {
+            finding = json!({"failed":"evidence"});
         }
         return Ok(json!({"followup":finding}));
     }

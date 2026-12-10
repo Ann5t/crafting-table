@@ -4,11 +4,11 @@ use crate::api::{
     ProjectEvent, SearchHit, Source, State,
 };
 use crate::model_providers::{self, ANTHROPIC_MESSAGES, COMPATIBLE_API, PROVIDERS, Route};
-use crate::rich_chat;
 use crate::{
     ActivityItem, CapabilityItem, CitationItem, DeviceItem, DocumentItem, Entry, MainWindow,
-    PageFile, ProviderSection, SearchItem, SourceItem, TimelineItem, VersionItem,
+    OutputFileItem, PageFile, ProviderSection, SearchItem, SourceItem, TimelineItem, VersionItem,
 };
+use crate::{media, rich_chat};
 use reqwest::Url;
 use slint::{Model, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
@@ -224,8 +224,32 @@ pub(crate) fn render(
                     if row.page_files.row_count() == saved.page_files.row_count() {
                         row.page_files = saved.page_files.clone();
                     }
+                    for (index, mut file) in row.extra_attachments.iter().enumerate() {
+                        if let Some(previous) =
+                            saved.extra_attachments.row_data(index).filter(|old| {
+                                old.id == file.id
+                                    && old.kind == file.kind
+                                    && old.thumbnail_requested
+                            })
+                        {
+                            file.thumbnail_requested = true;
+                            file.thumbnail = previous.thumbnail;
+                            row.extra_attachments.set_row_data(index, file);
+                        }
+                    }
                     reuse_matching_rows(&mut row.extra_attachments, &saved.extra_attachments);
                     reuse_matching_rows(&mut row.sources, &saved.sources);
+                    for (index, mut output) in row.outputs.iter().enumerate() {
+                        if let Some(previous) = saved
+                            .outputs
+                            .row_data(index)
+                            .filter(|old| old.id == output.id && old.thumbnail_requested)
+                        {
+                            output.thumbnail_requested = true;
+                            output.thumbnail = previous.thumbnail;
+                            row.outputs.set_row_data(index, output);
+                        }
+                    }
                     reuse_matching_rows(&mut row.outputs, &saved.outputs);
                     reuse_matching_rows(&mut row.citations, &saved.citations);
                     if matches!(job.status.as_str(), "queued" | "running") {
@@ -556,26 +580,65 @@ fn render_followup(ui: &MainWindow, state: &State, conversation: &str) {
         .iter()
         .find(|check| check.conversation == conversation);
     let status = match check.map(|check| check.status.as_str()) {
-        Some("paused") => "跟进已暂停".into(),
-        Some("checking") => "正在复查".into(),
-        Some("scheduled") => check
-            .and_then(|check| check.next_check)
-            .and_then(|stamp| chrono::DateTime::from_timestamp(stamp as i64, 0))
-            .map_or_else(
-                || "等待复查".into(),
-                |date| {
-                    format!(
-                        "预计 {} 复查",
-                        date.with_timezone(&chrono::Local).format("%m月%d日 %H:%M")
-                    )
-                    .into()
-                },
-            ),
-        Some(_) => "等待复查".into(),
-        None => "".into(),
+        Some("paused") => "助手 · 跟进已暂停",
+        Some("checking") => "助手 · 正在复查",
+        Some("complete") => "助手 · 跟进已完成",
+        Some("failed") => "助手 · 复查失败",
+        Some(_) => "助手 · 等待复查",
+        None if state.supports("followup_controls")
+            && state
+                .jobs
+                .iter()
+                .any(|job| job.conversation == conversation) =>
+        {
+            "助手 · 未跟进"
+        }
+        None => "",
     };
-    ui.set_followup_status(status);
+    let mut detail = Vec::new();
+    if let Some(check) = check {
+        if let Some(last) = followup_time(check.last_check) {
+            let outcome = match check.last_result.as_deref() {
+                Some("no_change") => "无新进展",
+                Some("progress") => "新进展已发回对话",
+                Some("closed") => "事项已结束",
+                Some("failed") => "失败",
+                _ => "",
+            };
+            detail.push(if outcome.is_empty() {
+                format!("上次 {last}")
+            } else {
+                format!("上次 {last}，{outcome}")
+            });
+        }
+        if let Some(next) = followup_time(check.next_check) {
+            detail.push(format!("下次 {next}"));
+        }
+        if let Some(reason) = &check.detail {
+            detail.push(reason.clone());
+        }
+    }
+    ui.set_followup_status(status.into());
+    ui.set_followup_detail(detail.join(" · ").into());
+    ui.set_followup_check_id(
+        check
+            .and_then(|check| check.check_id.as_deref())
+            .unwrap_or("")
+            .into(),
+    );
     ui.set_followup_paused(check.is_some_and(|check| check.status == "paused"));
+    ui.set_followup_can_toggle(check.is_some_and(|check| check.status != "complete"));
+    ui.set_followup_tracked(check.is_some());
+}
+
+fn followup_time(timestamp: Option<f64>) -> Option<String> {
+    let datetime = chrono::DateTime::from_timestamp(timestamp? as i64, 0)?;
+    Some(
+        datetime
+            .with_timezone(&chrono::Local)
+            .format("%m月%d日 %H:%M")
+            .to_string(),
+    )
 }
 
 pub(crate) fn device_options(state: &State, targets: &[String]) -> ModelRc<slint::SharedString> {
@@ -598,10 +661,10 @@ fn device_label(state: &State, device: &Device) -> String {
 }
 
 const PROVIDER_SECTIONS: &[(&str, &[&str])] = &[
-    ("订阅", &["codex"]),
-    ("海外 API", &["gemini", "anthropic"]),
-    ("国内 API", &["deepseek", "minimax", "kimi", "glm", "qwen"]),
-    ("自定义连接", &["custom", "openai", "openrouter", "xai"]),
+    ("国内", &["deepseek", "minimax", "kimi", "glm", "qwen"]),
+    ("海外常用", &["gemini", "codex"]),
+    ("更多海外", &["anthropic", "openai", "openrouter", "xai"]),
+    ("自定义 API", &["custom"]),
 ];
 
 fn has_saved_key(state: &State, provider: &str) -> bool {
@@ -886,7 +949,7 @@ pub(crate) fn model_name<'a>(provider: &str, id: &'a str) -> &'a str {
 
 pub(crate) fn effort_name(effort: &str) -> &str {
     match effort {
-        "" | "auto" => "模型默认",
+        "" | "auto" => "由模型决定",
         "none" => "关闭",
         "on" => "开启",
         "minimal" => "极低",
@@ -1070,6 +1133,7 @@ fn turn(
             .unwrap_or("")
             .into(),
         attachment: attachment.unwrap_or("").into(),
+        attachment_format: attachment.map_or_else(SharedString::default, media::file_format),
         attachment_pending: job.attachment_pending,
         extra_attachments: rows(
             job.extra_attachments
@@ -1092,6 +1156,8 @@ fn turn(
                         id: file.id.as_str().into(),
                         name: file.name.as_str().into(),
                         kind,
+                        format: media::file_format(&file.name),
+                        ..Default::default()
                     }
                 })
                 .collect(),
@@ -1143,12 +1209,12 @@ fn turn(
         outputs: rows(
             job.outputs
                 .iter()
-                .map(|output| DocumentItem {
+                .map(|output| OutputFileItem {
                     id: output.id.as_str().into(),
-                    label: output.name.as_str().into(),
-                    detail: source_detail(output).into(),
+                    name: output.name.as_str().into(),
+                    format: media::file_format(&output.name),
                     can_save: can_save(&output.id) && !available.contains_key(output.id.as_str()),
-                    source_index: 0,
+                    ..Default::default()
                 })
                 .collect(),
         ),
@@ -1250,14 +1316,14 @@ mod tests {
             ..Default::default()
         };
         let presets = [
-            "codex",
-            "gemini",
-            "anthropic",
             "deepseek",
             "minimax",
             "kimi",
             "glm",
             "qwen",
+            "gemini",
+            "codex",
+            "anthropic",
             "custom",
         ];
         assert_eq!(
@@ -1273,9 +1339,10 @@ mod tests {
         )]));
         assert_eq!(
             model_providers_in_order(&state).collect::<Vec<_>>(),
-            presets
-                .into_iter()
-                .chain(["openrouter"])
+            presets[..presets.len() - 1]
+                .iter()
+                .copied()
+                .chain(["openrouter", "custom"])
                 .collect::<Vec<_>>()
         );
     }

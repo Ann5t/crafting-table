@@ -319,7 +319,7 @@ fn ordinary_conversation_followup_waits_and_returns_to_the_origin_after_restart(
             row.get::<_, String>(0)
         })
         .unwrap(),
-        "error"
+        "stopped"
     );
     let scheduled: String = db
         .query_row(

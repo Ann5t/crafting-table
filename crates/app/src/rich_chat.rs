@@ -7,7 +7,7 @@ use ratex_types::{color::Color, math_style::MathStyle};
 use slint::{Image, Model, ModelRc, SharedString, StyledText};
 
 use crate::{
-    MessageBlock, MessageBlockKind, MessageCell, MessageSpan, MessageTableRow,
+    MessageBlock, MessageBlockKind, MessageCell, MessageSpan, MessageTableRow, MessageTask,
     api::decode_preview,
     view::{parse_source_url, rows},
 };
@@ -149,6 +149,16 @@ pub(crate) fn render(
                     prose.literal("•\u{a0} ");
                 }
             }
+            Event::TaskListMarker(checked) => {
+                // This marker follows the list item's start, before its text.
+                prose.plain.clear();
+                prose.markup.clear();
+                prose.task = if checked {
+                    MessageTask::Checked
+                } else {
+                    MessageTask::Unchecked
+                };
+            }
             Event::End(TagEnd::Item | TagEnd::Paragraph) => {
                 flush(&mut blocks, &mut prose, &lists, quotes);
             }
@@ -169,11 +179,13 @@ pub(crate) fn render(
 
 fn flush(blocks: &mut Vec<MessageBlock>, prose: &mut Inline, lists: &[Option<u64>], quotes: i32) {
     let spans = prose.finish();
-    if !spans.is_empty() {
+    let task = std::mem::take(&mut prose.task);
+    if !spans.is_empty() || task != MessageTask::None {
         blocks.push(MessageBlock {
             spans: rows(spans),
             indent: lists.len().saturating_sub(1).min(8) as i32,
             quoted: quotes > 0,
+            task,
             font_scale: 1.0,
             ..Default::default()
         });
@@ -218,6 +230,7 @@ enum Mark {
     Italic,
     Strike,
     Link(Option<String>),
+    Inherited,
 }
 
 impl Mark {
@@ -227,7 +240,7 @@ impl Mark {
             Self::Italic => "*",
             Self::Strike => "~~",
             Self::Link(Some(_)) => "[",
-            Self::Link(None) => "",
+            Self::Link(None) | Self::Inherited => "",
         }
     }
 
@@ -250,6 +263,7 @@ struct Inline {
     plain: String,
     spans: Vec<MessageSpan>,
     marks: Vec<Mark>,
+    task: MessageTask,
 }
 
 impl Inline {
@@ -285,6 +299,14 @@ impl Inline {
     }
 
     fn open(&mut self, mark: Mark) {
+        let mark = if matches!(mark, Mark::Bold)
+            && self.marks.iter().any(|mark| matches!(mark, Mark::Bold))
+        {
+            // A heading already provides this style, but still owns the nested end tag.
+            Mark::Inherited
+        } else {
+            mark
+        };
         self.markup.push_str(mark.start());
         self.marks.push(mark);
     }
@@ -330,7 +352,6 @@ impl Inline {
                 self.plain.push('\n');
                 self.markup.push_str("  \n");
             }
-            Event::TaskListMarker(done) => self.literal(if done { "☑ " } else { "☐ " }),
             Event::InlineMath(latex) => {
                 self.flush();
                 self.spans.push(formulas.get(&latex, false));
@@ -666,6 +687,93 @@ let math = r\$\frac{1}{2}\$;
         assert_eq!(
             blocks[7].text,
             StyledText::from_plain_text(r"let math = r\$\frac{1}{2}\$;")
+        );
+    }
+
+    #[test]
+    fn long_heading_wraps_and_task_boxes_do_not_depend_on_text_glyphs() {
+        use slint::{LogicalPosition, platform::PointerEventButton};
+        use std::cell::RefCell;
+
+        let website = "https://example.org/heading-end";
+        let title = "VeryLongUnbrokenChineseCourseReference".repeat(4);
+        let sample =
+            format!("# **{title}** [Heading link]({website})\n\n- [ ] 整理题目\n- [x] 完成\n");
+        let blocks = render(&sample, None);
+        let heading = blocks.row_data(0).unwrap();
+        assert_eq!(
+            heading.spans.row_data(0).unwrap().text,
+            StyledText::from_markdown(&format!("**{title} [Heading link](<{website}>)**")).unwrap(),
+        );
+        for (index, task, text) in [
+            (1, MessageTask::Unchecked, "整理题目"),
+            (2, MessageTask::Checked, "完成"),
+        ] {
+            let block = blocks.row_data(index).unwrap();
+            assert_eq!(block.task, task);
+            assert_eq!(
+                block.spans.row_data(0).unwrap().text,
+                StyledText::from_plain_text(text)
+            );
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(TestWindow(window.clone()))).unwrap();
+        let ui = crate::MainWindow::new().unwrap();
+        ui.set_connected(true);
+        ui.set_settings_open(false);
+        ui.set_use_window_insets(true);
+        ui.set_follow_latest(false);
+        ui.set_turns(rows(vec![crate::TimelineItem {
+            id: "heading-and-tasks".into(),
+            result: sample.into(),
+            result_blocks: blocks,
+            status: "已完成".into(),
+            ..Default::default()
+        }]));
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        ui.on_open_message_link({
+            let clicked = clicked.clone();
+            move |url| clicked.borrow_mut().push(url)
+        });
+        const WIDTH: usize = 360;
+        const HEIGHT: usize = 680;
+        window.set_size(PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+        ui.show().unwrap();
+        let mut pixels = vec![Rgb8Pixel::default(); WIDTH * HEIGHT];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, WIDTH);
+        });
+        let brand = |pixel: &Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (0x2e, 0x51, 0x41);
+        let heading_link = pixels
+            .as_chunks::<WIDTH>()
+            .0
+            .iter()
+            .enumerate()
+            .skip(130)
+            .take(390)
+            .find_map(|(y, row)| {
+                row.windows(32)
+                    .position(|run| run.iter().all(brand))
+                    .map(|x| (x, y))
+            })
+            .expect("the final link wraps into the message column");
+        let position = LogicalPosition::new(heading_link.0 as f32 + 9., heading_link.1 as f32 - 4.);
+        let button = PointerEventButton::Left;
+        ui.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        ui.window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(clicked.take(), [SharedString::from(website)]);
+        assert!(
+            pixels
+                .as_chunks::<WIDTH>()
+                .0
+                .iter()
+                .skip(heading_link.1 + 1)
+                .take(80)
+                .any(|row| row[10..32].windows(8).any(|run| run.iter().all(brand))),
+            "a checked task draws a filled box beside its text"
         );
     }
 

@@ -101,6 +101,10 @@ fn parse(text: &str) -> Option<Value> {
     (text.len() <= 8192).then(|| serde_json::from_str(text).ok())?
 }
 
+pub(super) fn is_closed(text: &str) -> bool {
+    parse(text).is_some_and(|value| value.is_null())
+}
+
 pub(super) fn sourced_reply(text: &str, sources: &[Source]) -> Value {
     let Some(value) = parse(text) else {
         return Value::Null;
@@ -229,19 +233,38 @@ pub(super) fn api_review(
     provider: &str,
     completion: &Url,
     context: &str,
-    mut complete: impl FnMut(&str, &str) -> Option<String>,
+    mut complete: impl FnMut(&str, &str) -> Result<String, &'static str>,
 ) -> Value {
-    let Some(query) = complete(PLAN, context).as_deref().and_then(query) else {
-        return Value::Null;
+    let plan = match complete(PLAN, context) {
+        Ok(plan) => plan,
+        Err(code) => return json!({"failed":code}),
+    };
+    if is_closed(&plan) {
+        return json!({"closed":true});
+    }
+    let Some(query) = query(&plan) else {
+        return json!({"failed":"provider"});
     };
     let Some(sources) = search(http, key, provider, completion, &query) else {
-        return Value::Null;
+        return json!({"failed":"search"});
     };
     if sources.is_empty() {
         return json!({"pending":true});
     }
     let input = json!({"context":context,"sources":sources}).to_string();
-    complete(REVIEW, &input).map_or(Value::Null, |text| sourced_reply(&text, &sources))
+    let result = match complete(REVIEW, &input) {
+        Ok(text) => text,
+        Err(code) => return json!({"failed":code}),
+    };
+    if is_closed(&result) {
+        return json!({"closed":true});
+    }
+    let finding = sourced_reply(&result, &sources);
+    if finding.is_null() {
+        json!({"failed":"evidence"})
+    } else {
+        finding
+    }
 }
 
 #[cfg(test)]
