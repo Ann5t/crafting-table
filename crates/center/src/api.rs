@@ -26,7 +26,7 @@ use crate::{
     activity::{self, Activity},
     attachments,
     auth::{self, Device},
-    capabilities, cloud_codex, dot,
+    capabilities, chatgpt, cloud_codex, dot,
     error::{Problem, Result},
     jobs::{self, Artifact},
     library, model_catalog, previews, replies,
@@ -54,6 +54,7 @@ struct App {
     job_ready: Arc<Notify>,
     reply_stopped: Arc<Notify>,
     cloud_codex: cloud_codex::CloudCodex,
+    chatgpt: Arc<chatgpt::Chatgpt>,
 }
 
 pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
@@ -67,6 +68,7 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
         job_ready: Arc::new(Notify::new()),
         reply_stopped: Arc::new(Notify::new()),
         cloud_codex: cloud_codex::CloudCodex::default(),
+        chatgpt: Arc::new(chatgpt::Chatgpt::new(qa)),
     };
     let owner_routes = Router::new()
         .merge(project_routes::routes())
@@ -161,6 +163,19 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
         .route("/api/codex", get(codex_status).post(codex_start))
         .route("/api/codex/{attempt}", axum::routing::delete(codex_cancel))
         .route(
+            "/api/codex/login",
+            post(chatgpt_start)
+                .delete(chatgpt_logout)
+                .layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/api/codex/login/{attempt}",
+            put(chatgpt_finish)
+                .delete(chatgpt_cancel)
+                .layer(DefaultBodyLimit::max(8 * 1024)),
+        )
+        .route("/api/codex/models", post(chatgpt_catalog))
+        .route(
             "/api/jobs/{job}/retry",
             post(retry_task).layer(DefaultBodyLimit::max(SMALL_JSON)),
         )
@@ -197,6 +212,10 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
         .route(
             "/node/connection",
             post(node_connection).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
+            "/node/chatgpt",
+            post(node_chatgpt).layer(DefaultBodyLimit::max(INPUT_JSON * 2)),
         )
         .route(
             "/node/material",
@@ -434,7 +453,18 @@ async fn list_models(
 }
 
 async fn codex_status(State(app): State<App>) -> Result<Json<Value>> {
-    app.cloud_codex.status().map(Json)
+    let mut status = app.chatgpt.status(&app.store)?;
+    if status["registered"] != true && status["phase"] == "idle" {
+        let legacy = app.cloud_codex.status()?;
+        if legacy["worker"] == "ready" {
+            status["worker"] = legacy["worker"].clone();
+            status["models"] = legacy["models"].clone();
+            status["legacy"] = json!(true);
+        } else if legacy["phase"] != "idle" {
+            status = legacy;
+        }
+    }
+    Ok(Json(status))
 }
 
 async fn codex_start(State(app): State<App>) -> Result<Json<Value>> {
@@ -456,6 +486,73 @@ async fn codex_exchange(
     }
     let Json(report) = input.map_err(|_| Problem::bad("云端 Codex 状态格式无效。"))?;
     app.cloud_codex.exchange(report).map(Json)
+}
+
+async fn chatgpt_start(
+    State(app): State<App>,
+    input: std::result::Result<Json<chatgpt::LoginRequest>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let Json(request) = input.map_err(|_| Problem::bad("ChatGPT 授权请求格式无效。"))?;
+    app.chatgpt.start(&app.store, request.port).await.map(Json)
+}
+
+async fn chatgpt_finish(
+    State(app): State<App>,
+    Path(attempt): Path<String>,
+    input: std::result::Result<Json<chatgpt::Callback>, JsonRejection>,
+) -> Result<Json<Value>> {
+    let Json(callback) = input.map_err(|_| Problem::bad("ChatGPT 授权回执格式无效。"))?;
+    app.chatgpt.finish(&app.store, &attempt, callback).await?;
+    app.job_ready.notify_waiters();
+    Ok(Json(json!({"ok":true})))
+}
+
+async fn chatgpt_cancel(
+    State(app): State<App>,
+    Path(attempt): Path<String>,
+) -> Result<Json<Value>> {
+    app.chatgpt.cancel(&app.store, &attempt).map(Json)
+}
+
+async fn chatgpt_catalog(State(app): State<App>) -> Result<Json<Value>> {
+    app.chatgpt
+        .refresh_catalog(&app.store)
+        .await
+        .map(Json)
+        .map_err(|error| {
+            if error.status == axum::http::StatusCode::UNAUTHORIZED {
+                Problem::conflict("请在设置中重新授权 ChatGPT 套餐。")
+            } else {
+                error
+            }
+        })
+}
+
+async fn chatgpt_logout(State(app): State<App>) -> Result<Json<Value>> {
+    app.chatgpt.end_session(&app.store).await.map(Json)
+}
+
+async fn node_chatgpt(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    input: JsonInput,
+) -> Result<Response> {
+    let mut body = payload(input)?;
+    let mut request = body["request"].take();
+    request
+        .as_object_mut()
+        .ok_or_else(|| Problem::bad("ChatGPT 模型请求格式无效。"))?
+        .retain(|key, _| matches!(key.as_str(), "input" | "tools" | "include" | "reasoning"));
+    if !request["input"].is_array() {
+        return Err(Problem::bad("ChatGPT 模型请求缺少对话内容。"));
+    }
+    let (generation, model) = app
+        .store
+        .run(move |_, db| jobs::chatgpt_lease(db, &device, &body))
+        .await?;
+    app.chatgpt
+        .respond(&app.store, &generation, &model, request)
+        .await
 }
 
 async fn node_connection(

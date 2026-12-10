@@ -37,9 +37,9 @@
 
 ## 云端 Codex 授权
 
-在 Windows 或 Android 上登录一次中枢的 ChatGPT 连接后，所有连到这个中枢的客户端都可提交 Codex 任务并接收结果。授权由中枢同机的 Codex 保存。Windows 直接执行本机 Codex 时使用独立的本机登录。
+在 Windows 或 Android 打开「设置 → 模型连接 → Codex 订阅」，点「使用 ChatGPT 登录」，在系统浏览器完成 OpenAI 授权。返回工作台后，可以选择此套餐列出的模型。中枢保存授权并发起模型请求，所选执行端在对话工作目录中处理文件和命令。同一个中枢的客户端共用这条模型连接。 [OpenAI 登录说明](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
 
-使用内含 Codex CLI 的 Linux 安装包引导安装时，安装器会部署 CLI，并为同机执行端创建默认工作目录 `/var/lib/crafting-table/codex-workspace`。已有的 `/etc/crafting-table/worker.env` 继续生效。使用已发布的 0.3.5 包需要另外配置 CLI 和工作目录。[0.3.5 的云端配置](https://github.com/Ann5t/crafting-table/blob/crafting-table-v0.3.5/docs/network-setup.md#云端-codex-授权)
+首次连入的模型可作为新对话默认。发一条短消息后，可在回复回执查看所用模型与「ChatGPT 订阅计费」。同一个中枢使用一套共享授权，可以在模型连接里重新登录或断开。已有工作台对话的消息和资料仍在中枢，原 Codex CLI 会话需要在原设备的官方 Codex 中查看。
 
 ### 可选的云端代理
 
@@ -49,20 +49,11 @@
 curl --proxy http://127.0.0.1:17890 -sS -o /dev/null -w '%{http_code}\n' https://api.openai.com/v1/models
 ```
 
-将以下配置加入云机执行端的 `/etc/crafting-table/worker.env`。端口以实际的 Clash 配置为准。`HTTP_PROXY` 和 `HTTPS_PROXY` 供启动的 Codex CLI 使用，`CRAFTING_TABLE_OUTBOUND_PROXY` 供执行端的模型访问和外部检索使用。
+将以下配置加入云机的 `/etc/crafting-table/center.env`，再运行 `sudo systemctl restart crafting-table-center`。端口以实际代理配置为准。已有执行端的其他模型连接仍由 `worker.env` 配置。
 
 ```ini
-HTTP_PROXY=http://127.0.0.1:17890
-HTTPS_PROXY=http://127.0.0.1:17890
-NO_PROXY=127.0.0.1,localhost,::1
 CRAFTING_TABLE_OUTBOUND_PROXY=http://127.0.0.1:17890
 ```
-
-### 在客户端登录
-
-如果编辑了服务环境文件，运行 `sudo systemctl restart crafting-table-worker` 应用配置。在「设置 → 模型连接 → Codex 订阅」的「中枢 ChatGPT 登录」点「登录 ChatGPT」。复制设备码，打开 OpenAI 授权页，用自己的 ChatGPT 账号登录并输入设备码。若页面提示设备码登录未开启，可在 ChatGPT 的安全设置启用。[OpenAI 设备授权](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
-
-返回工作台后，从云端 Codex 给出的列表里选择「默认模型」，也可以选「跟随 Codex 默认」。保存后新开对话，执行位置保留「自动选择」。发一条短消息后，回执应显示「中心」与「ChatGPT 订阅计费」。若已有对话关联到其他执行端上的 Codex 会话，该对话会继续使用原执行端。
 
 ## 常见连接问题
 

@@ -390,6 +390,7 @@ fn work(remote: &NodeClient, config: &Path, dir: &Path, once: bool) -> Result<()
                 flush(remote, dir, &running)?;
                 let mut request = json!({"caps":caps,"capability_report":capability_report,
                     "managed_connections":true,"streamed_inputs":true,"anthropic_messages":true,
+                    "chatgpt_plan":true,
                     "live_replies":true,"chat_images":true,"conversation_followup":true,"model_effort":true,
                     "literal_chat":true,"attachment_reads":true,"stop_reply":true,"wait_for_job":!once,
                     "workspace_activity":cfg!(windows),

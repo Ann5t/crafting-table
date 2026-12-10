@@ -3,6 +3,7 @@ mod api;
 mod attachments;
 mod auth;
 mod capabilities;
+mod chatgpt;
 mod cloud_codex;
 mod devices;
 mod discovery;

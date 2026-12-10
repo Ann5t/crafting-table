@@ -342,11 +342,18 @@ pub(crate) struct CloudCodex {
     pub phase: String,
     pub code: String,
     pub attempt: Option<String>,
+    #[serde(default)]
+    pub direct: bool,
+    #[serde(default)]
+    pub legacy: bool,
+    #[serde(default)]
+    pub revocation_unconfirmed: bool,
+    pub authorization_url: Option<String>,
 }
 
 impl CloudCodex {
     pub fn pending(&self) -> bool {
-        matches!(self.phase.as_str(), "waiting" | "verify")
+        matches!(self.phase.as_str(), "waiting" | "verify" | "exchanging")
     }
 }
 
@@ -1000,6 +1007,48 @@ impl Connection {
         let response = self
             .request(method, path)?
             .timeout(Duration::from_secs(5))
+            .send()?;
+        read_json(checked(response)?)
+    }
+
+    pub fn start_chatgpt_login(&self, port: u16) -> Result<CloudCodex, Error> {
+        let response = self
+            .request("POST", &["api", "codex", "login"])?
+            .json(&json!({ "port": port }))
+            .send()?;
+        read_json(checked(response)?)
+    }
+
+    pub fn finish_chatgpt_login(&self, attempt: &str, body: &Value) -> Result<(), Error> {
+        checked(
+            self.request("PUT", &["api", "codex", "login", attempt])?
+                .timeout(Duration::from_secs(50))
+                .json(body)
+                .send()?,
+        )?;
+        Ok(())
+    }
+
+    pub fn cancel_chatgpt_login(&self, attempt: &str) -> Result<CloudCodex, Error> {
+        let response = self
+            .request("DELETE", &["api", "codex", "login", attempt])?
+            .timeout(Duration::from_secs(5))
+            .send()?;
+        read_json(checked(response)?)
+    }
+
+    pub fn refresh_chatgpt_models(&self) -> Result<CloudCodex, Error> {
+        let response = self
+            .request("POST", &["api", "codex", "models"])?
+            .timeout(Duration::from_secs(35))
+            .send()?;
+        read_json(checked(response)?)
+    }
+
+    pub fn end_chatgpt_session(&self) -> Result<CloudCodex, Error> {
+        let response = self
+            .request("DELETE", &["api", "codex", "login"])?
+            .timeout(Duration::from_secs(15))
             .send()?;
         read_json(checked(response)?)
     }

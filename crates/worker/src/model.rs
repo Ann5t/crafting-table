@@ -1,5 +1,7 @@
 #[path = "model_anthropic.rs"]
 mod anthropic;
+#[path = "model_responses.rs"]
+mod responses;
 #[path = "model_stream.rs"]
 mod stream;
 
@@ -104,13 +106,19 @@ pub fn chat(
     workspace: Option<&crate::workspace::Tools>,
 ) -> Result<Value> {
     let provider = job["provider"].as_str().context("缺少模型连接")?;
-    if provider == "codex" {
+    let plan = provider == "codex" && job["credential_source"] == "chatgpt_plan";
+    if provider == "codex" && !plan {
         return crate::research::codex_chat(job, remote, reply, image, workspace);
     }
     let native = PROVIDERS.iter().copied().find(|entry| entry.0 == provider);
     let mut receipt = Receipt::default();
     let managed = job["credential_source"].as_str() == Some("managed");
-    let (secret, endpoint) = if managed {
+    let (secret, endpoint) = if plan {
+        (
+            Zeroizing::new(remote.pair.token.clone()),
+            format!("{}/node/chatgpt", remote.server),
+        )
+    } else if managed {
         let Ok(grant) = managed_connection(job, remote, provider) else {
             return Ok(receipt.failure(
                 "credential",
@@ -140,8 +148,9 @@ pub fn chat(
     let Ok(address) = net::endpoint(&endpoint) else {
         return Ok(receipt.failure("network", "模型服务地址无效。"));
     };
-    let proxy = setting("CRAFTING_TABLE_OUTBOUND_PROXY")
-        .filter(|p| !p.trim().is_empty() && (native.is_some() || !net::loopback(&address)));
+    let proxy = setting("CRAFTING_TABLE_OUTBOUND_PROXY").filter(|p| {
+        !plan && !p.trim().is_empty() && (native.is_some() || !net::loopback(&address))
+    });
     let background = job["kind"] == "followup";
     let timeout = Duration::from_secs(if background { 32 } else { 240 });
     let Ok(http) = model_http::client(timeout, proxy.as_deref()) else {
@@ -153,11 +162,18 @@ pub fn chat(
         address,
         secret: &secret,
         anthropic: provider == "anthropic",
+        plan: plan.then_some(responses::Lease {
+            job,
+            device: &remote.pair.id,
+        }),
         automatic_workspace: job["workspace_id"] == crate::workspaces::CONVERSATION_DIRECTORY,
     };
     if background {
-        let web = net::client(timeout, proxy.as_deref())?;
         let context = job["prompt"].as_str().context("缺少复查上下文")?;
+        if plan {
+            return Ok(json!({"followup":responses::review(job, context, &api, reply)}));
+        }
+        let web = net::client(timeout, proxy.as_deref())?;
         let review = followup::api_review(
             &web,
             api.secret,
@@ -302,6 +318,7 @@ struct ChatApi<'a> {
     address: Url,
     secret: &'a str,
     anthropic: bool,
+    plan: Option<responses::Lease<'a>>,
     automatic_workspace: bool,
 }
 
@@ -313,6 +330,9 @@ impl ChatApi<'_> {
         live: &Reply,
     ) -> std::result::Result<Value, Failure> {
         receipt.requested = true;
+        if let Some(lease) = &self.plan {
+            return responses::complete(self, lease, request, receipt, live);
+        }
         loop {
             let outbound = self.http.post(self.address.clone());
             let outbound = if self.anthropic {
@@ -529,7 +549,9 @@ fn conversation(
     let preview_only = attachment_tool::preview_only(job, content.is_array());
     let project_tools = !preview_only
         && job["project"].as_str().is_some_and(|p| !p.is_empty())
-        && (api.anthropic || PROVIDERS.iter().any(|entry| job["provider"] == entry.0));
+        && (api.anthropic
+            || api.plan.is_some()
+            || PROVIDERS.iter().any(|entry| job["provider"] == entry.0));
     let project_conversations =
         project_tools && job[attachment_tool::PROJECT_CONVERSATIONS] == true;
     let files = job["attachments"]

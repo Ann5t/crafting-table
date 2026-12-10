@@ -93,6 +93,12 @@ impl Store {
         ensure_column(&tx, "jobs", "confirm_stop", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&tx, "jobs", "workspace_id", "TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&tx, "jobs", "workspace_log", "TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(
+            &tx,
+            "jobs",
+            "lease_chatgpt_account",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS jobs_executing ON jobs(target,touched,conversation)
              WHERE status='running' OR (status='stopped' AND confirm_stop=1);",

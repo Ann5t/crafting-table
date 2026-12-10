@@ -1679,7 +1679,11 @@ impl Session {
                     return;
                 }
                 let command = if provider == "codex" {
-                    Command::ReadCloudCodex
+                    if self.cloud_codex.direct && !self.cloud_codex.legacy {
+                        Command::RefreshChatgptModels
+                    } else {
+                        Command::ReadCloudCodex
+                    }
                 } else {
                     Command::ReadModels(provider)
                 };
@@ -1690,13 +1694,26 @@ impl Session {
                 if !self.cloud_codex_visible(ui) || self.cloud_codex.pending() {
                     return;
                 }
-                Command::StartCloudCodex
+                Command::StartCloudCodex {
+                    direct: self.state.supports("chatgpt_plan")
+                        && self.cloud_codex.phase != "verify",
+                }
             }
             Action::CloudCodexCancel => {
                 let Some(attempt) = self.cloud_codex.attempt.clone() else {
                     return;
                 };
-                Command::CancelCloudCodex(attempt)
+                Command::CancelCloudCodex {
+                    attempt,
+                    direct: self.cloud_codex.direct,
+                }
+            }
+            Action::CloudCodexLogout => {
+                if !self.cloud_codex.direct || self.cloud_codex.legacy || self.cloud_codex.pending()
+                {
+                    return;
+                }
+                Command::EndChatgptSession
             }
             Action::SaveModelKey | Action::ClearModelKey => {
                 let Some(change) = self.model_connection_change(ui, action) else {
@@ -2310,7 +2327,7 @@ impl Session {
                 .and_then(Option::as_ref)
                 .map_or_else(Vec::new, |catalog| catalog.ids.clone())
         };
-        let saved = self.state.models.get(provider);
+        let saved = self.configured_model(provider);
         if (!saved.is_empty() || provider == "codex")
             && let Some(index) = ids.iter().position(|id| id == saved)
         {
@@ -2330,6 +2347,23 @@ impl Session {
         model_name(provider, id)
     }
 
+    fn configured_model(&self, provider: &str) -> &str {
+        let saved = self.state.models.get(provider);
+        if provider == "codex"
+            && self.cloud_codex.direct
+            && !self.cloud_codex.legacy
+            && !self
+                .cloud_codex
+                .models
+                .iter()
+                .any(|model| model.id == saved)
+        {
+            ""
+        } else {
+            saved
+        }
+    }
+
     fn configured_model_label<'a>(&'a self, provider: &str, model: &'a str) -> &'a str {
         if !model.is_empty() {
             self.model_label(provider, model)
@@ -2338,7 +2372,7 @@ impl Session {
                 .models
                 .iter()
                 .find(|model| model.default)
-                .map_or("由 Codex 选择型号", |model| model.name.as_str())
+                .map_or("使用套餐默认模型", |model| model.name.as_str())
         } else {
             "未选择模型"
         }
@@ -2359,7 +2393,7 @@ impl Session {
     fn request_models(&self, provider: &str, current: &str) -> Vec<String> {
         let mut choices = Vec::new();
         if !provider.is_empty() {
-            let saved = self.state.models.get(provider);
+            let saved = self.configured_model(provider);
             if !saved.is_empty() || provider == "codex" {
                 choices.push(String::new());
             }
@@ -2386,7 +2420,7 @@ impl Session {
         let model = if ui.get_request_automatic_model() {
             "".into()
         } else if model.is_empty() {
-            self.state.models.get(provider).into()
+            self.configured_model(provider).into()
         } else {
             model
         };
@@ -2480,7 +2514,7 @@ impl Session {
                 if choices.is_empty() && !can_fetch {
                     return None;
                 }
-                let saved = self.state.models.get(provider);
+                let saved = self.configured_model(provider);
                 Some(ModelGroup {
                     id: provider.into(),
                     label: provider_name(provider).into(),
@@ -2640,7 +2674,7 @@ impl Session {
             ids.iter()
                 .map(|id| {
                     if id.is_empty() {
-                        "由 Codex 选择型号".into()
+                        self.configured_model_label(provider, "").into()
                     } else {
                         self.model_label(provider, id).into()
                     }
@@ -2715,6 +2749,16 @@ impl Session {
         let cloud = &self.cloud_codex;
         let status = if !self.state.supports("cloud_codex") {
             "更新中心和云端执行端后，可在这里登录。"
+        } else if cloud.direct {
+            match cloud.phase.as_str() {
+                "waiting" => "请在系统浏览器完成 ChatGPT 授权。",
+                "exchanging" => "正在读取此 ChatGPT 套餐的模型…",
+                "expired" => "授权已过期，请重新登录。",
+                "failed" => "ChatGPT 授权未完成。请在浏览器确认授权，并检查中枢能否访问 OpenAI。",
+                _ if cloud.legacy => "已有 Codex 连接。可使用 ChatGPT 登录，切换到套餐直连。",
+                _ if cloud.worker == "ready" => "中枢已授权。连接此中枢的电脑和手机可直接使用。",
+                _ => "使用 ChatGPT 登录后，可通过此中枢使用套餐额度。",
+            }
         } else {
             match cloud.phase.as_str() {
                 "waiting" => "正在向云端获取设备码…",
@@ -2726,7 +2770,7 @@ impl Session {
                 _ => match cloud.worker.as_str() {
                     "ready" => "中枢已授权。连接此中枢的电脑和手机可直接使用。",
                     "signed_out" => "在浏览器授权一次，电脑和手机即可通过此中枢使用 Codex。",
-                    "missing_cli" => "中枢缺少 Codex CLI。请用内含 Codex 的 Linux 包升级。",
+                    "missing_cli" => "升级中枢和客户端后，可使用 ChatGPT 登录。",
                     "missing_workspace" => "中枢的 Codex 工作目录不可用。",
                     "other_auth" => "云端 Codex 正在使用其他登录方式。",
                     "offline" => "云端执行端尚未连接。",
@@ -2738,6 +2782,9 @@ impl Session {
         ui.set_cloud_codex_status(status.into());
         ui.set_cloud_codex_ready(cloud.worker == "ready");
         ui.set_cloud_codex_pending(cloud.pending());
+        ui.set_cloud_codex_can_logout(
+            cloud.direct && !cloud.legacy && !cloud.pending() && cloud.worker == "ready",
+        );
         ui.set_cloud_codex_can_start(
             self.state.supports("cloud_codex")
                 && !cloud.pending()
@@ -3451,10 +3498,13 @@ impl Session {
                 Command::Attach { .. } => "正在读取收到的文件…",
                 Command::Download { .. } | Command::DownloadReference { .. } => "正在准备文件…",
                 Command::Search { .. } => "正在搜索…",
-                Command::ReadModels(_) | Command::ReadCloudCodex => "正在获取模型…",
+                Command::ReadModels(_)
+                | Command::ReadCloudCodex
+                | Command::RefreshChatgptModels => "正在获取模型…",
                 Command::DeleteProject(_) => "正在删除项目…",
-                Command::StartCloudCodex => "正在发起云端登录…",
-                Command::CancelCloudCodex(_) => "正在取消云端登录…",
+                Command::StartCloudCodex { .. } => "正在发起云端登录…",
+                Command::CancelCloudCodex { .. } => "正在取消云端登录…",
+                Command::EndChatgptSession => "正在断开 ChatGPT 授权…",
                 _ => "正在处理…",
             };
             notice(ui, label, false);
@@ -3934,6 +3984,11 @@ impl Session {
                 }
             }
             Ok(Event::CloudCodex(status)) => {
+                if self.cloud_codex.pending() && !status.pending()
+                    || self.cloud_codex.worker != status.worker
+                {
+                    self.next_poll = Instant::now();
+                }
                 self.cloud_codex = status;
                 self.next_cloud_poll = Instant::now()
                     + Duration::from_secs(if self.cloud_codex.pending() { 2 } else { 6 });
@@ -3947,7 +4002,15 @@ impl Session {
                         notice(ui, "暂未获取到云端 Codex 模型。", true);
                     }
                 } else if flight == Flight::User {
-                    notice(ui, "", false);
+                    if self.cloud_codex.revocation_unconfirmed {
+                        notice(
+                            ui,
+                            "中枢已断开。OpenAI 未确认撤销，可在 ChatGPT 设置中核对授权。",
+                            true,
+                        );
+                    } else {
+                        notice(ui, "", false);
+                    }
                 }
             }
             Ok(Event::ModelConnectionChanged { provider, message }) => {

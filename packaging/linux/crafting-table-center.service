@@ -9,6 +9,7 @@ Group=crafting-table
 UMask=0077
 StateDirectory=crafting-table
 StateDirectoryMode=0700
+EnvironmentFile=-/etc/crafting-table/center.env
 ExecStart=/usr/local/bin/crafting-table-center --data /var/lib/crafting-table serve
 Restart=on-failure
 NoNewPrivileges=yes

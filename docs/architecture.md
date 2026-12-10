@@ -11,7 +11,7 @@
 | 随手办事 | 在普通对话里提问或添加附件，写明希望模型或工具完成的工作。耗时任务提交后可以关闭应用，从原对话取回结果。 |
 | 推进项目 | 同一项目有多段对话和一份共享资料池。本人可增删、改名，AI 按授权读取、引用或整理。保留版本、来源、运行记录与产物去向。普通对话可归到已有项目。 |
 | 跨设备执行 | 云端能做的就地处理。专用任务分派到 Windows 的已有工作会话或板上实际环境。执行设备可直接请求获授权模型，断线后补报。 |
-| 掌握模型和费用 | 中心管理默认连接，单次可指定模型和执行位置。分别记录请求发起设备、所用模型与计费来源。DeepSeek、MiniMax 接 API，Pro 100 通过设备上已登录的 Codex 接续原会话，目标型号为 GPT‑6.2 Sol。 |
+| 掌握模型和费用 | 中心管理默认连接，单次可指定模型和执行位置。分别记录请求发起设备、所用模型与计费来源。DeepSeek、MiniMax 接 API，ChatGPT 套餐通过中枢授权，从账号开放的列表选择模型。 |
 | 回顾与主动发现 | 归档、跨项目检索、时间线可找回原始问题和依据。助手围绕未决问题推送有出处且有新意的线索，重复内容保持安静。 |
 
 浅暖白底、深灰中文正文、舒适字号与留白，接近 Codex 的阅读习惯。普通正文用比例字体，等宽字体留给代码。桌面左侧是项目和最近对话，正文与底部输入框对齐，执行设备在「任务选项」中选择。桌面可在对话旁查看依据与产物。桌面宽窄窗口使用同一套字号，正文默认 16 逻辑像素。手机用单列，正文默认 15 逻辑像素，跟随系统字号。输入区和附件动作靠近底部，按钮保留至少 48 逻辑像素的触摸高度。上传、断网、失败与完成有明确反馈，新增结果保留正在阅读的位置。切换项目或重开应用时，可继续编辑本机保存的文字草稿。常用按钮直接描述动作，任务选项有单次变更时会显示提示。[0.1.2 桌面参考图](screenshots/工作台-Windows.png) · [0.1.2 手机参考图](screenshots/工作台-360px.png)
@@ -22,7 +22,7 @@
 |---|---|
 | 中心 | `crafting-table-center` 通过 axum 提供 API，SQLite 保存项目、会话、设备、租约和归档状态，文件按 SHA-256 存放。记录资料版本、任务前因后果、归档来源和结果的后续用途。模型密钥加密保存，登记设备按任务取用。 |
 | 执行端 | `crafting-table-worker` 主动向中心领取本机任务，执行中单独续约并保存回执。中枢可同时处理多段独立的普通对话。同一段对话在同一执行端按顺序处理，科研、PDF 转图、后台复查和允许写工作区的 Codex 任务独占执行。支持 Poppler、DeepSeek、MiniMax、Codex 原会话、MATLAB CPU 仿真与 GPU FFT、ARM 温度实测和存储接力。通过 `nexus-devices` 可只读查看 Nexus 1.1.8 设备。 |
-| 聊天的设备工具 | 聊天模型可以调用 `get_device_info`。该操作在本次选中的执行端运行，读取设备编号、系统、架构、逻辑 CPU 和系统提供的硬件型号。Codex 订阅通过任务自己的 MCP 工具提供相同操作。设备查询只接受空参数，纯图片首轮和后台复查沿用各自的调用方式。 |
+| 聊天的设备工具 | 聊天模型可以调用 `get_device_info`。该操作在本次选中的执行端运行，读取设备编号、系统、架构、逻辑 CPU 和系统提供的硬件型号。ChatGPT 套餐直连使用函数工具，既有 Codex CLI 路径通过 MCP 提供相同操作。设备查询只接受空参数。 |
 | 工作目录工具 | 手动登记的目录由执行端核验，文件读写以目录句柄为边界。Linux 和 Windows 手动登记目录的 Bash 用 Bubblewrap，后者经 WSL 2。「当前对话」目录按配对和对话编号生成。Linux 配对文件旁保存对话目录，Windows 的 cmd 和 PowerShell 用 AppContainer 执行。Windows 执行端也提供独立 Edge 会话和本机窗口操作，窗口授权随本轮结束。工具经 API 函数调用或 Codex MCP 暴露，回执由中枢按原任务租约核验。 |
 | 原生界面 | Slint 负责桌面和移动布局，Windows 使用原生文件对话框与 DPAPI，Android 使用系统文档选择器和 Keystore。客户端在系统保护下保存连接凭据，应用带上状态游标来读取有变更的区段。桌面在对话旁展示证据，手机使用单列布局并跟随系统字号。 |
 | 工作台助手 | 普通对话和项目对话都可以在有待定事项时自动触发一次后台复查。原对话收到有新依据的消息和可打开的出处，Windows 和 Android 同步消息及已读状态。早期已登记的项目跟进仍能接收项目证据。 |
@@ -78,12 +78,12 @@ Windows 与 Android 的平台适配层负责文件选择和凭据保护。Window
 | 任务和网络 | 中心创建任务并选执行位置，设备定期通过 HTTPS 领取并回报进度。应用用 `GET /api/state?cursor=…` 读取变更的区段，首次登录、无效游标或旧中心返回完整状态。任务记录区分实际执行端、发起模型请求的进程、模型、计费来源和服务商回执。多个节点共用同一公网 IP 时仍可核对来源。 |
 | 资料与工程原件 | SQLite 存项目、版本、权限、内容摘要和上下游引用。资料及产物原件在中心文件系统按摘要存放。项目新对话可以按执行租约查阅本项目普通和归档对话的摘要。聊天归属与归档状态单独保存。执行端按任务授权下载指定版本，以有界缓冲流式收发。上传写临时文件、校验后发布原件，再通过数据库事务登记可见版本。回传按领取凭证幂等提交，确认重跑后通过新任务标识关联原任务。 |
 | 中断与恢复 | 领取时发任务租约，设备保存待回传回执。关手机后任务继续。网络恢复后补报，重复回报只提交一次结果。设备进程退出后，按工具的检查点决定是否能续跑。结果未知的付费推理和有副作用的实测进入待确认。 |
-| 模型与已有会话 | 模型连接、执行位置、出网路径分别选择。云端和获准的设备均可直接请求所选模型，凭据依连接和节点授权。Codex 由所在设备预先绑定会话编号和工作目录，记录实际工作目录及完整 Git 提交标识，恢复后核对新增结果仍归原会话。Pro 100 单独验证账号、目标部署与实际计费，额度异常保留停点。[Codex 会话接口](https://learn.chatgpt.com/docs/app-server) |
+| 模型与已有会话 | 模型连接、执行位置、出网路径分别选择。ChatGPT 套餐推理经中枢，工具在所选设备运行。同一设备上打开原工作台对话可复用原目录，既有独立 Codex CLI 会话由原设备管理。任务回执记录模型和计费来源。 |
 | 助手后台跟进 | 普通对话完成后，如果出现可能随时间变化且尚未确定的事项，中心在同一对话下排入一次延迟复查。执行端优先处理用户当前的请求。继续聊天或归档会取消旧检查，丢失租约的检查最多恢复一次。只有选择所用连接能核对的公开来源、并确认有值得提醒的新进展时，才回到原对话发消息。 |
 
 日常安装分为客户端和服务端。Windows 与 Android 共用客户端代码，移动适配负责 Android 启动、系统文件选择与本机凭据存储，随 APK 交付。Linux 服务包包含中心和执行端。中心负责数据、同步与任务分派，执行端负责模型调用及工具任务，也可以独立安装到 Windows 或树莓派。
 
-后台复查复用中心的 SQLite 队列、执行租约和同步，默认等待 45 分钟。复查到期后的领取窗口为 12 小时，每个中心 24 小时内最多领取八次。Codex 用独立的只读会话执行实时搜索。DeepSeek 使用公开搜索接口，MiniMax 的搜索需要支持 Token Plan 搜索的凭据。执行端核对实际检索结果中的链接及引文，中心在同一事务提交提醒和出处。完成或已经买到的事项、重复结论和无来源的结果保持安静。 [Codex 实时搜索](https://learn.chatgpt.com/docs/web-search) · [DeepSeek Search & Fetch](https://api-docs.deepseek.com/guides/search/) · [MiniMax Search](https://github.com/MiniMax-AI/MiniMax-Coding-Plan-MCP)
+后台复查复用中心的 SQLite 队列、执行租约和同步，默认等待 45 分钟。复查到期后的领取窗口为 12 小时，每个中心 24 小时内最多领取八次。ChatGPT 套餐可在账号和模型允许时请求网页搜索。DeepSeek 使用公开搜索接口，MiniMax 的搜索需要支持 Token Plan 搜索的凭据。执行端核对实际检索结果中的链接及引文，中心在同一事务提交提醒和出处。完成或已经买到的事项、重复结论和无来源的结果保持安静。 [ChatGPT 套餐支持的工具](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) · [DeepSeek Search & Fetch](https://api-docs.deepseek.com/guides/search/) · [MiniMax Search](https://github.com/MiniMax-AI/MiniMax-Coding-Plan-MCP)
 
 项目跟进和队列恢复的设计参考了开源实现。 [OpenDot 调度与去重](https://github.com/defog-ai/opendot/blob/687c15b5ca18c0b90853a8b02e33158e3fae5e6b/src/opendot/schedules.py#L208-L285) · [DeepSeek Harness 对话送达](https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/subsystems/schedule.md#L125-L142) · [Pi Durable 的信号与恢复](https://github.com/earendil-works/pi/blob/1174d0a0469da799fae5ebb24bd175bdb35acb37/packages/durable/README.md#signals)
 
@@ -103,9 +103,9 @@ Windows 与 Android 的平台适配层负责文件选择和凭据保护。Window
 
 OpenAI API、OpenRouter、Google Gemini、通义千问、Kimi、智谱 GLM、xAI Grok 和自定义网关共用现有 Rust Chat Completions 调用与流式转发。模型目录从对应基础地址的 `/models` 读取，没有目录时可以在设置里手填模型 ID。自定义回环地址由中枢同机的执行端调用。服务商预设定义在 [model_providers.rs](../shared/model_providers.rs)。[Pi 模型配置](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md) · [DeepSeek Harness 模型接入](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.zh.md)
 
-Linux 服务包内含官方 Codex CLI，安装执行端时自动设置默认工作目录。已有的 `CODEX_HOME` 和 `CRAFTING_TABLE_CODEX_WORKSPACE` 设置可继续使用。Windows 或 Android 可在「设置 → 模型连接 → Codex 订阅」为中枢登录。中枢同机执行端通过标准输入输出运行 Codex App Server，客户端可以接收一次性设备码。官方 Codex 在执行端保存授权并提供可选模型。连接该中枢的客户端可共用这条云端模型连接。Windows 直接运行本机 Codex 时，使用「Windows 独立执行（可选）」中的本机授权。[官方 Codex 登录说明](https://learn.chatgpt.com/docs/auth) · [Codex App Server](https://learn.chatgpt.com/docs/app-server)
+Windows 或 Android 在「设置 → 模型连接 → Codex 订阅」为中枢发起授权。系统浏览器回调到本机客户端，客户端通过已验证的中枢连接上交授权回执。中枢用 PKCE 交换令牌、验证签名和套餐授权，将凭据加密保存并集中刷新。执行端持任务租约向中枢请求 Responses API 流，模型 ID 由中枢核定。文件和命令沿用工作台对话目录与执行工具。 [官方 ChatGPT 登录](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) · [套餐模型与推理](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 
-继续之前的任务时，打开原工作台对话。中枢会沿用该对话已有的 Codex 会话绑定。结果保存实际模型、工作目录和 Git 提交摘要。
+套餐直连从中枢已有的工作台消息恢复对话，按执行设备复用原对话工作目录。既有安装提供的 Codex App Server 连接可以继续运行在旧授权路径上。该路径使用原设备上的 CLI 会话绑定。
 
 ## 构建发布包
 
@@ -113,7 +113,7 @@ Linux 服务包内含官方 Codex CLI，安装执行端时自动设置默认工�
 
 ### Linux 服务包
 
-Linux 归档以 glibc 2.28 为目标。准备 Rustup、Zig 和 Python 3.11 或更新版本。打包命令在 `dist/` 生成 x86-64 和 ARM64 包，内含按 SHA-256 核对的官方 Codex CLI。可以用 `--codex-cache` 指定已有的上游归档与许可文件目录。[Rust 安装](https://rustup.rs/) · [Zig 下载](https://ziglang.org/download/)
+Linux 归档以 glibc 2.28 为目标。准备 Rustup、Zig 和 Python 3.11 或更新版本。打包命令在 `dist/` 生成 x86-64 和 ARM64 包，包含中枢、工作台执行端和部署工具。 [Rust 安装](https://rustup.rs/) · [Zig 下载](https://ziglang.org/download/)
 
 ```sh
 rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu

@@ -12,7 +12,7 @@ use zip::{CompressionMethod, ZipArchive};
 use crate::{
     attachments,
     auth::{self, Device},
-    capabilities, dispatch, dot,
+    capabilities, chatgpt, dispatch, dot,
     error::{Problem, Result},
     library, model_catalog,
     model_providers::{self, ANTHROPIC_MESSAGES, COMPATIBLE_API, PROVIDERS, Route},
@@ -168,11 +168,25 @@ impl DeviceRow {
         })
     }
 
-    fn capabilities(&self, vault: &Vault) -> Result<Vec<String>> {
+    fn capabilities(&self, vault: &Vault, plan_ready: Option<bool>) -> Result<Vec<String>> {
         let mut caps = serde_json::from_str(&self.caps)?;
         add_managed(&mut caps, self.managed, vault, &self.id);
+        add_chatgpt(&mut caps, plan_ready);
         Ok(caps)
     }
+}
+
+fn add_chatgpt(caps: &mut Vec<String>, plan_ready: Option<bool>) {
+    if let Some(ready) = plan_ready {
+        caps.retain(|cap| cap != "codex");
+        if ready && caps.iter().any(|cap| cap == chatgpt::CAPABILITY) {
+            caps.push("codex".into());
+        }
+    }
+}
+
+fn chatgpt_ready(store: &Store) -> Result<Option<bool>> {
+    Ok(chatgpt::Account::read(store)?.map(|account| account.ready()))
 }
 
 fn add_managed(caps: &mut Vec<String>, managed: bool, vault: &Vault, device: &str) {
@@ -227,6 +241,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
     let notices = dot::notices(&tx)?;
     let conversations = search::conversations(&tx)?;
     let vault = Vault::read(store.provider_vault())?;
+    let plan_ready = chatgpt_ready(store)?;
     let connections = vault.status(&tx)?;
     let mut references = references::by_job(&tx)?;
     let mut sources = provenance(
@@ -262,7 +277,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         }]
     };
     for device in devices {
-        let mut caps = device.capabilities(&vault)?;
+        let mut caps = device.capabilities(&vault, plan_ready)?;
         capabilities::filter_disabled(&tx, &device.id, &mut caps)?;
         device_state.push(DeviceStatus {
             name: names.remove(&device.id).unwrap_or_default(),
@@ -404,6 +419,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 ANTHROPIC_MESSAGES,
                 "codex",
                 "cloud_codex",
+                chatgpt::CAPABILITY,
                 "chat_attachments",
                 "attachment_batches",
                 "background_image_upload",
@@ -537,7 +553,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
     }
     let manage = allowed.is_some_and(|p| p.ai_write != 0) && body["manage_files"] == true;
     let store_only = kind == "chat" && prompt.trim().is_empty() && filename.is_some() && !has_image;
-    let (provider, model, effort, history) = if kind == "chat" && !store_only {
+    let (provider, model, effort, history, chatgpt_plan) = if kind == "chat" && !store_only {
         let configuration = model_settings::load(&tx)?;
         let provider = match &body["provider"] {
             Value::Null => configuration.default.as_str(),
@@ -551,7 +567,7 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
             ));
         }
         let preference = optional_text(&body, "model", 120)?;
-        let model = if provider == "codex" && body["model_auto"] == true {
+        let mut model = if provider == "codex" && body["model_auto"] == true {
             ""
         } else if preference.is_empty() {
             configuration
@@ -564,36 +580,64 @@ pub(crate) fn submit(store: &Store, db: &mut Connection, mut body: Value) -> Res
         if model.is_empty() && provider != "codex" {
             return Err(Problem::bad("请先设置此连接的模型名称。"));
         }
-        let options = model_catalog::efforts(provider, model);
+        let plan = if provider == "codex" {
+            chatgpt::Account::read(store)?
+        } else {
+            None
+        };
+        if let Some(account) = &plan {
+            if !account.ready() {
+                return Err(Problem::conflict("请在设置中重新授权 ChatGPT 套餐。"));
+            }
+            if !body["session"].is_null() && body["session"] != "" {
+                return Err(Problem::bad("已有 Codex CLI 会话请使用原设备继续。"));
+            }
+            model = account.model(model).or_else(|error| {
+                if preference.is_empty() {
+                    account.model("")
+                } else {
+                    Err(error)
+                }
+            })?;
+        }
+        let supports_effort = |effort: &str| {
+            plan.as_ref().map_or_else(
+                || model_catalog::efforts(provider, model).contains(&effort),
+                |account| account.supports_effort(model, effort),
+            )
+        };
         let effort = match optional_text(&body, "effort", 12)? {
             "" => configuration
                 .model_efforts
                 .get(provider)
                 .map_or("", String::as_str),
             "auto" => "",
-            value if options.contains(&value) => value,
+            value if supports_effort(value) => value,
             _ => return Err(Problem::bad("所选模型不支持这个思考强度。")),
         };
-        let effort = if options.contains(&effort) {
-            effort
-        } else {
-            ""
-        };
+        let effort = if supports_effort(effort) { effort } else { "" };
         (
             provider.to_owned(),
             model.to_owned(),
             effort.to_owned(),
             history(&tx, &conversation, project.as_deref(), None)?,
+            plan.is_some(),
         )
     } else {
-        (String::new(), String::new(), String::new(), Vec::new())
+        (
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            false,
+        )
     };
     let capability = match kind {
         "pdf" => "pdf",
         "research" => crate::research::operation(&body)?,
         _ => &provider,
     };
-    let previous = if provider == "codex" {
+    let previous = if provider == "codex" && !chatgpt_plan {
         crate::research::previous_device(&tx, &conversation)?
     } else {
         None
@@ -869,8 +913,9 @@ fn retry_target(store: &Store, db: &Connection, previous: &str, choice: &str) ->
         DeviceRow::read,
     )?;
     let vault = Vault::read(store.provider_vault())?;
+    let plan_ready = chatgpt_ready(store)?;
     for device in devices {
-        let mut caps = device.capabilities(&vault)?;
+        let mut caps = device.capabilities(&vault, plan_ready)?;
         capabilities::filter_disabled(db, &device.id, &mut caps)?;
         if caps.iter().any(|cap| cap == capability)
             && (!effort || caps.iter().any(|cap| cap == MODEL_EFFORT))
@@ -1003,8 +1048,9 @@ fn target(
         return Err(Problem::missing("执行设备未登记。"));
     }
     let vault = Vault::read(store.provider_vault())?;
+    let plan_ready = chatgpt_ready(store)?;
     for device in devices {
-        let mut caps = device.capabilities(&vault)?;
+        let mut caps = device.capabilities(&vault, plan_ready)?;
         capabilities::filter_disabled(db, &device.id, &mut caps)?;
         if (!effort || caps.iter().any(|item| item == MODEL_EFFORT))
             && ((request != "auto" && !directed_model && device.seen == 0.0)
@@ -1106,6 +1152,9 @@ pub(crate) fn claim(
     if body[ANTHROPIC_MESSAGES] == true {
         capabilities.push(ANTHROPIC_MESSAGES.to_owned());
     }
+    if body[chatgpt::CAPABILITY] == true {
+        capabilities.push(chatgpt::CAPABILITY.to_owned());
+    }
     let supports_effort = body[MODEL_EFFORT] == true;
     if supports_effort {
         capabilities.push(MODEL_EFFORT.to_owned());
@@ -1114,12 +1163,17 @@ pub(crate) fn claim(
     device.authenticate(&tx)?;
     let clock = now();
     let caps = serde_json::to_string(&capabilities)?;
+    let plan = chatgpt::Account::read(store)?;
     let managed = body["managed_connections"].as_bool().unwrap_or(false);
     tx.execute(
         "UPDATE devices SET seen=?1,caps=?2,managed_connections=?3 WHERE id=?4",
         params![clock, caps, managed, device.id],
     )?;
     capabilities::record(&tx, &device.id, body.get("capability_report"), clock)?;
+    add_chatgpt(
+        &mut capabilities,
+        plan.as_ref().map(chatgpt::Account::ready),
+    );
     model_settings::device_ready(&tx, &capabilities)?;
     let parallel = device.id == "center" && body["parallel_chat"] == true;
     let exclusive_codex = parallel && body["workspace_write"] == true;
@@ -1339,13 +1393,40 @@ pub(crate) fn claim(
         serde_json::from_str(&job.context)?
     };
     let lease = auth::token::<24>()?;
+    let plan = plan.filter(|account| {
+        account.ready()
+            && job.provider == "codex"
+            && matches!(job.kind.as_str(), "chat" | "followup")
+            && capabilities.iter().any(|cap| cap == chatgpt::CAPABILITY)
+    });
+    let model = if let Some(account) = &plan {
+        match account.model(&job.model) {
+            Ok(model) => model,
+            Err(error) if job.kind == "followup" => account.model("").map_err(|_| error)?,
+            Err(_) => {
+                tx.execute(
+                    "UPDATE jobs SET status='error',message=?2,touched=?3 WHERE id=?1",
+                    params![
+                        job.id,
+                        "ChatGPT 套餐的模型列表已变化，请重新选择模型。",
+                        clock
+                    ],
+                )?;
+                tx.commit()?;
+                return Ok(Value::Null);
+            }
+        }
+    } else {
+        job.model.as_str()
+    };
     let source = match (job.kind.as_str(), job.provider.as_str()) {
+        ("chat" | "followup", "codex") if plan.is_some() => chatgpt::CAPABILITY,
         ("chat" | "followup", "codex") => "local_codex",
         ("chat" | "followup", provider) if managed && vault.configured(provider) => "managed",
         ("chat" | "followup", _) => "environment",
         _ => "",
     };
-    let session = if job.kind == "chat" && job.provider == "codex" {
+    let session = if job.kind == "chat" && source == "local_codex" {
         crate::research::session_for_job(&tx, &job.id)?
     } else {
         Value::Null
@@ -1406,7 +1487,8 @@ pub(crate) fn claim(
     };
     tx.execute(
         "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3,lease_device=?4,
-             lease_project=?5,confirm_stop=?6,target=?8,workspace_id=?9 WHERE id=?7",
+             lease_project=?5,confirm_stop=?6,target=?8,workspace_id=?9,
+             lease_chatgpt_account=?10,model=?11 WHERE id=?7",
         params![
             clock,
             lease,
@@ -1416,7 +1498,10 @@ pub(crate) fn claim(
             (parallel || !workspace_id.is_empty()) && body["stop_reply"] == true,
             job.id,
             device.id,
-            workspace_id
+            workspace_id,
+            plan.as_ref()
+                .map_or("", |account| account.generation.as_str()),
+            model
         ],
     )?;
     tx.commit()?;
@@ -1451,7 +1536,7 @@ pub(crate) fn claim(
         legacy_prompt
     };
     let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":prompt,"provider":job.provider,
-        "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
+        "model":model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
         "credential_source":source});
     if !workspace_id.is_empty() {
         response["workspace_id"] = json!(workspace_id);
@@ -1550,6 +1635,26 @@ pub(crate) fn connection(
     Ok(grant)
 }
 
+pub(crate) fn chatgpt_lease(
+    db: &Connection,
+    device: &Device,
+    body: &Value,
+) -> Result<(String, String)> {
+    device.authenticate(db)?;
+    let job = live_job(db, device, body)?;
+    if job.provider != "codex"
+        || job.credential_source != chatgpt::CAPABILITY
+        || !matches!(job.kind.as_str(), "chat" | "followup")
+    {
+        return Err(Problem::forbidden("当前任务无权使用 ChatGPT 套餐连接。"));
+    }
+    Ok(db.query_row(
+        "SELECT lease_chatgpt_account,model FROM jobs WHERE id=?1",
+        [&job.id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
 pub(crate) struct LiveJob {
     pub(crate) id: String,
     pub(crate) kind: String,
@@ -1592,7 +1697,7 @@ pub(crate) fn pulse(db: &mut Connection, device: &Device, body: &Value) -> Resul
     )?;
     let renewed = tx.execute(
         "UPDATE jobs SET touched=?1 WHERE id=?2 AND target=?3 AND lease=?4 AND status='running'
-        AND (credential_source<>'managed' OR touched>?5)
+        AND (credential_source NOT IN ('managed','chatgpt_plan') OR touched>?5)
         AND (lease_device IS NULL OR lease_device=?6)
         AND NOT EXISTS(SELECT 1 FROM job_retries WHERE original=?2)
         AND (touched>?5 OR NOT EXISTS(

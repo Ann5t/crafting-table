@@ -40,6 +40,7 @@ mod windows {
         OFN_DONTADDTORECENT, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
         OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     use zeroize::Zeroize;
 
     impl Platform for DesktopPlatform {
@@ -55,6 +56,24 @@ mod windows {
 
         fn supports_local_codex(&self) -> bool {
             !self.qa
+        }
+
+        fn open_browser(&self, url: &str, _preview_allowed: bool) -> Result<(), String> {
+            let target: Vec<u16> = url.encode_utf16().chain([0]).collect();
+            let handle = unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    null(),
+                    target.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if handle as isize <= 32 {
+                return Err("无法打开系统浏览器。".into());
+            }
+            Ok(())
         }
 
         fn local_codex_status(&self, login: bool) -> Result<String, String> {
@@ -443,6 +462,19 @@ mod windows {
 impl Platform for DesktopPlatform {
     fn is_qa(&self) -> bool {
         self.qa
+    }
+
+    fn open_browser(&self, url: &str, _preview_allowed: bool) -> Result<(), String> {
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(program)
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|_| "无法打开系统浏览器。".to_owned())
     }
 
     fn load_local(&self, _: LocalRecord) -> Result<Option<Zeroizing<Vec<u8>>>, String> {

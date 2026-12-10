@@ -79,6 +79,7 @@ fn provider_authentication_and_quota_failures_keep_receipts() -> Result<()> {
             address,
             secret: SIMULATED_KEY,
             anthropic: false,
+            plan: None,
             automatic_workspace: false,
         };
         let mut receipt = Receipt::default();
@@ -214,6 +215,7 @@ fn managed_connection_runs_through_center_and_fixture_origin() -> Result<()> {
         address,
         secret: &key,
         anthropic: false,
+        plan: None,
         automatic_workspace: false,
     };
     let mut receipt = Receipt::default();

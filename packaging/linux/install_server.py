@@ -31,7 +31,6 @@ UNITS = Path("/etc/systemd/system")
 RUN = Path("/run")
 ACCOUNT = "crafting-table"
 PREFIX = "crafting-table-"
-CODEX_BINARY = f"{PREFIX}codex"
 LOOPBACK = public_https.LOOPBACK
 HTTPS_CONFIG = Path("/etc/crafting-table-https")
 HTTPS_UNIT = f"{PREFIX}https.service"
@@ -338,8 +337,6 @@ class Installation:
                 if not file.is_file():
                     raise RuntimeError(f"安装包缺少 {file.name}")
         with_worker = "worker" in self.units
-        if with_worker and not (BUNDLE / CODEX_BINARY).is_file():
-            raise RuntimeError(f"安装包缺少 {CODEX_BINARY}")
         https_changed = self.prepare_https() if self.args.public_address else None
         changed = {}
         for role in self.units:
@@ -353,11 +350,7 @@ class Installation:
         self.prepare_state()
         if with_worker:
             directory(STATE / "codex-workspace", self.uid, self.gid, 0o700)
-            codex_changed = self.publish(
-                BUNDLE / CODEX_BINARY, BIN / CODEX_BINARY, 0o755, validation="--version"
-            )
-            pairing_changed = self.prepare_worker()
-            changed["worker"] |= codex_changed or pairing_changed
+            changed["worker"] |= self.prepare_worker()
         service("daemon-reload")
         for role in self.units:
             name = f"{PREFIX}{role}.service"

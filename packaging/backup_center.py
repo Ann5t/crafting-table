@@ -13,7 +13,10 @@ import tempfile
 from zipfile import ZIP_STORED, ZipFile
 
 
-FIXED = {"desk.sqlite3", "owner.key", "provider-vault/master.key", "provider-vault/connections.sealed"}
+FIXED = {
+    "desk.sqlite3", "owner.key", "provider-vault/master.key",
+    "provider-vault/connections.sealed", "provider-vault/chatgpt-plan.sealed",
+}
 BLOB_NAME = re.compile(r"[0-9a-f]{64}")
 DEVICE_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\.device\.json")
 

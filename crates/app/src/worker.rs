@@ -233,8 +233,15 @@ pub(crate) enum Command {
     ModelPreset(PresetChange),
     ReadModels(&'static str),
     ReadCloudCodex,
-    StartCloudCodex,
-    CancelCloudCodex(String),
+    StartCloudCodex {
+        direct: bool,
+    },
+    CancelCloudCodex {
+        attempt: String,
+        direct: bool,
+    },
+    RefreshChatgptModels,
+    EndChatgptSession,
     ChangeModelConnection {
         provider: &'static str,
         change: ModelConnectionChange,
@@ -445,6 +452,7 @@ pub(crate) fn fetch_preview(
 pub(crate) struct Worker<'a> {
     platform: &'a dyn Platform,
     connection: Option<Arc<Connection>>,
+    chatgpt_login: Option<crate::chatgpt_login::Listener>,
     originals: Option<Originals>,
     client_id: Option<String>,
     last_presence: Instant,
@@ -468,6 +476,7 @@ impl<'a> Worker<'a> {
         Self {
             platform,
             connection: None,
+            chatgpt_login: None,
             originals: None,
             client_id: client_identity(platform),
             last_presence: Instant::now(),
@@ -499,6 +508,7 @@ impl<'a> Worker<'a> {
             }
             Command::SignOut(url) => {
                 self.connection = None;
+                self.chatgpt_login = None;
                 self.originals = None;
                 #[cfg(windows)]
                 self.executor.stop();
@@ -512,6 +522,7 @@ impl<'a> Worker<'a> {
                 let result = self.execute_connected(command, &progress);
                 if result.as_ref().is_err_and(Error::unauthorized) {
                     self.connection = None;
+                    self.chatgpt_login = None;
                     self.originals = None;
                     #[cfg(windows)]
                     self.executor.stop();
@@ -597,6 +608,7 @@ impl<'a> Worker<'a> {
         #[cfg(not(windows))]
         let (local_executor, executor_notice) = (None, None);
         let connection = Arc::new(connection);
+        self.chatgpt_login = None;
         self.originals = if state.supports("background_image_upload") {
             self.platform
                 .image_outbox()
@@ -622,7 +634,8 @@ impl<'a> Worker<'a> {
         command: Command,
         progress: &dyn Fn(&'static str),
     ) -> Result<Event, Error> {
-        let connection = self.connection.as_deref().ok_or("请先连接工作台中心。")?;
+        let linked = self.connection.as_ref().ok_or("请先连接工作台中心。")?;
+        let connection = linked.as_ref();
         match command {
             #[cfg(windows)]
             Command::EnableLocalExecutor => Ok(Event::LocalExecutorPaired(
@@ -925,10 +938,35 @@ impl<'a> Worker<'a> {
                 catalog: connection.model_catalog(provider)?,
             }),
             Command::ReadCloudCodex => Ok(Event::CloudCodex(connection.cloud_codex("GET", None)?)),
-            Command::StartCloudCodex => {
+            Command::RefreshChatgptModels => {
+                Ok(Event::CloudCodex(connection.refresh_chatgpt_models()?))
+            }
+            Command::EndChatgptSession => {
+                self.chatgpt_login = None;
+                Ok(Event::CloudCodex(connection.end_chatgpt_session()?))
+            }
+            Command::StartCloudCodex { direct: true } => {
+                let (status, listener) =
+                    crate::chatgpt_login::Listener::start(linked.clone(), self.platform)?;
+                self.chatgpt_login = Some(listener);
+                Ok(Event::CloudCodex(status))
+            }
+            Command::StartCloudCodex { direct: false } => {
                 Ok(Event::CloudCodex(connection.cloud_codex("POST", None)?))
             }
-            Command::CancelCloudCodex(attempt) => Ok(Event::CloudCodex(
+            Command::CancelCloudCodex {
+                attempt,
+                direct: true,
+            } => {
+                self.chatgpt_login = None;
+                Ok(Event::CloudCodex(
+                    connection.cancel_chatgpt_login(&attempt)?,
+                ))
+            }
+            Command::CancelCloudCodex {
+                attempt,
+                direct: false,
+            } => Ok(Event::CloudCodex(
                 connection.cloud_codex("DELETE", Some(&attempt))?,
             )),
             Command::ChangeModelConnection { provider, change } => {

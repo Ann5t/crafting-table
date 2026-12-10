@@ -7,7 +7,7 @@ use std::{
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rusqlite::{Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 use url::{Host, Url};
 use zeroize::Zeroizing;
@@ -69,64 +69,11 @@ pub(crate) struct Dispatch {
 
 impl Vault {
     pub(crate) fn read(path: &Path) -> Result<Self> {
-        if !check_directory(path)? {
-            return Ok(Self::default());
-        }
-        let Some(mut bytes) = read_private(&path.join(SEALED))? else {
-            return Ok(Self::default());
-        };
-        let Some((version, bytes)) = bytes.split_first_mut() else {
-            return Err(invalid_vault());
-        };
-        if *version != VERSION {
-            return Err(invalid_vault());
-        }
-        let Some((nonce, data)) = bytes.split_first_chunk_mut::<NONCE>() else {
-            return Err(invalid_vault());
-        };
-        let key = master_key(path, false)?;
-        let cipher = cipher(&key)?;
-        let plaintext = cipher
-            .open_in_place(
-                Nonce::assume_unique_for_key(*nonce),
-                Aad::from(PURPOSE),
-                data,
-            )
-            .map_err(|_| invalid_vault())?;
-        serde_json::from_slice(plaintext).map_err(|_| invalid_vault())
+        Ok(read_sealed(path, SEALED, PURPOSE)?.unwrap_or_default())
     }
 
     fn write(&self, path: &Path) -> Result<()> {
-        auth::private_dir(path)?;
-        if !check_directory(path)? {
-            return Err(invalid_vault());
-        }
-        let key = master_key(path, true)?;
-        let cipher = cipher(&key)?;
-        let mut nonce = [0; NONCE];
-        getrandom::fill(&mut nonce).map_err(Problem::internal)?;
-        let mut data = Zeroizing::new(serde_json::to_vec(self).map_err(|_| invalid_vault())?);
-        if (data.len() + 1 + NONCE + AES_256_GCM.tag_len()) as u64 > MAX_FILE {
-            return Err(Problem::bad("保存的模型连接过大。"));
-        }
-        cipher
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(PURPOSE),
-                &mut *data,
-            )
-            .map_err(|_| invalid_vault())?;
-        let mut temporary = NamedTempFile::new_in(path)?;
-        temporary.write_all(&[VERSION])?;
-        temporary.write_all(&nonce)?;
-        temporary.write_all(&data)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(path.join(SEALED))
-            .map_err(|err| err.error)?;
-        #[cfg(unix)]
-        File::open(path)?.sync_all()?;
-        Ok(())
+        write_sealed(path, SEALED, PURPOSE, self)
     }
 
     pub(crate) fn configured(&self, provider: &str) -> bool {
@@ -325,6 +272,75 @@ fn grants(db: &Connection, devices: Vec<String>) -> Result<BTreeMap<String, Opti
     Ok(grants)
 }
 
+pub(crate) fn read_sealed<T: DeserializeOwned>(
+    path: &Path,
+    file: &str,
+    purpose: &[u8],
+) -> Result<Option<T>> {
+    if !check_directory(path)? {
+        return Ok(None);
+    }
+    let Some(mut bytes) = read_private(&path.join(file))? else {
+        return Ok(None);
+    };
+    let Some((version, bytes)) = bytes.split_first_mut() else {
+        return Err(invalid_vault());
+    };
+    if *version != VERSION {
+        return Err(invalid_vault());
+    }
+    let Some((nonce, data)) = bytes.split_first_chunk_mut::<NONCE>() else {
+        return Err(invalid_vault());
+    };
+    let plaintext = cipher(&master_key(path, false)?)?
+        .open_in_place(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::from(purpose),
+            data,
+        )
+        .map_err(|_| invalid_vault())?;
+    serde_json::from_slice(plaintext)
+        .map(Some)
+        .map_err(|_| invalid_vault())
+}
+
+pub(crate) fn write_sealed<T: Serialize>(
+    path: &Path,
+    file: &str,
+    purpose: &[u8],
+    value: &T,
+) -> Result<()> {
+    auth::private_dir(path)?;
+    if !check_directory(path)? {
+        return Err(invalid_vault());
+    }
+    let cipher = cipher(&master_key(path, true)?)?;
+    let mut nonce = [0; NONCE];
+    getrandom::fill(&mut nonce).map_err(Problem::internal)?;
+    let mut data = Zeroizing::new(serde_json::to_vec(value).map_err(|_| invalid_vault())?);
+    if (data.len() + 1 + NONCE + AES_256_GCM.tag_len()) as u64 > MAX_FILE {
+        return Err(Problem::bad("保存的模型连接过大。"));
+    }
+    cipher
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(purpose),
+            &mut *data,
+        )
+        .map_err(|_| invalid_vault())?;
+    let mut temporary = NamedTempFile::new_in(path)?;
+    temporary.write_all(&[VERSION])?;
+    temporary.write_all(&nonce)?;
+    temporary.write_all(&data)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist(path.join(file))
+        .map_err(|err| err.error)?;
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
 fn invalid_vault() -> Problem {
     Problem::internal(io::Error::other("invalid provider vault"))
 }
@@ -391,7 +407,13 @@ fn master_key(folder: &Path, create: bool) -> Result<Zeroizing<Vec<u8>>> {
     let mut key = Zeroizing::new(vec![0; 32]);
     getrandom::fill(&mut key).map_err(Problem::internal)?;
     let wrapped = protect_master(key.clone(), true)?;
-    auth::write_new(&path, &wrapped)?;
+    match auth::write_new(&path, &wrapped) {
+        Ok(()) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return protect_master(read_private(&path)?.ok_or_else(invalid_vault)?, false);
+        }
+        Err(error) => return Err(error.into()),
+    }
     #[cfg(unix)]
     File::open(folder)?.sync_all()?;
     Ok(key)

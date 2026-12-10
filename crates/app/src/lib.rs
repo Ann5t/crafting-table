@@ -2,6 +2,7 @@
 
 mod activity;
 mod api;
+mod chatgpt_login;
 #[cfg(not(target_os = "android"))]
 mod desktop;
 #[cfg(all(windows, target_arch = "x86_64"))]

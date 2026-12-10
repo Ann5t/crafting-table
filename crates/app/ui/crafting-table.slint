@@ -23,7 +23,7 @@ export enum Action {
     submit-research, assign-conversation, move-chat-to-project, move-chat-to-independent,
     open-job, show-full-chat, preview-media, turn-preview, save-preview, stop-reply, retry-job,
     open-activity, select-activity,
-    codex-login, codex-status, cloud-codex-login, cloud-codex-cancel, cloud-codex-open,
+    codex-login, codex-status, cloud-codex-login, cloud-codex-cancel, cloud-codex-open, cloud-codex-logout,
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
     choose-request-target, choose-workspace,
     set-followup, check-followup, enable-assistant-notifications, retry-elsewhere,
@@ -2305,6 +2305,7 @@ export component MainWindow inherits Window {
     in property <bool> cloud-codex-ready;
     in property <bool> cloud-codex-pending;
     in property <bool> cloud-codex-can-start;
+    in property <bool> cloud-codex-can-logout;
     in property <string> model-status;
     in property <bool> version-history-available;
     in property <bool> timeline-available;
@@ -3103,7 +3104,7 @@ export component MainWindow inherits Window {
                                         alignment: start;
                                         spacing: Theme.gap;
                                         if root.cloud-codex-can-start : ActionButton {
-                                            label: root.cloud-codex-ready ? "重新登录" : "登录 ChatGPT";
+                                            label: root.cloud-codex-ready ? "重新登录" : "使用 ChatGPT 登录";
                                             primary: !root.cloud-codex-ready;
                                             enabled: !root.busy;
                                             pressed => { root.action(Action.cloud-codex-login, "", 0); }
@@ -3123,6 +3124,11 @@ export component MainWindow inherits Window {
                                             label: "取消";
                                             enabled: !root.busy;
                                             pressed => { root.action(Action.cloud-codex-cancel, "", 0); }
+                                        }
+                                        if root.cloud-codex-can-logout : ActionButton {
+                                            label: "断开授权";
+                                            enabled: !root.busy;
+                                            pressed => { root.action(Action.cloud-codex-logout, "", 0); }
                                         }
                                     }
                                 }
