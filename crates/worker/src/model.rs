@@ -153,6 +153,7 @@ pub fn chat(
         address,
         secret: &secret,
         anthropic: provider == "anthropic",
+        automatic_workspace: job["workspace_id"] == crate::workspaces::CONVERSATION_DIRECTORY,
     };
     if background {
         let web = net::client(timeout, proxy.as_deref())?;
@@ -301,6 +302,7 @@ struct ChatApi<'a> {
     address: Url,
     secret: &'a str,
     anthropic: bool,
+    automatic_workspace: bool,
 }
 
 impl ChatApi<'_> {
@@ -342,9 +344,9 @@ impl ChatApi<'_> {
             if !(200..300).contains(&status) {
                 // Retry only after an explicit feature rejection, before text or a tool result.
                 if matches!(status, 400 | 422 | 501)
-                    && reply
-                        .json(8192)
-                        .is_ok_and(|body| retry_unsupported(request, &body))
+                    && reply.json(8192).is_ok_and(|body| {
+                        retry_unsupported(request, &body, self.automatic_workspace)
+                    })
                 {
                     continue;
                 }
@@ -384,7 +386,9 @@ impl ChatApi<'_> {
                 if self.anthropic {
                     anthropic::response(body)?
                 } else {
-                    if body["choices"].is_null() && retry_unsupported(request, &body) {
+                    if body["choices"].is_null()
+                        && retry_unsupported(request, &body, self.automatic_workspace)
+                    {
                         continue;
                     }
                     body
@@ -405,28 +409,36 @@ impl ChatApi<'_> {
     }
 }
 
-fn retry_unsupported(request: &mut Value, body: &Value) -> bool {
+fn retry_unsupported(request: &mut Value, body: &Value, automatic_workspace: bool) -> bool {
     if request["stream"] == true && stream_unsupported(body) {
         request["stream"] = Value::Bool(false);
         return true;
     }
-    let device_only = request["tools"].as_array().is_some_and(
-        |tools| matches!(tools.as_slice(), [tool] if tool["function"]["name"] == device_tool::NAME),
-    );
+    let optional_tools = request["tools"].as_array().is_some_and(|tools| {
+        !tools.is_empty()
+            && tools.iter().all(|tool| {
+                let name = tool["function"]["name"].as_str().unwrap_or_default();
+                name == device_tool::NAME || (automatic_workspace && crate::workspace::name(name))
+            })
+    });
     let messages = request["messages"].as_array_mut();
     let Some(messages) =
         messages.filter(|messages| messages.last().is_some_and(|m| m["role"] == "user"))
     else {
         return false;
     };
-    if !device_only || !tools_unsupported(body) {
+    if !optional_tools || !tools_unsupported(body) {
         return false;
     }
     for message in messages
         .iter_mut()
         .filter(|message| message["role"] == "system")
     {
-        if let Some(context) = message["content"]
+        if message["content"] == crate::workspace::INSTRUCTIONS {
+            message["content"] = json!(
+                "模型服务拒绝了工具调用。用户要求读写文件或执行命令时，说明本轮未执行这些操作。"
+            );
+        } else if let Some(context) = message["content"]
             .as_str()
             .and_then(|content| content.strip_suffix(device_tool::INSTRUCTIONS))
         {
@@ -631,7 +643,7 @@ fn conversation(
     if !active.is_empty() {
         request["tools"] = json!(active);
     }
-    for _ in 0..10 {
+    loop {
         let body = api.completion(&mut request, receipt, live)?;
         let message = &body["choices"][0]["message"];
         let calls = message["tool_calls"].as_array().filter(|c| !c.is_empty());
@@ -714,7 +726,6 @@ fn conversation(
         }
         live.replace("");
     }
-    Err(Failure::response("已达到本轮工具调用上限。"))
 }
 
 #[cfg(test)]

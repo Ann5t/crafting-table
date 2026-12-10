@@ -181,8 +181,7 @@ def main():
                 until(lambda: next((dev for dev in state()["devices"] if dev["id"] == "windows" and dev["online"]
                                     and f"workspace:{NATIVE}:当前对话" in dev["caps"]), None))
                 task = str(uuid4())
-                api(prefix, "/api/jobs", owner, {"id": task, "kind": "chat", "target": "windows",
-                                                "workspace_id": NATIVE,
+                api(prefix, "/api/jobs", owner, {"id": task, "kind": "chat", "target": "auto",
                                                 "prompt": f"运行批处理，并操作此页面 {model.page_url} 下载样本。"})
                 activity_path = f"/api/conversations/{task}/activity"
                 def clicked_window():
@@ -218,6 +217,7 @@ def main():
                     raise AssertionError((state()["jobs"], (root / "process.log").read_text(errors="replace"))) from error
                 assert result["status"] == "done", (result, (root / "process.log").read_text(errors="replace"))
                 assert result["target"] == result["request_node"] == "windows", result
+                assert result["workspace_id"] == NATIVE, result
                 assert "Windows-native" in result["workspace_log"] and "退出码 7" in result["workspace_log"], result
                 assert "浏览器下载 download.txt" in result["workspace_log"], result
                 assert api(prefix, activity_path, owner)["windows"][0]["status"] == "done"
@@ -227,7 +227,7 @@ def main():
                 api(prefix, f"/api/conversations/{task}/project", owner, {"project": project})
                 ps_id = str(uuid4())
                 api(prefix, "/api/jobs", owner, {"id": ps_id, "kind": "chat", "target": "windows",
-                    "conversation": task, "workspace_id": NATIVE, "prompt": PS_CASE})
+                    "conversation": task, "prompt": PS_CASE})
                 result = until(lambda: next((job for job in state()["jobs"]
                                     if job["id"] == ps_id and job["status"] in ("done", "error")), None), 65)
                 assert result["status"] == "done" and "PowerShell 已执行" in result["workspace_log"], result

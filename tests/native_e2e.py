@@ -25,6 +25,9 @@ HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BIN_SUFFIX = ".exe" if os.name == "nt" else ""
 CENTER_BIN = ROOT / "target" / "release" / f"crafting-table-center{BIN_SUFFIX}"
 WORKER_BIN = ROOT / "target" / "release" / f"crafting-table-worker{BIN_SUFFIX}"
+TOOL_CHAIN_PROMPT = "验收连续工具调用"
+TOOL_CHAIN_RESULT = "已经收到十二轮工具结果。"
+TOOL_CHAIN_STEPS = 12
 
 
 def fixture_environment():
@@ -183,6 +186,11 @@ def is_evidence_review(body):
     return isinstance(first, str) and first.startswith("你是 Dot 的只读证据审查")
 
 
+def tools_outside_workspace(body):
+    names = {tool["function"]["name"] for tool in body["tools"]}
+    return {name for name in names if not name.startswith("workspace_")}
+
+
 def execution_facts(body, device):
     heading = "\n本轮工作台执行端事实\n"
     instructions, encoded = next(message["content"].split(heading, 1)
@@ -238,6 +246,29 @@ class ModelFixture(BaseHTTPRequestHandler):
                 self.json_response(400, {"error": {"param": "image_url", "code": "unsupported_content"}})
                 return
         tool_result = body["messages"][-1].get("tool_call_id")
+        if prompt == TOOL_CHAIN_PROMPT or (tool_result or "").startswith("fixture-tool-chain-"):
+            rounds = int(tool_result.removeprefix("fixture-tool-chain-")) if tool_result else 0
+            if rounds:
+                assert json.loads(prompt)["device_id"] == "center"
+            message = {"role": "assistant"}
+            if rounds < TOOL_CHAIN_STEPS:
+                message["tool_calls"] = [{
+                    "id": f"fixture-tool-chain-{rounds + 1}", "type": "function",
+                    "function": {"name": "get_device_info", "arguments": "{}"},
+                }]
+            elif self.server.tool_chain_waiting is not None:
+                self.server.tool_chain_waiting.set()
+                self.connection.settimeout(8)
+                try:
+                    assert self.connection.recv(1) == b""
+                except ConnectionResetError:
+                    pass
+                self.server.tool_chain_cancelled.set()
+                return
+            else:
+                message["content"] = TOOL_CHAIN_RESULT
+            self.json_response(200, {"model": body["model"], "choices": [{"message": message}]})
+            return
         if prompt == "你好":
             execution_facts(body, "center")
             self.json_response(200, {"id": "greeting-receipt", "model": body["model"], "choices": [
@@ -286,8 +317,7 @@ class ModelFixture(BaseHTTPRequestHandler):
         device_request = "你能访问当前设备吗？用命令行之类的确认当前是什么设备。"
         if prompt in (device_request, "验证设备工具只读取当前执行端"):
             execution_facts(body, "rpi4b")
-            names = {tool["function"]["name"] for tool in body["tools"]}
-            assert names == {"get_device_info"}
+            assert tools_outside_workspace(body) == {"get_device_info"}
             arguments = {} if prompt == device_request else {"device_id": "center", "command": "uname -a"}
             self.json_response(200, {"model": body["model"], "choices": [{"message": {
                 "role": "assistant", "tool_calls": [{"id": "fixture-device", "type": "function",
@@ -312,6 +342,7 @@ class ModelFixture(BaseHTTPRequestHandler):
                 self.json_response(400, {"error": {"code": "tools_not_supported"}})
                 return
             assert all("get_device_info" not in str(message["content"]) for message in body["messages"])
+            assert all("workspace_run" not in str(message["content"]) for message in body["messages"])
             execution_facts(body, "center")
         if is_evidence_review(body):
             assert "tools" not in body and not body["stream"]
@@ -337,14 +368,14 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if prompt == "从附件读取校验标记":
             file, = json.loads(body["messages"][0]["content"].splitlines()[-1])
-            assert {tool["function"]["name"] for tool in body["tools"]} == {"read_attachment", "get_device_info"}
+            assert tools_outside_workspace(body) == {"read_attachment", "get_device_info"}
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "chat-attachment-read", "type": "function",
                 "function": {"name": "read_attachment", "arguments": json.dumps({"id": file["id"]})},
             }]}}]})
             return
         if body["messages"][-1]["role"] == "user" and prompt.startswith("验证生成 Markdown 初稿"):
-            assert {tool["function"]["name"] for tool in body["tools"]} == {
+            assert tools_outside_workspace(body) == {
                 "find_materials", "read_material", "read_attachment", "save_note", "get_device_info", "project_conversations",
             }
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
@@ -528,6 +559,23 @@ def verify_live_replies(url, owner, fixture, worker_config, provider="deepseek")
     print(f"PASS separate live thinking ({reasoning_relay * 1000:.0f} ms) and text ({body_relay * 1000:.0f} ms), "
           "reconnect, lease checks, prompt final sync and explicit non-stream fallback")
 
+    complete_chain = submit(TOOL_CHAIN_PROMPT)
+    finished = until(lambda: (value if (value := job(complete_chain)) and value["status"] in ("done", "error") else None))
+    assert finished["status"] == "done" and finished["message"] == TOOL_CHAIN_RESULT, finished["message"]
+
+    fixture.tool_chain_waiting = threading.Event()
+    fixture.tool_chain_cancelled = threading.Event()
+    try:
+        stopped_chain = submit(TOOL_CHAIN_PROMPT)
+        assert fixture.tool_chain_waiting.wait(8), "长工具调用未到达最终回复请求"
+        assert job(stopped_chain)["status"] == "running"
+        api(url, f"/api/jobs/{stopped_chain}/stop", owner, {})
+        assert fixture.tool_chain_cancelled.wait(8), "停止后模型连接未断开"
+        assert job(stopped_chain)["status"] == "stopped"
+    finally:
+        fixture.tool_chain_waiting = None
+    print(f"PASS chat completes after {TOOL_CHAIN_STEPS} tool round trips and can still be stopped")
+
 
 def verify_compatible_api(url, owner, fixture, worker_config, project, run_job):
     path = "/api/connections/custom"
@@ -565,7 +613,7 @@ def verify_compatible_api(url, owner, fixture, worker_config, project, run_job):
                      "prompt": "兼容 API 项目聊天", "project": project})
     assert reply["actual_model"] == "fixture/chat" and reply["credential_source"] == "managed"
     assert fixture.requests[-1]["messages"][-1]["content"] == "兼容 API 项目聊天"
-    assert [tool["function"]["name"] for tool in fixture.requests[-1]["tools"]] == ["get_device_info"]
+    assert tools_outside_workspace(fixture.requests[-1]) == {"get_device_info"}
     before = len(fixture.requests)
     run_job({"id": str(uuid4()), "kind": "chat", "prompt": "验证设备工具兼容",
              "provider": "custom", "target": "center"})
@@ -717,6 +765,7 @@ def main():
                            CRAFTING_TABLE_MINIMAX_KEY="local-fixture-only",
                            CRAFTING_TABLE_MINIMAX_ENDPOINT=model_endpoint)
         fixture.requests = []
+        fixture.tool_chain_waiting = None
         threading.Thread(target=fixture.serve_forever, daemon=True).start()
         procs = []
 
@@ -1017,6 +1066,7 @@ def main():
                 "name": "notes.txt", "data": base64.b64encode(b"Upload only.").decode(),
             }})
             assert file_message["prompt"] == file_message["message"] == file_message["target"] == ""
+            assert not file_message.get("workspace_id")
             assert file_message["filename"] == "notes.txt" and len(fixture.requests) == model_calls
             api(url, "/api/config", owner, {
                 "default": "deepseek", "models": {"deepseek": "deepseek-flash"},

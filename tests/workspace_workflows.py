@@ -20,7 +20,7 @@ from native_e2e import (
 
 TASK = "在工作目录读取 data.txt，把内容写成脚本 report.sh，运行后告诉我输出和退出状态。"
 STOP = "启动用于停止验收的短命令。"
-NO_GRANT = "检查未授权时的工作目录。"
+NO_EXTERNAL = "检查默认工作目录能否读到单独登记的文件。"
 AUTO_DIR = "000000000000000000000001"
 AUTO_WRITE = "在自动对话目录保存校验样本。"
 AUTO_READ = "读取当前对话原有样本。"
@@ -45,20 +45,23 @@ class WorkspaceModel(ModelFixture):
         prompt = messages[start]["content"]
         results = [json.loads(entry["content"]) for entry in messages[start:] if entry["role"] == "tool"]
         offered = {tool["function"]["name"] for tool in body["tools"]}
-        if prompt == NO_GRANT:
-            assert "workspace_run" not in offered and "workspace_write" not in offered, offered
+        if prompt == NO_EXTERNAL:
+            assert "workspace_read" in offered, offered
             if results:
                 assert results[0]["error"]
-                return self.response(body, text="本轮未开放工作目录。")
-            return self.response(body, calls=[("workspace_write", {"path": "unexpected.txt", "text": "blocked"})])
+                return self.response(body, text="默认目录里没有登记目录中的文件。")
+            return self.response(body, calls=[("workspace_read", {"path": "data.txt"})])
         if prompt in (AUTO_WRITE, AUTO_READ, AUTO_OTHER):
             assert {"workspace_write", "workspace_read"} <= offered
             if not results:
                 if prompt == AUTO_WRITE:
-                    return self.response(body, calls=[("workspace_write", {"path": "proof.txt", "text": "会话原件"})])
+                    assert "workspace_run" in offered
+                    return self.response(body, calls=[("workspace_run", {
+                        "command": "printf '%s' '会话原件' > proof.txt",
+                    })])
                 return self.response(body, calls=[("workspace_read", {"path": "proof.txt"})])
             if prompt == AUTO_WRITE:
-                assert results[0]["saved"]
+                assert results[0]["exit_code"] == 0, results
             elif prompt == AUTO_READ:
                 assert results[0]["text"] == "会话原件"
             else:
@@ -234,9 +237,8 @@ def main():
                     assert error.code in (400, 409), (device, error.code)
                 else:
                     raise AssertionError("wrong device was able to use another device's directory")
-            no_grant = wait_job(url, owner, submit(url, owner, NO_GRANT), {"done", "error"})
-            assert no_grant["status"] == "done", no_grant
-            assert not (root / "unexpected.txt").exists()
+            automatic = wait_job(url, owner, submit(url, owner, NO_EXTERNAL), {"done", "error"})
+            assert automatic["status"] == "done" and automatic["workspace_id"] == AUTO_DIR, automatic
             result = wait_job(url, owner, submit(url, owner, TASK, scope), {"done", "error"})
             assert result["status"] == "done", (result, (base / "services.log").read_text(errors="replace"))
             assert result["target"] == result["request_node"] == "test-device", result
@@ -249,24 +251,38 @@ def main():
 
             verify_mcp(worker, root, data)
             if os.name != "nt":
-                conversation = submit(url, owner, AUTO_WRITE, AUTO_DIR, "center")
-                saved = wait_job(url, owner, conversation, {"done", "error"})
-                assert saved["status"] == "done", saved
+                conversation = str(uuid4())
                 directory = data / "center.device.conversations" / conversation
+                assert not directory.parent.exists()
+                try:
+                    api(url, "/api/jobs", owner, {"id": conversation, "kind": "chat", "prompt": ""})
+                except HTTPError as error:
+                    assert error.code == 400, error.code
+                else:
+                    raise AssertionError("An empty chat was accepted")
+                assert not directory.parent.exists()
+                api(url, "/api/jobs", owner, {
+                    "id": conversation, "kind": "chat", "target": "auto", "prompt": AUTO_WRITE,
+                })
+                saved = wait_job(url, owner, conversation, {"done", "error"})
+                assert saved["status"] == "done" and saved["workspace_id"] == AUTO_DIR, saved
+                assert saved["target"] == "center", saved
+                assert "退出码 0" in saved["workspace_log"], saved
                 assert (directory / "proof.txt").read_text(encoding="utf-8") == "会话原件"
                 project = str(uuid4())
                 api(url, "/api/projects", owner, {"id": project, "name": "对话工作目录"})
                 api(url, f"/api/conversations/{conversation}/project", owner, {"project": project})
                 followup = str(uuid4())
                 api(url, "/api/jobs", owner, {"id": followup, "kind": "chat", "target": "center",
-                    "workspace_id": AUTO_DIR, "conversation": conversation, "project": project, "prompt": AUTO_READ})
+                    "conversation": conversation, "project": project, "prompt": AUTO_READ})
                 read = wait_job(url, owner, followup, {"done", "error"})
                 assert read["status"] == "done", read
-                second = submit(url, owner, AUTO_OTHER, AUTO_DIR, "center")
+                second = submit(url, owner, AUTO_OTHER, device="auto")
                 isolated = wait_job(url, owner, second, {"done", "error"})
                 assert isolated["status"] == "done", isolated
+                assert (directory.parent / second).is_dir()
                 assert not (directory.parent / second / "proof.txt").exists()
-                print("PASS Linux conversation directories persist across project moves and stay separate")
+                print("PASS Linux creates the default directory on first execution, reuses it after a project move, and isolates a second chat")
             import time
             job = submit(url, owner, STOP, scope)
             until(lambda: (root / "started.txt").is_file())

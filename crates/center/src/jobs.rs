@@ -377,6 +377,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "stop_reply",
                 "streamed_materials",
                 "workspace_tools",
+                "automatic_workspaces",
                 "material_history",
                 "material_preview",
                 "material_image_preview",
@@ -1234,6 +1235,16 @@ pub(crate) fn claim(
         tx.commit()?;
         return Ok(Value::Null);
     }
+    // The claiming device grants its own per-conversation directory.
+    let workspace_id = if job.workspace_id.is_empty()
+        && job.kind == "chat"
+        && job.conversation != dot::assistant::CONVERSATION
+        && has_workspace(&capabilities, workspaces::CONVERSATION_DIRECTORY)
+    {
+        workspaces::CONVERSATION_DIRECTORY
+    } else {
+        job.workspace_id.as_str()
+    };
     let blob = if job.kind == "pdf"
         || (job.kind == "chat" && job.filename.is_some() && job.input_text.is_empty())
     {
@@ -1395,16 +1406,17 @@ pub(crate) fn claim(
     };
     tx.execute(
         "UPDATE jobs SET status='running',touched=?1,lease=?2,credential_source=?3,lease_device=?4,
-             lease_project=?5,confirm_stop=?6,target=?8 WHERE id=?7",
+             lease_project=?5,confirm_stop=?6,target=?8,workspace_id=?9 WHERE id=?7",
         params![
             clock,
             lease,
             source,
             device.hash,
             job.project,
-            (parallel || !job.workspace_id.is_empty()) && body["stop_reply"] == true,
+            (parallel || !workspace_id.is_empty()) && body["stop_reply"] == true,
             job.id,
-            device.id
+            device.id,
+            workspace_id
         ],
     )?;
     tx.commit()?;
@@ -1441,12 +1453,12 @@ pub(crate) fn claim(
     let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":prompt,"provider":job.provider,
         "model":job.model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
         "credential_source":source});
-    if !job.workspace_id.is_empty() {
-        response["workspace_id"] = json!(job.workspace_id);
+    if !workspace_id.is_empty() {
+        response["workspace_id"] = json!(workspace_id);
         if job.kind == "chat" && body["workspace_activity"] == true {
             response["workspace_activity"] = Value::Bool(true);
         }
-        if job.workspace_id == workspaces::CONVERSATION_DIRECTORY {
+        if workspace_id == workspaces::CONVERSATION_DIRECTORY {
             response["conversation"] = json!(job.conversation);
         }
     }
@@ -1798,12 +1810,27 @@ pub(crate) fn finish(
             .transpose()?
             .unwrap_or_default();
         let clock = now();
+        // A failure before the model starts can still be retried on another device.
         tx.execute(
             "UPDATE jobs SET status=?1,touched=?2,message=?3,actual_model=?4,provider_request=?5,
             pages=?6,result_sha256=?7,model_requested=?8,failure_code=?9,
-            actual_effort=CASE WHEN effort=?11 AND ?1='done' THEN ?11 ELSE '' END,workspace_log=?12 WHERE id=?10",
+            actual_effort=CASE WHEN effort=?11 AND ?1='done' THEN ?11 ELSE '' END,workspace_log=?12,
+            workspace_id=CASE WHEN workspace_id=?13 AND ?1='error' AND NOT ?8 AND ?7='' AND ?12=''
+                              THEN '' ELSE workspace_id END WHERE id=?10",
             params![
-                status, clock, message, model, request, pages, sha, requested, failure, id, effort, workspace_log
+                status,
+                clock,
+                message,
+                model,
+                request,
+                pages,
+                sha,
+                requested,
+                failure,
+                id,
+                effort,
+                workspace_log,
+                workspaces::CONVERSATION_DIRECTORY
             ],
         )?;
         if error.is_empty() && job.kind == "research" {

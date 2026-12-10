@@ -186,7 +186,16 @@ fn alternate_retry_uses_an_online_capable_executor_for_portable_work() {
         "target":"windows","provider":"minimax","manage_files":false}),
     )
     .unwrap();
-    let run = jobs::claim(&store, &mut db, &original, &caps).unwrap();
+    let workspace = crate::workspaces::CONVERSATION_DIRECTORY;
+    let run = jobs::claim(
+        &store,
+        &mut db,
+        &original,
+        &json!({"caps":["minimax"],"workspaces":[format!("workspace:{workspace}:当前对话")]}),
+    )
+    .unwrap();
+    assert_eq!(run["workspace_id"], workspace);
+    assert_eq!(run["conversation"], id);
     jobs::finish(
         &store,
         &mut db,

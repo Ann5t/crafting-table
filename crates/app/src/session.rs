@@ -2166,6 +2166,7 @@ impl Session {
     }
 
     fn update_workspaces(&mut self, ui: &MainWindow, preserve: Option<&str>) {
+        let automatic = self.state.supports("automatic_workspaces");
         let device = self
             .target_id(ui)
             .and_then(|target| self.state.devices.iter().find(|device| device.id == target))
@@ -2181,13 +2182,19 @@ impl Session {
             .into_iter()
             .flat_map(|device| &device.caps)
             .filter_map(|cap| crate::workspaces::directory(cap))
+            .filter(|(id, _)| !automatic || *id != crate::workspaces::CONVERSATION_DIRECTORY)
             .take(crate::workspaces::MAX_DIRECTORIES + 1)
             .map(|(id, name)| (id.to_owned(), name.to_owned()))
             .collect();
         let options = if self.workspaces.is_empty() {
             Vec::new()
         } else {
-            std::iter::once(SharedString::from("关闭工作目录"))
+            let default = if automatic {
+                "默认"
+            } else {
+                "关闭工作目录"
+            };
+            std::iter::once(SharedString::from(default))
                 .chain(
                     self.workspaces
                         .iter()
@@ -3653,8 +3660,11 @@ impl Session {
                     }
                     self.conversation = conversation;
                     self.reveal_draft(ui);
-                    if let Some(draft) = submitted.as_ref().map(|item| &item.draft)
-                        && let Some(workspace) = draft.workspace_id.as_deref()
+                    if composer
+                        && let Some(draft) = submitted.as_ref().map(|item| &item.draft)
+                        && (draft.workspace_id.is_some()
+                            || (draft.target != "auto"
+                                && self.state.supports("automatic_workspaces")))
                     {
                         let provider = PROVIDERS
                             .iter()
@@ -3664,7 +3674,7 @@ impl Session {
                         ui.set_request_automatic_model(draft.automatic_model);
                         ui.set_request_effort(draft.effort.as_str().into());
                         self.update_dispatch_options(ui, Some(&draft.target));
-                        self.update_workspaces(ui, Some(workspace));
+                        self.update_workspaces(ui, draft.workspace_id.as_deref());
                     }
                 }
                 if !ui.get_focused_job().is_empty() {
