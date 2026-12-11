@@ -45,6 +45,8 @@ pub(super) struct Source {
     url: String,
     title: String,
     excerpt: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    date: Option<String>,
 }
 
 fn line(text: &str, limit: usize) -> String {
@@ -72,6 +74,7 @@ impl Source {
             url: url.into(),
             title,
             excerpt,
+            date: result["date"].as_str().map(|date| line(date, 40)),
         })
     }
 }
@@ -156,7 +159,11 @@ pub(super) fn sourced_reply(text: &str, sources: &[Source]) -> Value {
 
 fn query(text: &str) -> Option<String> {
     let plan = parse(text)?;
-    let query = plan["query"].as_str()?.trim();
+    public_query(plan["query"].as_str()?).map(str::to_owned)
+}
+
+pub(super) fn public_query(text: &str) -> Option<&str> {
+    let query = text.trim();
     let has_long_number = query
         .split(|ch: char| !ch.is_ascii_digit())
         .any(|part| part.len() >= 7);
@@ -167,7 +174,63 @@ fn query(text: &str) -> Option<String> {
     {
         return None;
     }
-    Some(query.to_owned())
+    Some(query)
+}
+
+pub(super) struct SearchRequest {
+    pub url: Url,
+    pub body: Value,
+    fields: (&'static str, &'static str, &'static str),
+}
+
+impl SearchRequest {
+    pub(super) fn new(provider: &str, completion: &Url, query: &str) -> Option<Self> {
+        let (mut url, body, fields) = match provider {
+            "deepseek" => (
+                Url::parse("https://api.deepseek.com/v1/tools/search").ok()?,
+                json!({"query":query,"count":6,"need_content":true}),
+                ("results", "url", "summary"),
+            ),
+            "minimax" => (
+                Url::parse("https://api.minimaxi.com/v1/coding_plan/search").ok()?,
+                json!({"q":query}),
+                ("organic", "link", "snippet"),
+            ),
+            _ => return None,
+        };
+        if net::loopback(completion) {
+            // Use a local service only when it was already configured as the model endpoint.
+            let mut local = completion.clone();
+            local.set_path(url.path());
+            url = local;
+        }
+        Some(Self { url, body, fields })
+    }
+
+    pub(super) fn sources(&self, response: &Value) -> Option<Vec<Source>> {
+        let (results, link, text) = self.fields;
+        if response["base_resp"]["status_code"]
+            .as_i64()
+            .is_some_and(|status| status != 0)
+        {
+            return None;
+        }
+        Some(
+            response[results]
+                .as_array()?
+                .iter()
+                .take(6)
+                .filter_map(|item| {
+                    let excerpt = item["content"]
+                        .as_str()
+                        .filter(|text| !text.is_empty())
+                        .or_else(|| item[text].as_str().filter(|text| !text.is_empty()))
+                        .or_else(|| item["snippet"].as_str())?;
+                    Source::from_result(item, item[link].as_str()?, excerpt)
+                })
+                .collect(),
+        )
+    }
 }
 
 fn search(
@@ -177,54 +240,16 @@ fn search(
     completion: &Url,
     query: &str,
 ) -> Option<Vec<Source>> {
-    let (url, body, results, link, text) = match provider {
-        "deepseek" => (
-            "https://api.deepseek.com/v1/tools/search",
-            json!({"query":query,"count":6,"need_content":true}),
-            "results",
-            "url",
-            "summary",
-        ),
-        "minimax" => (
-            "https://api.minimaxi.com/v1/coding_plan/search",
-            json!({"q":query}),
-            "organic",
-            "link",
-            "snippet",
-        ),
-        _ => return None,
-    };
-    let published = Url::parse(url).ok()?;
-    let url = if net::loopback(completion) {
-        // An explicitly configured local model can supply its own search endpoint and key.
-        let mut local = completion.clone();
-        local.set_path(published.path());
-        local
-    } else {
-        published
-    };
+    let request = SearchRequest::new(provider, completion, query)?;
     let bearer = Zeroizing::new(format!("Bearer {key}"));
     let response = net::post(
-        http.post(url.as_str())
+        http.post(request.url.as_str())
             .timeout(Duration::from_secs(12))
             .set("Authorization", &bearer),
-        &body,
+        &request.body,
     )
     .ok()?;
-    let response: Value = net::read_json(response, 2 * 1024 * 1024).ok()?;
-    let sources: Vec<_> = response[results]
-        .as_array()?
-        .iter()
-        .take(6)
-        .filter_map(|item| {
-            let text = item["content"]
-                .as_str()
-                .filter(|text| !text.is_empty())
-                .or_else(|| item[text].as_str())?;
-            Source::from_result(item, item[link].as_str()?, text)
-        })
-        .collect();
-    Some(sources)
+    request.sources(&net::read_json(response, 2 * 1024 * 1024).ok()?)
 }
 
 pub(super) fn api_review(

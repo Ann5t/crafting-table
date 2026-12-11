@@ -187,21 +187,42 @@ pub(crate) fn create_project(db: &mut Connection, body: &Value) -> Result<Value>
 pub(crate) fn delete_empty_project(db: &mut Connection, project: &str) -> Result<()> {
     let id = identifier(project)?;
     let tx = write_transaction(db)?;
-    let has_conversations: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM conversation_projects WHERE project=?1
-            UNION ALL
-            SELECT 1 FROM jobs j
+    let (ordinary, archived): (i64, i64) = tx.query_row(
+        "WITH assigned(id) AS (
+            SELECT id FROM conversation_projects WHERE project=?1
+            UNION
+            SELECT j.conversation FROM jobs j
             LEFT JOIN conversation_projects c ON c.id=j.conversation
-            WHERE j.project=?1 AND (c.id IS NULL OR j.status IN ('queued','running'))
-        )",
+            WHERE j.project=?1 AND c.id IS NULL AND j.kind<>'followup'
+        )
+        SELECT count(*) FILTER (WHERE a.id IS NULL), count(*) FILTER (WHERE a.id IS NOT NULL)
+        FROM assigned LEFT JOIN conversation_archives a ON a.id=assigned.id",
+        [&id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if ordinary + archived > 0 {
+        let message = match (ordinary, archived) {
+            (0, archived) => format!(
+                "项目还有 {archived} 段归档对话。请在侧栏打开「归档对话」，将它们移出项目。"
+            ),
+            (ordinary, 0) => format!("项目还有 {ordinary} 段普通对话。请先将它们移出项目。"),
+            (ordinary, archived) => format!(
+                "项目还有 {ordinary} 段普通对话和 {archived} 段归档对话。请先将它们移出项目。"
+            ),
+        };
+        return Err(Problem::conflict(message));
+    }
+    let unfinished: i64 = tx.query_row(
+        "SELECT count(*) FROM jobs j WHERE (j.project=?1 OR j.dot_project=?1)
+            AND j.status IN ('queued','running')
+            AND NOT EXISTS(SELECT 1 FROM job_retries r WHERE r.original=j.id)",
         [&id],
         |row| row.get(0),
     )?;
-    if has_conversations {
-        return Err(Problem::conflict(
-            "请先移出项目中的普通和归档对话，并等待任务完成。",
-        ));
+    if unfinished > 0 {
+        return Err(Problem::conflict(format!(
+            "项目还有 {unfinished} 个排队或执行中的任务。请在原对话等待任务完成或停止回复。"
+        )));
     }
     let has_materials: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM materials WHERE project=?1 AND status<>'purged')",
@@ -221,7 +242,6 @@ pub(crate) fn delete_empty_project(db: &mut Connection, project: &str) -> Result
             UNION ALL SELECT 1 FROM dot_follows WHERE project=?1
             UNION ALL SELECT 1 FROM dot_checks WHERE project=?1
             UNION ALL SELECT 1 FROM dot_updates WHERE project=?1
-            UNION ALL SELECT 1 FROM jobs WHERE dot_project=?1 AND status IN ('queued','running')
         )",
         [&id],
         |row| row.get(0),

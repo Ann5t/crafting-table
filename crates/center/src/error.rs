@@ -1,4 +1,4 @@
-use std::{fmt, io};
+use std::{borrow::Cow, fmt, io};
 
 use axum::{
     Json,
@@ -12,15 +12,15 @@ pub(crate) type Result<T> = std::result::Result<T, Problem>;
 #[derive(Debug)]
 pub(crate) struct Problem {
     pub(crate) status: StatusCode,
-    message: &'static str,
+    message: Cow<'static, str>,
     source: Option<Box<dyn std::error::Error + Send + Sync>>,
 }
 
 impl Problem {
-    pub(crate) fn new(status: StatusCode, message: &'static str) -> Self {
+    pub(crate) fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             status,
-            message,
+            message: message.into(),
             source: None,
         }
     }
@@ -37,14 +37,14 @@ impl Problem {
         Self::new(StatusCode::NOT_FOUND, message)
     }
 
-    pub(crate) fn conflict(message: &'static str) -> Self {
+    pub(crate) fn conflict(message: impl Into<Cow<'static, str>>) -> Self {
         Self::new(StatusCode::CONFLICT, message)
     }
 
     pub(crate) fn internal(source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "中心遇到存储或执行错误。",
+            message: "中心遇到存储或执行错误。".into(),
             source: Some(Box::new(source)),
         }
     }
@@ -59,7 +59,7 @@ impl Problem {
 
 impl fmt::Display for Problem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.message)
+        formatter.write_str(&self.message)
     }
 }
 

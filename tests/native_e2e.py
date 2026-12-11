@@ -188,7 +188,8 @@ def is_evidence_review(body):
 
 def tools_outside_workspace(body):
     names = {tool["function"]["name"] for tool in body["tools"]}
-    return {name for name in names if not name.startswith("workspace_")}
+    delegation_tools = {"spawn_agent", "wait_agents", "list_agents", "stop_agent"}
+    return {name for name in names if not name.startswith("workspace_")} - delegation_tools
 
 
 def execution_facts(body, device):
@@ -228,6 +229,14 @@ class ModelFixture(BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.headers.get("Authorization") == "Bearer local-fixture-only"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/tools/search":
+            assert body == {"query": "近期 AI 产品动态", "count": 6, "need_content": True}
+            self.json_response(200, {"results": [
+                {"url": "https://example.org/ai-release", "title": "产品发布记录",
+                 "content": "这次更新增加了无障碍键盘操作。", "date": "2026-12-10T00:00:00Z"},
+                {"url": "file:///tmp/private", "title": "无效来源", "content": "不可作为网页引用。"},
+            ]})
+            return
         assert body["messages"][-1]["role"] in ("user", "tool")
         self.server.requests.append(body)
         prompt = body["messages"][-1]["content"]
@@ -314,10 +323,26 @@ class ModelFixture(BaseHTTPRequestHandler):
             assert "实验码 B613 归入项目以前" in previous
         if prompt == "核对独立新对话的范围":
             assert all(tool["function"]["name"] != "project_conversations" for tool in body["tools"])
+        if prompt == "搜索一下最新的 AI 资讯":
+            execution_facts(body, "center")
+            assert "web_search" in tools_outside_workspace(body)
+            self.json_response(200, {"choices": [{"message": {
+                "role": "assistant", "tool_calls": [{"id": "fixture-search", "type": "function",
+                    "function": {"name": "web_search", "arguments": json.dumps({"query": "近期 AI 产品动态"})}}],
+            }}]})
+            return
+        if body["messages"][-1].get("tool_call_id") == "fixture-search":
+            source, = json.loads(prompt)["sources"]
+            assert source["date"] == "2026-12-10T00:00:00Z"
+            assert source["excerpt"] == "这次更新增加了无障碍键盘操作。"
+            self.json_response(200, {"model": body["model"], "choices": [{"message": {
+                "role": "assistant", "content": f"12 月 10 日的[产品发布记录]({source['url']})提到新增键盘操作。",
+            }}]})
+            return
         device_request = "你能访问当前设备吗？用命令行之类的确认当前是什么设备。"
         if prompt in (device_request, "验证设备工具只读取当前执行端"):
             execution_facts(body, "rpi4b")
-            assert tools_outside_workspace(body) == {"get_device_info"}
+            assert tools_outside_workspace(body) == {"get_device_info", "web_search"}, tools_outside_workspace(body)
             arguments = {} if prompt == device_request else {"device_id": "center", "command": "uname -a"}
             self.json_response(200, {"model": body["model"], "choices": [{"message": {
                 "role": "assistant", "tool_calls": [{"id": "fixture-device", "type": "function",
@@ -358,8 +383,8 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if body["messages"][-1]["role"] == "user" and "验证 Dot 读取资料 " in prompt:
             material_id = prompt.rsplit("验证 Dot 读取资料 ", 1)[1]
-            assert {tool["function"]["name"] for tool in body["tools"]} == {
-                "find_materials", "read_material", "read_attachment", "get_device_info"
+            assert tools_outside_workspace(body) == {
+                "find_materials", "read_material", "read_attachment", "get_device_info", "web_search"
             }
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "dot-project-read", "type": "function",
@@ -368,7 +393,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if prompt == "从附件读取校验标记":
             file, = json.loads(body["messages"][0]["content"].splitlines()[-1])
-            assert tools_outside_workspace(body) == {"read_attachment", "get_device_info"}
+            assert tools_outside_workspace(body) == {"read_attachment", "get_device_info", "web_search"}
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "chat-attachment-read", "type": "function",
                 "function": {"name": "read_attachment", "arguments": json.dumps({"id": file["id"]})},
@@ -376,7 +401,7 @@ class ModelFixture(BaseHTTPRequestHandler):
             return
         if body["messages"][-1]["role"] == "user" and prompt.startswith("验证生成 Markdown 初稿"):
             assert tools_outside_workspace(body) == {
-                "find_materials", "read_material", "read_attachment", "save_note", "get_device_info", "project_conversations",
+                "find_materials", "read_material", "read_attachment", "save_note", "get_device_info", "project_conversations", "web_search",
             }
             self.json_response(200, {"choices": [{"message": {"role": "assistant", "tool_calls": [{
                 "id": "first-markdown-draft", "type": "function",
@@ -987,6 +1012,11 @@ def main():
             assert "通过设备工具核对 rpi4b" in device_result["message"]
             unauthorized = run_job({**device_query, "id": str(uuid4()), "prompt": "验证设备工具只读取当前执行端"})
             assert "仅接受空参数" in unauthorized["message"]
+
+            web_lookup = run_job({"kind": "chat", "target": "center", "provider": "deepseek",
+                                  "id": str(uuid4()), "prompt": "搜索一下最新的 AI 资讯"})
+            assert web_lookup["request_node"] == "center" and "https://example.org/ai-release" in web_lookup["message"]
+            print("PASS ordinary chat retrieves dated public sources through DeepSeek search")
 
             ticket = root / "device-only-tool.json"
             ticket.write_text(json.dumps({"id":"rpi4b", "device":True, "attachments":False}))

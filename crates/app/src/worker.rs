@@ -251,6 +251,11 @@ pub(crate) enum Command {
         id: String,
         name: String,
     },
+    SaveDisplayIcon {
+        provider: bool,
+        id: String,
+        icon: String,
+    },
     DeviceCapabilities {
         device: String,
         change: Option<CapabilityChange>,
@@ -661,6 +666,18 @@ impl<'a> Worker<'a> {
                     &json!({"name":name}),
                 )?;
                 Ok(Event::DeviceRenamed)
+            }
+            Command::SaveDisplayIcon { provider, id, icon } => {
+                connection.post(
+                    &[
+                        "api",
+                        "display-icons",
+                        if provider { "provider" } else { "executor" },
+                        &id,
+                    ],
+                    &json!({"icon":icon}),
+                )?;
+                Ok(Event::Changed("图标已保存。"))
             }
             Command::DeviceCapabilities { device, change } => Ok(Event::DeviceCapabilities {
                 report: connection.device_capabilities(&device, change.as_ref())?,

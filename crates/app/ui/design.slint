@@ -70,6 +70,27 @@ export global Icons {
     out property <string> drag-grip: "M 9.5 6 H 10.5 M 13.5 6 H 14.5 M 9.5 12 H 10.5 M 13.5 12 H 14.5 M 9.5 18 H 10.5 M 13.5 18 H 14.5";
     out property <string> archive: "M 3 5 H 21 V 9 H 3 Z M 5 9 V 20 H 19 V 9 M 10 13 H 14";
     out property <string> settings: "M 10 3 H 14 L 15 6 L 17 7 L 20 6.4 L 22 9.7 L 19.8 12 L 22 14.3 L 20 17.6 L 17 17 L 15 18 L 14 21 H 10 L 9 18 L 7 17 L 4 17.6 L 2 14.3 L 4.2 12 L 2 9.7 L 4 6.4 L 7 7 L 9 6 Z M 12 9 A 3 3 0 1 0 12 15 A 3 3 0 1 0 12 9 Z";
+    public pure function display-icon(id: string) -> string {
+        if id == "auto" { return "M 4 6 H 8 Q 10 6 12 10 L 15 15 Q 17 18 19 18 H 21 M 17 14 L 21 18 L 17 22 M 4 18 H 8 Q 10 18 12 14 L 15 9 Q 17 6 19 6 H 21 M 17 2 L 21 6 L 17 10"; }
+        if id == "windows" { return "M 3 5 L 21 3 V 21 L 3 19 Z M 11 4.2 V 19.8 M 3 12 H 21"; }
+        if id == "linux" { return "M 3 5 H 21 V 19 H 3 Z M 7 9 L 10 12 L 7 15 M 12 15 H 17"; }
+        if id == "board" { return "M 4 6 H 20 V 18 H 4 Z M 9 10 H 15 V 14 H 9 Z M 7 3 V 6 M 11 3 V 6 M 15 3 V 6 M 19 3 V 6 M 7 18 V 21 M 17 18 V 21"; }
+        if id == "phone" { return "M 8 3 H 16 Q 18 3 18 5 V 19 Q 18 21 16 21 H 8 Q 6 21 6 19 V 5 Q 6 3 8 3 Z M 10 18 H 14"; }
+        if id == "cloud" { return "M 6 18 A 4 4 0 1 1 6 10 A 6 6 0 0 1 17.5 9 A 4.5 4.5 0 0 1 17.5 18 Z"; }
+        if id == "chip" { return "M 6 6 H 18 V 18 H 6 Z M 10 10 H 14 V 14 H 10 Z M 9 3 V 6 M 15 3 V 6 M 9 18 V 21 M 15 18 V 21 M 3 9 H 6 M 3 15 H 6 M 18 9 H 21 M 18 15 H 21"; }
+        if id == "screen" { return self.monitor; }
+        if id == "code" { return "M 8 6 L 3 12 L 8 18 M 16 6 L 21 12 L 16 18 M 14 5 L 10 19"; }
+        if id == "spark" { return "M 12 3 Q 13.5 10.5 21 12 Q 13.5 13.5 12 21 Q 10.5 13.5 3 12 Q 10.5 10.5 12 3 Z"; }
+        if id == "triangle" { return "M 12 4 L 21 19 H 3 Z M 8 13 H 16"; }
+        if id == "wave" { return "M 3 13 Q 6 8 9 13 T 15 13 T 21 13 M 3 18 Q 6 13 9 18 T 15 18 T 21 18"; }
+        if id == "bars" { return "M 4 10 V 14 M 8 6 V 18 M 12 8 V 16 M 16 4 V 20 M 20 9 V 15"; }
+        if id == "moon" { return "M 19 16 A 8.5 8.5 0 1 1 9.5 4 A 8 8 0 0 0 19 16 Z"; }
+        if id == "grid" { return "M 4 4 H 10 V 10 H 4 Z M 14 4 H 20 V 10 H 14 Z M 4 14 H 10 V 20 H 4 Z M 14 14 H 20 V 20 H 14 Z"; }
+        if id == "diamond" { return "M 12 3 L 21 12 L 12 21 L 3 12 Z M 9 12 L 11 14 L 15 10"; }
+        if id == "globe" { return "M 12 3 A 9 9 0 1 0 12 21 A 9 9 0 1 0 12 3 Z M 3 12 H 21 M 12 3 Q 5 12 12 21 Q 19 12 12 3"; }
+        return "M 10 14 L 14 10 M 10 17 L 8 19 A 4 4 0 0 1 2.5 13.5 L 7 9 Q 10 6 13 9 M 14 7 L 16 5 A 4 4 0 0 1 21.5 10.5 L 17 15 Q 14 18 11 15";
+    }
+
     out property <string> workspace: "M 3 5 H 21 V 19 H 3 Z M 9 5 V 19 M 12.5 9 H 17.5 M 12.5 13 H 17.5";
     out property <string> monitor: "M 3 4 H 21 V 16 H 3 Z M 12 16 V 20 M 8 20 H 16";
     out property <string> sidebar-collapse: "M 3 5 H 21 V 19 H 3 Z M 9 5 V 19 M 16 9 L 13 12 L 16 15";

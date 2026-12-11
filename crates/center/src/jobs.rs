@@ -126,6 +126,8 @@ struct DeviceStatus {
     registered: bool,
     started: bool,
     caps: Vec<String>,
+    icon: String,
+    custom_icon: String,
 }
 
 fn portable_capability<'a>(kind: &str, provider: &'a str, manages_files: bool) -> Option<&'a str> {
@@ -256,36 +258,82 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
     )?;
     let devices = select(
         &tx,
-        "SELECT id,seen,caps,managed_connections FROM devices ORDER BY id='center' DESC,id",
+        "SELECT d.id,d.seen,d.caps,d.managed_connections,
+             COALESCE(n.name,''),COALESCE(i.icon,''),
+             COALESCE(json_extract(r.payload,'$.platform'),''),
+             COALESCE(json_extract(r.payload,'$.architecture'),''),
+             COALESCE(json_extract(r.payload,'$.hardware_model'),'')
+         FROM devices d
+         LEFT JOIN executor_names n ON n.id=d.id
+         LEFT JOIN display_icons i ON i.id=d.id AND i.kind='executor'
+         LEFT JOIN executor_capability_reports r ON r.device=d.id
+         ORDER BY d.id='center' DESC,d.id",
         &[],
-        DeviceRow::read,
+        |row| {
+            let device = DeviceRow::read(row)?;
+            let name = row.get::<_, String>(4)?;
+            let custom_icon = row.get::<_, String>(5)?;
+            let icon = if custom_icon.is_empty() {
+                crate::display_icons::executor(
+                    &device.id,
+                    &row.get::<_, String>(6)?,
+                    &row.get::<_, String>(7)?,
+                    &row.get::<_, String>(8)?,
+                )
+                .to_owned()
+            } else {
+                custom_icon.clone()
+            };
+            Ok((device, name, icon, custom_icon))
+        },
     )?;
-    let names = select(&tx, "SELECT id,name FROM executor_names", &[], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut names: std::collections::HashMap<_, _> = names.into_iter().collect();
-    let mut device_state = if devices.first().is_some_and(|device| device.id == "center") {
-        Vec::with_capacity(devices.len())
-    } else {
-        vec![DeviceStatus {
+    let provider_icons = select(
+        &tx,
+        "SELECT id,icon FROM display_icons WHERE kind='provider' ORDER BY id",
+        &[],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?
+    .into_iter()
+    .collect::<std::collections::BTreeMap<_, _>>();
+    let mut device_state = Vec::with_capacity(devices.len().max(1));
+    if devices
+        .first()
+        .is_none_or(|(device, ..)| device.id != "center")
+    {
+        let (name, custom_icon) = tx.query_row(
+            "SELECT COALESCE(n.name,''),COALESCE(i.icon,'') FROM (SELECT 'center' AS id) c
+             LEFT JOIN executor_names n ON n.id=c.id
+             LEFT JOIN display_icons i ON i.id=c.id AND i.kind='executor'",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        device_state.push(DeviceStatus {
             id: "center".into(),
-            name: names.remove("center").unwrap_or_default(),
+            name,
             online: false,
             registered: false,
             started: false,
             caps: Vec::new(),
-        }]
-    };
-    for device in devices {
+            icon: if custom_icon.is_empty() {
+                "cloud".into()
+            } else {
+                custom_icon.clone()
+            },
+            custom_icon,
+        });
+    }
+    for (device, name, icon, custom_icon) in devices {
         let mut caps = device.capabilities(&vault, plan_ready)?;
         capabilities::filter_disabled(&tx, &device.id, &mut caps)?;
         device_state.push(DeviceStatus {
-            name: names.remove(&device.id).unwrap_or_default(),
+            name,
             id: device.id,
             online: device.seen > clock - ONLINE_FOR,
             registered: true,
             started: device.seen > 0.0,
             caps,
+            icon,
+            custom_icon,
         });
     }
     let jobs = select(&tx, "SELECT j.id,j.conversation,j.created,j.prompt,j.kind,j.target,j.provider,j.model,j.status,j.touched,
@@ -374,6 +422,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
         section("projects", &projects)?,
         section("materials", &materials)?,
         section("devices", &device_state)?,
+        section("provider_icons", &provider_icons)?,
         section("clients", &crate::devices::clients(&tx, clock)?)?,
         section("jobs", &jobs)?,
         section("watches", &watches)?,
@@ -408,6 +457,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "windows_executor_pairing",
                 "thermal_handoff",
                 "device_names",
+                "display_icons",
                 "research",
                 "conversation_project",
                 "conversation_move",

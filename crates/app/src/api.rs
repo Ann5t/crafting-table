@@ -36,6 +36,8 @@ pub(crate) struct State {
     pub materials: Vec<Material>,
     pub devices: Vec<Device>,
     #[serde(default)]
+    pub provider_icons: BTreeMap<String, String>,
+    #[serde(default)]
     pub clients: Vec<ClientDevice>,
     pub jobs: Vec<Job>,
     #[serde(default)]
@@ -135,6 +137,7 @@ pub(crate) struct StatePatch {
     projects: Option<Vec<Project>>,
     materials: Option<Vec<Material>>,
     devices: Option<Vec<Device>>,
+    provider_icons: Option<BTreeMap<String, String>>,
     clients: Option<Vec<ClientDevice>>,
     jobs: Option<Vec<Job>>,
     pub default: Option<String>,
@@ -174,6 +177,7 @@ impl StatePatch {
             projects,
             materials,
             devices,
+            provider_icons,
             clients,
             jobs,
             default,
@@ -417,6 +421,10 @@ pub(crate) struct Device {
     pub started: bool,
     #[serde(default)]
     pub caps: Vec<String>,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub custom_icon: String,
 }
 
 impl Device {

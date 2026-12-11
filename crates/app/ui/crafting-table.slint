@@ -6,6 +6,7 @@ import {
     Icon, Icons, Label, LineEdit, MenuButton, Modal, PopupSurface, Rule, SectionTitle, SecretField,
     Surface, TextEdit, Theme, Title
 } from "design.slint";
+export { Theme } from "design.slint";
 
 export enum Action {
     connect, sign-out, refresh, rename-device, select-project, new-chat, select-chat, open-assistant, open-assistant-update, submit,
@@ -27,9 +28,10 @@ export enum Action {
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
     choose-request-target, choose-workspace,
     set-followup, check-followup, enable-assistant-notifications, retry-elsewhere,
-    open-device-capabilities, toggle-device-capability, rename-device-capability, enable-local-executor
+    open-device-capabilities, toggle-device-capability, rename-device-capability, enable-local-executor, save-display-icon
 }
 
+export enum ChatOption { closed, device, connection, model, effort }
 export enum Pane { conversation, materials, source, search, versions, timeline, sources, research, assign }
 export enum NameDialog { closed, project, material, device, capability, model-key, delete-project }
 export enum SettingsTab { center, models, devices, sync, notifications, about }
@@ -88,10 +90,23 @@ export struct ModelPresetItem {
 export struct ModelGroup {
     id: string,
     label: string,
+    icon: string,
+    choice: int,
     active: bool,
     selected: int,
     models: [string],
     can-fetch: bool,
+}
+
+export struct DeviceChoice {
+    label: string,
+    short: string,
+    icon: string,
+}
+
+export struct IconChoice {
+    id: string,
+    label: string,
 }
 
 export struct DocumentItem {
@@ -116,6 +131,8 @@ export struct DeviceItem {
     status: string,
     online: bool,
     registered: bool,
+    icon: string,
+    custom-icon: string,
 }
 
 export struct CapabilityItem {
@@ -131,14 +148,23 @@ export struct CapabilityItem {
 component DeviceRow inherits HorizontalLayout {
     in property <DeviceItem> device;
     in property <bool> editable;
+    in property <bool> icon-editable;
     in property <bool> capabilities-available;
     in property <bool> capabilities-open;
     in property <bool> busy;
     in property <bool> compact;
     callback capabilities;
     callback rename;
+    callback change-icon;
     spacing: Theme.gap;
     cross-axis-alignment: center;
+    if root.device.icon != "" : ActionButton {
+        label: "更改 " + root.device.label + " 的图标";
+        icon-path: Icons.display-icon(root.device.icon);
+        enabled: root.icon-editable && !root.busy;
+        touch-target: root.compact;
+        pressed => { root.change-icon(); }
+    }
     Label {
         text: root.device.label;
         font-weight: 600;
@@ -910,6 +936,7 @@ struct AttachmentPan {
 
 global ChatAttachmentPan {
     in-out property <AttachmentPan> position;
+    in-out property <int> claimed;
 }
 
 component AttachmentRail inherits ScrollView {
@@ -938,17 +965,18 @@ component AttachmentRail inherits ScrollView {
         }
     }
     changed touch-pan => {
-        if root.in-timeline && root.needs-scroll &&
-            root.touch-pan.origin.x >= root.absolute-position.x &&
-            root.touch-pan.origin.x < root.absolute-position.x + root.width &&
-            root.touch-pan.origin.y >= root.absolute-position.y &&
+        // The timeline can translate horizontally during the gesture. The row's vertical bounds remain stable.
+        if root.in-timeline && root.touch-pan.origin.y >= root.absolute-position.y &&
             root.touch-pan.origin.y < root.absolute-position.y + root.card-size {
-            if root.handled-pan != root.touch-pan.id {
-                root.handled-pan = root.touch-pan.id;
-                root.offset-at-press = root.content-x;
+            ChatAttachmentPan.claimed = root.touch-pan.id;
+            if root.needs-scroll {
+                if root.handled-pan != root.touch-pan.id {
+                    root.handled-pan = root.touch-pan.id;
+                    root.offset-at-press = root.content-x;
+                }
+                root.content-x = clamp(root.offset-at-press + root.touch-pan.travel,
+                    root.width - root.content-width, 0px);
             }
-            root.content-x = clamp(root.offset-at-press + root.touch-pan.travel,
-                root.width - root.content-width, 0px);
         }
     }
 
@@ -1078,6 +1106,7 @@ component TurnCard inherits VerticalLayout {
     in property <TimelineItem> turn;
     in property <bool> busy;
     in property <bool> compact;
+    in property <bool> stop-in-composer;
     property <bool> dot-update: root.turn.assistant-update;
     callback action(Action, string, int);
     callback open-link(string);
@@ -1171,7 +1200,7 @@ component TurnCard inherits VerticalLayout {
             }
         }
     }
-    if root.turn.stop-reply : HorizontalLayout {
+    if root.turn.stop-reply && !root.stop-in-composer : HorizontalLayout {
         alignment: start;
         ActionButton {
             label: "停止回复";
@@ -1407,198 +1436,248 @@ component OptionChips inherits FlexboxLayout {
     }
 }
 
-component ConversationOptions inherits ScrollView {
-    in property <bool> compact;
-    in property <bool> busy;
+component HorizontalChoices inherits ScrollView {
+    vertical-stretch: 0;
+    height: choices.preferred-height + (Theme.mobile || choices.preferred-width <= root.width ? 0px : 12px);
+    min-width: 0px;
+    mouse-drag-pan-enabled: true;
+    horizontal-scrollbar-policy: Theme.mobile ? always-off : as-needed;
+    vertical-scrollbar-policy: always-off;
+    content-height: root.visible-height;
+    content-width: max(root.visible-width, choices.preferred-width);
+
+    choices := HorizontalLayout {
+        width: root.content-width;
+        height: root.visible-height;
+        alignment: start;
+        spacing: Theme.tight-gap;
+        @children
+    }
+}
+
+component ChatChoiceButton inherits ChoiceChip {
+    touch-target: Theme.mobile;
+    focus-on-click: false;
+    trailing-icon: root.selected ? Icons.check : "";
+}
+
+component ChatControlButton inherits ActionButton {
+    in property <string> shape;
+    in property <string> value;
+    framed: false;
+    tonal: true;
+    focus-on-click: false;
+    label-size: 0.9rem;
+    side-padding: Theme.tight-gap;
+    label: root.value;
+    leading-icon: root.shape;
+    icon-size: 15px;
+
+}
+
+component ChatOptions inherits Rectangle {
+    in-out property <ChatOption> option;
     in-out property <int> target;
-    in property <int> provider-choice;
+    in-out property <int> workspace;
     in-out property <bool> manage;
     in property <bool> allow-manage;
-    in property <[string]> targets;
-    in property <[string]> workspace-labels;
-    in-out property <int> workspace-choice;
     in property <bool> workspace-terminal;
+    in property <[string]> workspace-labels;
+    in property <[DeviceChoice]> devices;
+    in property <int> provider-choice;
     in property <[ModelGroup]> model-groups;
-    in property <[ModelPresetItem]> model-presets;
-    in property <bool> default-model-available;
-    in property <string> default-model;
+    in property <ModelGroup> active-model-group;
+    in property <[ModelPresetItem]> presets;
+    in property <bool> default-available;
+    in property <string> connection;
+    in property <string> connection-icon;
+    in property <string> connection-short;
+    in property <string> model;
+    in property <string> model-short;
     in property <string> model-status;
-    in property <[string]> effort-labels;
+    in property <[string]> efforts;
+    in property <string> effort-short;
     in property <string> effort-status;
     in property <int> effort-choice;
-    property <bool> model-chooser-open;
-    property <string> expanded-provider;
-    property <bool> provider-toggled;
-    property <bool> all-provider-models;
-    property <bool> stack-model: root.compact && root.visible-width < 20rem;
+    in property <bool> busy;
+    in property <length> rail-width;
+    property <length> step: (Theme.mobile ? Theme.touch-height : Theme.control-height) + Theme.tight-gap;
+    property <length> margin: Theme.gap;
+    property <string> device-label: root.devices.length > root.target ? root.devices[root.target].label : "自动选择";
+    property <string> device-icon: root.devices.length > root.target ? root.devices[root.target].icon : "auto";
+    property <string> device-short: root.devices.length > root.target ? root.devices[root.target].short : "自动";
+    property <string> effort-label: root.efforts.length > root.effort-choice ? root.efforts[root.effort-choice] : root.effort-status;
     callback action(Action, string, int);
 
-    min-height: 0px;
-    preferred-height: form.preferred-height;
-    content-width: self.visible-width;
-    content-height: form.preferred-height;
-    horizontal-scrollbar-policy: always-off;
+    rail := ScrollView {
+        x: parent.width - root.rail-width;
+        y: parent.height - self.height - root.margin;
+        width: root.rail-width;
+        height: min(4 * root.step - Theme.tight-gap, max(0px, parent.height - 2 * root.margin));
+        content-width: root.rail-width;
+        content-height: 4 * root.step - Theme.tight-gap;
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: always-off;
+        mouse-drag-pan-enabled: true;
 
-    form := VerticalLayout {
-        width: root.visible-width;
-        height: self.preferred-height;
-        spacing: Theme.gap;
-        GridLayout {
-            spacing: Theme.gap;
-            FieldLabel {
-                row: 0;
-                col: 0;
-                text: "执行位置";
-            }
-            ComboBox {
-                row: 0;
-                col: 1;
-                model: root.targets;
-                current-index <=> root.target;
-                accessible-label: "执行位置";
+        VerticalLayout {
+            width: root.rail-width;
+            height: rail.content-height;
+            spacing: Theme.tight-gap;
+            for control in [
+                {option: ChatOption.device, title: "执行设备", icon: Icons.display-icon(root.device-icon), value: root.device-label, caption: root.device-short},
+                {option: ChatOption.connection, title: "模型连接", icon: Icons.display-icon(root.connection-icon), value: root.connection, caption: root.connection-short},
+                {option: ChatOption.model, title: "模型", icon: "", value: root.model, caption: root.model-short},
+                {option: ChatOption.effort, title: "思考强度", icon: "", value: root.effort-label, caption: root.effort-short}
+            ] : ChatControlButton {
+                width: root.rail-width;
+                height: root.step - Theme.tight-gap;
+                shape: control.icon;
+                value: control.caption;
+                touch-target: Theme.mobile;
                 enabled: !root.busy;
-                prefer-above: true;
-                selected => { root.action(Action.choose-request-target, "", 0); }
-            }
-            FieldLabel {
-                row: root.compact ? 1 : 0;
-                col: root.compact ? 0 : 2;
-                text: "模型";
-            }
-            ActionButton {
-                row: root.stack-model ? 2 : root.compact ? 1 : 0;
-                col: root.stack-model ? 0 : root.compact ? 1 : 3;
-                colspan: root.stack-model ? 2 : 1;
-                label: root.default-model;
-                trailing-icon: Icons.chevron-down;
-                framed: true;
-                align-left: true;
-                accessible-label: "选择本次模型 " + root.default-model;
+                selected: root.option == control.option;
+                accessible-label: control.title + " · " + control.value;
                 accessible-expandable: true;
-                accessible-expanded: root.model-chooser-open;
-                enabled: !root.busy;
-                selected: root.model-chooser-open;
-                pressed => {
-                    root.model-chooser-open = !root.model-chooser-open;
-                    if root.model-chooser-open {
-                        root.expanded-provider = "";
-                        root.provider-toggled = false;
-                        root.all-provider-models = false;
-                    }
-                }
+                accessible-expanded: self.selected;
+                accessible-action-expand => { root.option = control.option; }
+                pressed => { root.option = self.selected ? ChatOption.closed : control.option; }
+                Tooltip { text: @markdown("\{control.title} · \{control.value}"); }
             }
         }
-        if root.workspace-labels.length > 0 : HorizontalLayout {
-            spacing: Theme.gap;
-            cross-axis-alignment: center;
-            FieldLabel { text: "工作目录"; }
-            ComboBox {
-                accessible-label: "工作目录";
-                model: root.workspace-labels;
-                current-index <=> root.workspace-choice;
-                enabled: !root.busy;
-                prefer-above: true;
-                selected => { root.action(Action.choose-workspace, "", 0); }
-            }
-        }
-        if root.workspace-choice > 0 && !root.workspace-terminal : Detail {
-            text: "可读写文件，需要在执行设备上启用隔离终端才能运行命令。";
-            wrap: word-wrap;
-        }
-        if root.model-chooser-open : VerticalLayout {
-            spacing: Theme.tight-gap;
-            if root.default-model-available : HorizontalLayout {
-                alignment: start;
-                ChoiceChip {
-                    label: "跟随新对话默认";
-                    selected: root.provider-choice == 0;
-                    enabled: !root.busy;
-                    pressed => {
-                        root.action(Action.choose-request-provider, "", 0);
-                        root.model-chooser-open = false;
-                    }
-                }
-            }
-            for preset in root.model-presets : ActionButton {
-                label: preset.name;
-                accessible-label: "使用方案 " + preset.name;
-                align-left: true;
-                enabled: !root.busy;
-                pressed => {
-                    root.action(Action.choose-request-preset, preset.id, 0);
-                    root.model-chooser-open = false;
-                }
-            }
-            for group in root.model-groups : provider-panel := VerticalLayout {
-                property <bool> expanded: root.expanded-provider == group.id ||
-                    (!root.provider-toggled && group.active);
+    }
+
+    if root.option != ChatOption.closed : Surface {
+        x: rail.x - self.width - root.margin;
+        y: clamp(rail.y + (root.option == ChatOption.device ? 0 : root.option == ChatOption.connection ? 1 :
+                root.option == ChatOption.model ? 2 : 3) * root.step + rail.content-y,
+            root.margin, max(root.margin, root.height - self.height - root.margin));
+        width: min(450px, max(0px, rail.x - 2 * root.margin));
+        height: min(max(0px, root.height - 2 * root.margin), picker-content.preferred-height + 2 * Theme.gap);
+        border-color: Theme.control-line;
+        drop-shadow-color: Theme.shadow;
+        drop-shadow-blur: 10px;
+        drop-shadow-offset-y: 2px;
+        TouchArea {}
+        ScrollView {
+            x: Theme.gap;
+            y: Theme.gap;
+            width: max(0px, parent.width - 2 * Theme.gap);
+            height: max(0px, parent.height - 2 * Theme.gap);
+            content-height: picker-content.preferred-height;
+            content-width: self.visible-width;
+            horizontal-scrollbar-policy: always-off;
+            vertical-scrollbar-policy: always-off;
+            picker-content := VerticalLayout {
+                height: self.preferred-height;
                 spacing: Theme.tight-gap;
-                ActionButton {
-                    label: group.label;
-                    align-left: true;
-                    trailing-icon: provider-panel.expanded ? Icons.chevron-down : Icons.next;
-                    enabled: !root.busy;
-                    selected: provider-panel.expanded;
-                    accessible-expandable: true;
-                    accessible-expanded: provider-panel.expanded;
-                    pressed => {
-                        let was-expanded = provider-panel.expanded;
-                        root.provider-toggled = true;
-                        root.expanded-provider = was-expanded ? "" : group.id;
-                        root.all-provider-models = false;
-                    }
+                FieldLabel {
+                    text: root.option == ChatOption.device ? "执行设备" : root.option == ChatOption.connection ?
+                        "模型连接" : root.option == ChatOption.model ? "模型" : "思考强度";
+                    font-size: 0.9rem;
+                    color: Theme.muted;
                 }
-                if provider-panel.expanded : model-list := VerticalLayout {
-                    padding-left: Theme.gap;
-                    spacing: Theme.tight-gap;
-                    property <int> preview-count: max(6, group.selected + 1);
-                    OptionChips {
-                        choices: group.models;
-                        selected-index: group.selected;
+                if root.option == ChatOption.device : HorizontalChoices {
+                    for device[index] in root.devices : ChatChoiceButton {
+                        label: device.label;
+                        leading-icon: Icons.display-icon(device.icon);
+                        selected: root.target == index;
                         enabled: !root.busy;
-                        limit: root.all-provider-models ? group.models.length : model-list.preview-count;
-                        selected(index) => {
-                            root.action(Action.choose-request-model, group.id, index);
-                            root.model-chooser-open = false;
+                        pressed => {
+                            if root.target != index {
+                                root.target = index;
+                                root.action(Action.choose-request-target, "", 0);
+                            }
+                            if root.workspace-labels.length < 2 && !root.allow-manage { root.option = ChatOption.closed; }
                         }
                     }
-                    if group.can-fetch || group.models.length > model-list.preview-count : HorizontalLayout {
-                        alignment: start;
-                        spacing: Theme.gap;
-                        if group.can-fetch : ActionButton {
-                            label: "获取模型";
-                            accessible-label: "获取 " + group.label + " 模型";
-                            enabled: !root.busy;
-                            pressed => { root.action(Action.refresh-models, group.id, 0); }
+                }
+                if root.option == ChatOption.device && root.workspace-labels.length > 1 : ComboBox {
+                    model: root.workspace-labels;
+                    current-index <=> root.workspace;
+                    enabled: !root.busy;
+                    accessible-label: "工作目录";
+                    prefer-above: true;
+                    selected => { root.action(Action.choose-workspace, "", 0); }
+                }
+                if root.option == ChatOption.device && root.workspace > 0 && !root.workspace-terminal : Detail {
+                    text: "此目录可读写文件，执行命令需要在设备上启用隔离终端。";
+                    wrap: word-wrap;
+                }
+                if root.option == ChatOption.device && root.allow-manage : CheckBox {
+                    text: "允许整理项目资料";
+                    checked <=> root.manage;
+                    enabled: !root.busy;
+                }
+                if root.option == ChatOption.connection : HorizontalChoices {
+                    if root.default-available : ChatChoiceButton {
+                        label: "随新对话默认";
+                        selected: root.provider-choice == 0;
+                        enabled: !root.busy;
+                        pressed => {
+                            if root.provider-choice != 0 { root.action(Action.choose-request-provider, "", 0); }
+                            root.option = ChatOption.closed;
                         }
-                        if group.models.length > model-list.preview-count : ActionButton {
-                            label: root.all-provider-models ? "收起列表" : "全部模型";
-                            framed: false;
-                            pressed => { root.all-provider-models = !root.all-provider-models; }
+                    }
+                    for group in root.model-groups : ChatChoiceButton {
+                        label: group.label;
+                        leading-icon: Icons.display-icon(group.icon);
+                        selected: root.provider-choice == group.choice;
+                        enabled: !root.busy;
+                        pressed => {
+                            if !self.selected { root.action(Action.choose-request-provider, group.id, group.choice); }
+                            root.option = ChatOption.closed;
+                        }
+                    }
+                }
+                if (root.option == ChatOption.connection || root.option == ChatOption.model) && root.model-status != "" : Detail {
+                    text: root.model-status;
+                    wrap: word-wrap;
+                }
+                if root.active-model-group.id != "" && root.option == ChatOption.model : HorizontalChoices {
+                    for model[index] in root.active-model-group.models : ChatChoiceButton {
+                        label: model;
+                        selected: root.active-model-group.selected == index;
+                        enabled: !root.busy;
+                        pressed => {
+                            if !self.selected { root.action(Action.choose-request-model, root.active-model-group.id, index); }
+                            root.option = ChatOption.closed;
+                        }
+                    }
+                    if root.active-model-group.can-fetch : ChatChoiceButton {
+                        label: "获取模型";
+                        accessible-label: "获取 " + root.active-model-group.label + " 模型";
+                        enabled: !root.busy;
+                        pressed => { root.action(Action.refresh-models, root.active-model-group.id, 0); }
+                    }
+                }
+                if root.option == ChatOption.model && root.presets.length > 0 : HorizontalChoices {
+                    for preset in root.presets : ChatChoiceButton {
+                        label: preset.name;
+                        accessible-label: "使用方案 " + preset.name + " · " + preset.summary;
+                        enabled: !root.busy;
+                        pressed => {
+                            root.action(Action.choose-request-preset, preset.id, 0);
+                            root.option = ChatOption.closed;
+                        }
+                    }
+                }
+                if root.option == ChatOption.effort && root.efforts.length == 0 : Detail {
+                    text: root.effort-status;
+                    wrap: word-wrap;
+                }
+                if root.option == ChatOption.effort && root.efforts.length > 0 : HorizontalChoices {
+                    for effort[index] in root.efforts : ChatChoiceButton {
+                        label: effort;
+                        selected: root.effort-choice == index;
+                        enabled: !root.busy;
+                        pressed => {
+                            root.action(Action.choose-request-effort, "", index);
+                            root.option = ChatOption.closed;
                         }
                     }
                 }
             }
-        }
-        if !root.model-chooser-open : VerticalLayout {
-            spacing: Theme.tight-gap;
-            FieldLabel { text: "思考强度"; }
-            if root.effort-labels.length == 0 : Detail {
-                text: root.effort-status;
-                wrap: word-wrap;
-            }
-            if root.effort-labels.length > 0 : OptionChips {
-                choices: root.effort-labels;
-                selected-index: root.effort-choice;
-                enabled: !root.busy;
-                selected(index) => { root.action(Action.choose-request-effort, "", index); }
-            }
-        }
-        if root.model-status != "" : Detail { text: root.model-status; wrap: word-wrap; }
-        if root.allow-manage : CheckBox {
-            text: "允许此任务整理项目资料";
-            enabled: !root.busy;
-            checked <=> root.manage;
         }
     }
 }
@@ -1613,13 +1692,9 @@ component AttachmentSourceButton inherits ActionButton {
 
 component Composer inherits Surface {
     in-out property <string> draft;
-    in property <string> placeholder: "写消息";
-    in-out property <int> target;
-    in property <int> provider-choice;
-    in property <int> effort-choice;
-    in property <bool> custom-effort;
-    in-out property <bool> manage;
-    in property <bool> allow-manage;
+    in-out property <bool> attachment-menu-open;
+    in-out property <ChatOption> chat-option;
+    in property <string> stop-job;
     in property <bool> has-attachments;
     in property <bool> camera-available;
     in property <bool> photo-picker-available;
@@ -1627,24 +1702,11 @@ component Composer inherits Surface {
     in property <bool> file-messages;
     in property <bool> file-hovered;
     in property <[string]> references;
-    in property <[string]> targets;
-    in property <[string]> workspace-labels;
-    in-out property <int> workspace-choice;
-    in property <bool> workspace-terminal;
-    in property <[ModelGroup]> model-groups;
-    in property <[ModelPresetItem]> model-presets;
-    in property <bool> default-model-available;
-    in property <string> default-model;
-    in property <string> model-status;
-    in property <[string]> effort-labels;
-    in property <string> effort-status;
     in property <bool> busy;
-    in property <bool> compact;
     in property <bool> mobile;
     in property <length> page-width;
     in property <length> available-height;
     in property <bool> keyboard-open;
-    in property <bool> desktop-shortcuts;
     in property <bool> ime-composing;
     in property <string> draft-status;
     in property <bool> dictation-available;
@@ -1654,119 +1716,105 @@ component Composer inherits Surface {
     property <bool> dictating: root.dictation-stage == DictationStage.starting ||
         root.dictation-stage == DictationStage.recording || root.dictation-stage == DictationStage.transcribing;
     property <bool> can-send: !root.busy && !root.dictating && (root.draft != "" || (root.file-messages && root.has-attachments));
-    property <bool> custom-dispatch: root.target > 0 || root.provider-choice > 0 || root.custom-effort || root.manage;
     property <bool> dictation-details: root.dictation-available &&
         (root.dictation-status != "" || root.dictation-stage != DictationStage.idle);
-    property <bool> editor-focused;
     property <bool> editor-expanded;
     property <length> editor-font: 1rem * Theme.body-text-scale;
-    property <length> composer-padding: root.mobile ? 2px : Theme.gap;
     property <length> editor-inset: Theme.gap;
-    property <length> editor-width: max(0px, root.page-width - 2 * root.composer-padding);
-    property <length> mobile-tools: root.attachments-available ? 2 * Theme.touch-height : Theme.touch-height;
-    property <length> mobile-actions: 2 * Theme.touch-height;
-    // Keep the same editor and editing area during IME composition, including uncommitted text.
-    property <bool> mobile-multiline: root.mobile && (root.editor-focused || root.editor-expanded ||
-        (root.draft != "" && short-draft.preferred-height > reference-line.preferred-height + 1px));
-    property <length> draft-min-height: max(Theme.control-height,
-        reference-line.preferred-height + 2 * root.editor-inset);
-    property <int> draft-lines: root.mobile ? 3 : (root.options ? 2 : 5);
-    property <length> draft-max-height: root.draft-lines * reference-line.preferred-height + 2 * root.editor-inset;
-    property <length> draft-height: (wide-draft.preferred-height + 2 * root.editor-inset).clamp(
-        root.draft-min-height, max(root.draft-min-height, root.draft-max-height));
-    property <length> mobile-height-limit: max(Theme.touch-height,
-        root.available-height * (root.editor-expanded ? 0.58 : 0.36));
-    property <length> mobile-editor-height: min(root.mobile-height-limit,
-        root.editor-expanded ? 8 * reference-line.preferred-height + 2 * root.editor-inset :
-        root.editor-focused ? root.draft-max-height : root.draft-height);
-    in property <length> options-height-limit;
-    in-out property <bool> options;
-    property <bool> can-load-models: root.options && !root.busy;
+    property <length> line-height: reference-line.preferred-height;
+    property <bool> wrapped: root.draft != "" && draft-measurement.preferred-height > root.line-height + 1px;
+    property <length> draft-min-height: max(Theme.control-height, root.line-height + 2 * root.editor-inset);
+    property <length> draft-height-limit: max(root.draft-min-height,
+        min(root.available-height * (root.editor-expanded ? 0.53 : 0.28),
+            (root.editor-expanded ? 12 : root.mobile ? 3 : 5) * root.line-height + 2 * root.editor-inset));
+    property <length> draft-height: root.editor-expanded ? root.draft-height-limit :
+        clamp(draft-measurement.preferred-height + 2 * root.editor-inset, root.draft-min-height, root.draft-height-limit);
+    property <length> expand-height: root.wrapped ? (root.mobile ? Theme.control-height : 28px) : 0px;
     property <bool> manage-references;
     property <bool> attachment-sources: root.camera-available || root.photo-picker-available;
-    property <bool> attachment-menu-open;
     callback action(Action, string, int);
     callback draft-edited(string);
     callback dictation-toggle;
     callback dictation-download;
     callback dictation-cancel;
     background: root.file-hovered ? Theme.selected : Theme.surface;
-    border-color: root.file-hovered || root.editor-focused ? Theme.focus : Theme.line;
-    border-radius: root.mobile ? Theme.panel-radius + Theme.tight-gap : Theme.panel-radius;
+    border-color: root.file-hovered || editor.has-focus ? Theme.focus : Theme.line;
     height: contents.preferred-height;
     vertical-stretch: 0;
 
-    changed can-load-models => {
-        if root.can-load-models { root.action(Action.load-request-models, "", 0); }
+    changed wrapped => { if !root.wrapped { root.editor-expanded = false; } }
+
+    reference-line := Text {
+        visible: false;
+        text: "文";
+        font-size: root.editor-font;
     }
-    changed draft => { if root.draft == "" && !root.editor-focused { root.editor-expanded = false; } }
-    // The measurements use the page width so draft growth cannot resize the tool buttons.
-    Rectangle {
-        width: 0px;
-        height: 0px;
-        reference-line := Text {
-            visible: false;
-            text: "文";
-            font-size: root.editor-font;
-        }
-        short-draft := Text {
-            visible: false;
-            text: root.draft;
-            font-size: root.editor-font;
-            width: max(1px, root.editor-width - root.mobile-tools - root.mobile-actions - 2 * Theme.tight-gap);
-            wrap: word-wrap;
-        }
-        wide-draft := Text {
-            visible: false;
-            text: root.draft;
-            font-size: root.editor-font;
-            width: max(1px, root.editor-width - 2 * root.editor-inset);
-            wrap: word-wrap;
-        }
+    draft-measurement := Text {
+        visible: false;
+        text: root.draft;
+        font-size: root.editor-font;
+        width: max(1px, root.page-width - 4px - 2 * root.editor-inset);
+        wrap: word-wrap;
     }
 
     contents := VerticalLayout {
         alignment: start;
-        padding: root.composer-padding;
+        padding: 2px;
         spacing: Theme.tight-gap;
-        if !root.mobile : TextEdit {
-            text <=> root.draft;
-            borderless: true;
-            inset: root.editor-inset;
-            enabled: !root.busy;
-            changed has-focus => { root.editor-focused = self.has-focus; }
-            placeholder-text: root.file-hovered ? "放开添加附件" : root.placeholder;
-            accessible-label: "消息";
-            edited(text) => { root.draft-edited(text); }
-            key-pressed(event) => {
-                if event.text == Key.Escape && root.dictation-stage != DictationStage.idle {
-                    root.dictation-cancel();
-                    return accept;
-                }
-                if event.text == Key.Escape && root.options {
-                    root.options = false;
-                    return accept;
-                }
-                if root.desktop-shortcuts && event.text == Key.Return &&
-                    !event.modifiers.shift && !event.modifiers.alt && !event.modifiers.meta {
-                    if root.can-send && !root.ime-composing && !event.repeat {
-                        root.action(Action.submit, "", 0);
-                    }
-                    return accept;
-                }
-                return reject;
-            }
-            wrap: word-wrap;
-            font-size: root.editor-font;
-            min-width: 0px;
-            min-height: root.draft-min-height;
-            preferred-height: root.draft-height;
-            max-height: root.draft-height;
+        Rectangle {
+            height: root.draft-height + root.expand-height;
             vertical-stretch: 0;
+            editor := TextEdit {
+                y: 0px;
+                width: parent.width;
+                height: root.draft-height;
+                enabled: !root.busy;
+                borderless: true;
+                inset: root.editor-inset;
+                text <=> root.draft;
+                placeholder-text: root.file-hovered ? "放开添加附件" : "写消息";
+                accessible-label: "消息";
+                font-size: root.editor-font;
+                edited(text) => { root.draft-edited(text); }
+                key-pressed(event) => {
+                    if event.text == Key.Escape && root.dictation-stage != DictationStage.idle {
+                        root.dictation-cancel();
+                        return accept;
+                    }
+                    if event.text == Key.Escape && root.chat-option != ChatOption.closed {
+                        root.chat-option = ChatOption.closed;
+                        return accept;
+                    }
+                    if !root.mobile && event.text == Key.Return &&
+                        !event.modifiers.shift && !event.modifiers.alt && !event.modifiers.meta {
+                        if root.can-send && !root.ime-composing && !event.repeat { root.action(Action.submit, "", 0); }
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            if root.wrapped : ActionButton {
+                x: parent.width - self.width;
+                y: root.draft-height;
+                width: Theme.touch-height;
+                height: root.expand-height;
+                label: root.editor-expanded ? "收起编辑框" : "展开编辑框";
+                icon-path: root.editor-expanded ? Icons.editor-collapse : Icons.editor-expand;
+                icon-size: 16px;
+                focus-on-click: false;
+                enabled: !root.busy;
+                accessible-expandable: true;
+                accessible-expanded: root.editor-expanded;
+                accessible-action-expand => { if !root.busy { root.editor-expanded = true; } }
+                pressed => {
+                    root.editor-expanded = !root.editor-expanded;
+                    if root.editor-expanded && !editor.has-focus { editor.focus(); }
+                }
+                Tooltip { text: root.editor-expanded ? @markdown("收起编辑框") : @markdown("展开编辑框"); }
+            }
         }
-        if root.draft-status != "" && !root.keyboard-open && !(root.mobile && root.editor-focused) : Detail {
+        if root.draft-status != "" && !root.keyboard-open && !(root.mobile && editor.has-focus) : Detail {
             text: root.draft-status;
-            wrap: word-wrap;
             overflow: elide;
         }
         if root.mobile && root.attachment-menu-open && root.attachment-sources : HorizontalLayout {
@@ -1822,40 +1870,6 @@ component Composer inherits Surface {
                 }
             }
         }
-        if root.workspace-choice > 0 : Detail {
-            text: "工作目录 · " + root.workspace-labels[root.workspace-choice];
-            overflow: elide;
-        }
-        if !root.mobile && root.options : Surface {
-            background: Theme.canvas;
-            border-width: 0px;
-            height: min(root.options-height-limit, inline-options.preferred-height + 2 * Theme.gap);
-            inline-options := ConversationOptions {
-                x: Theme.gap;
-                y: Theme.gap;
-                width: max(1px, parent.width - 2 * Theme.gap);
-                height: max(1px, parent.height - 2 * Theme.gap);
-                compact: root.compact;
-                busy: root.busy;
-                target <=> root.target;
-                provider-choice: root.provider-choice;
-                manage <=> root.manage;
-                allow-manage: root.allow-manage;
-                targets: root.targets;
-                workspace-labels: root.workspace-labels;
-                workspace-choice <=> root.workspace-choice;
-                workspace-terminal: root.workspace-terminal;
-                model-groups: root.model-groups;
-                model-presets: root.model-presets;
-                default-model-available: root.default-model-available;
-                default-model: root.default-model;
-                model-status: root.model-status;
-                effort-labels: root.effort-labels;
-                effort-status: root.effort-status;
-                effort-choice: root.effort-choice;
-                action(op, id, arg) => { root.action(op, id, arg); }
-            }
-        }
         if root.dictation-details : HorizontalLayout {
             spacing: Theme.gap;
             cross-axis-alignment: center;
@@ -1878,81 +1892,17 @@ component Composer inherits Surface {
                 Tooltip { text: @markdown("取消语音输入"); }
             }
         }
-        if !root.mobile : HorizontalLayout {
+        HorizontalLayout {
+            padding-left: Theme.tight-gap;
+            padding-right: Theme.tight-gap;
             spacing: Theme.tight-gap;
             if root.attachments-available : ActionButton {
                 label: "添加附件";
                 icon-path: Icons.paperclip;
-                framed: false;
+                icon-disc: root.mobile ? 34px : 0px;
+                touch-target: root.mobile;
                 enabled: !root.busy;
-                pressed => { root.action(Action.attach, "", 0); }
-                Tooltip { text: @markdown("添加附件"); }
-            }
-            ActionButton {
-                label: root.options ? "收起任务选项" : "执行位置、模型与思考强度";
-                icon-path: Icons.sliders;
-                framed: false;
-                selected: root.options || root.custom-dispatch;
-                accessible-expandable: true;
-                accessible-expanded: root.options;
-                accessible-action-expand => { root.options = true; }
-                pressed => { root.options = !root.options; }
-                Tooltip { text: @markdown("执行位置、模型与思考强度"); }
-            }
-            Rectangle { horizontal-stretch: 1; }
-            if root.dictation-available : ActionButton {
-                label: root.dictation-stage == DictationStage.recording ? "停止录音并转文字" : "语音输入";
-                icon-path: root.dictation-stage == DictationStage.recording ? Icons.stop : Icons.microphone;
-                selected: root.dictation-stage != DictationStage.idle;
-                enabled: !root.busy && (root.dictation-stage == DictationStage.idle ||
-                    root.dictation-stage == DictationStage.setup || root.dictation-stage == DictationStage.recording);
-                pressed => { root.dictation-toggle(); }
-                Tooltip {
-                    text: root.dictation-stage == DictationStage.recording ?
-                        @markdown("停止录音") : @markdown("语音输入");
-                }
-            }
-            ActionButton {
-                label: "发送";
-                accessible-label: "发送消息";
-                icon-path: Icons.send;
-                primary: true;
-                enabled: root.can-send;
-                pressed => { root.action(Action.submit, "", 0); }
-                Tooltip {
-                    text: root.desktop-shortcuts ? @markdown("Enter 发送 · Shift+Enter 换行") : @markdown("发送");
-                }
-            }
-        }
-        if root.mobile : Rectangle {
-            height: Theme.touch-height + (root.mobile-multiline ? root.mobile-editor-height : 0px);
-            vertical-stretch: 0;
-            mobile-editor := TextEdit {
-                x: root.mobile-multiline ? 0px : root.mobile-tools;
-                y: 0px;
-                width: root.mobile-multiline ? parent.width : max(1px, parent.width - self.x - root.mobile-actions);
-                height: root.mobile-multiline ? root.mobile-editor-height : Theme.touch-height;
-                text <=> root.draft;
-                borderless: true;
-                inset: root.mobile-multiline ? root.editor-inset : Theme.tight-gap;
-                center-when-short: !root.mobile-multiline;
-                enabled: !root.busy && !root.options;
-                placeholder-text: root.file-hovered ? "放开添加附件" : root.placeholder;
-                accessible-label: "消息";
-                font-size: root.editor-font;
-                changed has-focus => { root.editor-focused = self.has-focus; }
-                edited(text) => { root.draft-edited(text); }
-            }
-            if root.attachments-available : ActionButton {
-                x: 0px;
-                y: parent.height - self.height;
-                width: Theme.touch-height;
-                height: Theme.touch-height;
-                label: "添加附件";
-                icon-path: Icons.paperclip;
-                icon-disc: 34px;
-                touch-target: true;
-                enabled: !root.busy;
+                focus-on-click: false;
                 selected: root.attachment-menu-open;
                 accessible-expandable: root.attachment-sources;
                 accessible-expanded: root.attachment-menu-open;
@@ -1966,59 +1916,41 @@ component Composer inherits Surface {
                         root.action(Action.attach, "", 0);
                     }
                 }
+                Tooltip { text: @markdown("添加附件"); }
             }
-            ActionButton {
-                x: root.mobile-tools - Theme.touch-height;
-                y: parent.height - self.height;
-                width: Theme.touch-height;
-                height: Theme.touch-height;
-                label: root.options ? "收起任务选项" : "执行位置、模型与思考强度";
-                icon-path: Icons.sliders;
-                icon-disc: 34px;
-                touch-target: true;
-                selected: root.options || root.custom-dispatch;
-                accessible-expandable: true;
-                accessible-expanded: root.options;
-                accessible-action-expand => { root.options = true; }
-                pressed => { root.options = !root.options; }
+            Rectangle { horizontal-stretch: 1; }
+            if root.dictation-available : ActionButton {
+                label: root.dictation-stage == DictationStage.recording ? "停止录音并转文字" : "语音输入";
+                icon-path: root.dictation-stage == DictationStage.recording ? Icons.stop : Icons.microphone;
+                selected: root.dictation-stage != DictationStage.idle;
+                enabled: !root.busy && (root.dictation-stage == DictationStage.idle ||
+                    root.dictation-stage == DictationStage.setup || root.dictation-stage == DictationStage.recording);
+                pressed => { root.dictation-toggle(); }
+                Tooltip {
+                    text: root.dictation-stage == DictationStage.recording ? @markdown("停止录音") : @markdown("语音输入");
+                }
             }
-            ActionButton {
-                x: parent.width - root.mobile-actions;
-                y: parent.height - self.height;
-                width: Theme.touch-height;
-                height: Theme.touch-height;
-                label: root.editor-expanded ? "收起编辑框" : "展开编辑框";
-                icon-path: root.editor-expanded ? Icons.editor-collapse : Icons.editor-expand;
-                icon-disc: 34px;
-                touch-target: true;
-                focus-on-click: false;
+            if root.stop-job != "" : ActionButton {
+                label: "停止回复";
+                icon-path: Icons.stop;
+                icon-disc: root.mobile ? 34px : 0px;
+                touch-target: root.mobile;
+                framed: true;
                 enabled: !root.busy;
-                accessible-expandable: true;
-                accessible-expanded: root.editor-expanded;
-                accessible-action-expand => { if !root.busy { self.set-expansion(true); } }
-                pressed => {
-                    self.set-expansion(!root.editor-expanded);
-                }
-                function set-expansion(expanded: bool) {
-                    root.editor-expanded = expanded;
-                    if !mobile-editor.has-focus { mobile-editor.focus(); }
-                }
+                focus-on-click: false;
+                pressed => { root.action(Action.stop-reply, root.stop-job, 0); }
+                Tooltip { text: @markdown("停止回复"); }
             }
             ActionButton {
-                x: parent.width - self.width;
-                y: parent.height - self.height;
-                width: Theme.touch-height;
-                height: Theme.touch-height;
                 label: "发送消息";
                 icon-path: Icons.send;
-                icon-disc: 34px;
-                touch-target: true;
+                icon-disc: root.mobile ? 34px : 0px;
+                touch-target: root.mobile;
                 primary: true;
-                enabled: root.can-send || (!root.busy && !root.dictating && mobile-editor.has-preedit);
-                pressed => {
-                    // Android commits composing text when the editor loses focus.
-                    self.focus();
-                    if root.can-send { root.action(Action.submit, "", 0); }
+                enabled: root.can-send || (root.mobile && !root.busy && !root.dictating && editor.has-preedit);
+                pressed => { if root.can-send { root.action(Action.submit, "", 0); } }
+                Tooltip {
+                    text: root.mobile ? @markdown("发送") : @markdown("Enter 发送 · Shift+Enter 换行");
                 }
             }
         }
@@ -2062,18 +1994,24 @@ component PageHeader inherits GridLayout {
     }
 }
 
-enum ChatSwipeAxis { none, attachments, timeline, navigation }
+enum ChatSwipeAxis { none, horizontal, timeline }
 
 component ChatTimelineSwipe inherits SwipeGestureHandler {
+    in property <length> reading-width;
     in property <length> bottom;
     in property <bool> can-open-navigation;
-    in-out property <length> navigation-drag;
+    callback navigation-dragged(length);
     in-out property <length> scroll-y;
     callback changed-by-touch();
     callback clock-ms() -> float;
     callback open-navigation();
     property <ChatSwipeAxis> axis;
     property <bool> tracking;
+    property <bool> wants-navigation;
+    property <bool> in-reading-column;
+    property <bool> attachment-gesture: root.in-reading-column && ChatAttachmentPan.claimed == root.pan-id;
+    property <length> navigation-drag: root.tracking && root.can-open-navigation &&
+        root.wants-navigation && !root.attachment-gesture ? clamp(root.travel, 0px, root.width) : 0px;
     property <int> pan-id;
     property <Point> start;
     property <length> anchor-y;
@@ -2091,8 +2029,10 @@ component ChatTimelineSwipe inherits SwipeGestureHandler {
 
     function pan(distance: length) {
         root.travel = distance;
-        if root.axis == ChatSwipeAxis.attachments {
-            ChatAttachmentPan.position = { id: root.pan-id, origin: root.start, travel: distance };
+        if root.axis == ChatSwipeAxis.horizontal {
+            if root.in-reading-column {
+                ChatAttachmentPan.position = { id: root.pan-id, origin: root.start, travel: distance };
+            }
         } else {
             root.scroll-y = clamp(root.anchor-y + distance, root.bottom, 0px);
             root.changed-by-touch();
@@ -2105,63 +2045,54 @@ component ChatTimelineSwipe inherits SwipeGestureHandler {
             root.tracking = false;
             root.axis = ChatSwipeAxis.none;
             root.coast = 0px;
-            root.navigation-drag = 0px;
         }
     }
-    changed can-open-navigation => {
-        if !root.can-open-navigation { root.navigation-drag = 0px; }
-    }
+    changed navigation-drag => { root.navigation-dragged(root.navigation-drag); }
+
     moved => {
         if !self.swiping { return; }
         let now = root.clock-ms();
         if !root.tracking {
-            root.tracking = true;
             root.coast = 0px;
-            root.axis = root.can-open-navigation && self.pressed-position.x < min(48px, root.width / 3) &&
-                root.delta-x > 1.4 * abs(root.delta-y) ? ChatSwipeAxis.navigation :
-                abs(root.delta-x) > abs(root.delta-y) ? ChatSwipeAxis.attachments : ChatSwipeAxis.timeline;
-            root.start = { x: root.absolute-position.x + self.pressed-position.x,
-                y: root.absolute-position.y + self.pressed-position.y };
+            root.travel = 0px;
+            root.wants-navigation = root.can-open-navigation && root.delta-x > 1.4 * abs(root.delta-y);
+            root.in-reading-column = self.pressed-position.x < root.reading-width;
+            root.axis = abs(root.delta-x) > abs(root.delta-y) ? ChatSwipeAxis.horizontal : ChatSwipeAxis.timeline;
+            root.start = { x: self.absolute-position.x + self.pressed-position.x,
+                           y: self.absolute-position.y + self.pressed-position.y };
             root.pan-id = ChatAttachmentPan.position.id + 1;
             root.anchor-y = root.scroll-y;
-            root.travel = 0px;
             root.last-move = now - 16;
+            root.tracking = true;
         }
-        if root.axis == ChatSwipeAxis.navigation {
-            // The chat itself slides right, so add its displacement to the local pointer delta.
-            if root.can-open-navigation {
-                root.navigation-drag = clamp(root.delta-x + root.navigation-drag, 0px, root.width);
-            }
-            return;
-        }
-        let distance = root.axis == ChatSwipeAxis.attachments ? root.delta-x : root.delta-y;
+        let distance = root.axis == ChatSwipeAxis.horizontal ?
+            self.absolute-position.x + self.current-position.x - root.start.x : root.delta-y;
         root.velocity = (distance - root.travel) / max(8, now - root.last-move);
         root.pan(distance);
         root.last-move = now;
     }
     swiped => {
-        if root.tracking {
-            root.tracking = false;
-            if root.axis == ChatSwipeAxis.navigation {
-                let distance = root.delta-x + root.navigation-drag;
-                if root.can-open-navigation && distance >= min(96px, root.width * 0.28) &&
-                    distance > 1.4 * abs(root.delta-y) {
-                    root.open-navigation();
-                }
-                root.navigation-drag = 0px;
-                return;
+        if !root.tracking { return; }
+        let distance = root.axis == ChatSwipeAxis.horizontal ?
+            self.absolute-position.x + self.current-position.x - root.start.x : root.delta-y;
+        if root.wants-navigation && !root.attachment-gesture {
+            let available-travel = root.width - self.pressed-position.x;
+            let threshold = min(96px, root.width * 0.28, max(36px, available-travel * 0.7));
+            if root.can-open-navigation && distance >= threshold && distance > 1.4 * abs(root.delta-y) {
+                root.open-navigation();
             }
-            root.pan(root.axis == ChatSwipeAxis.attachments ? root.delta-x : root.delta-y);
+        } else if root.axis == ChatSwipeAxis.timeline || root.attachment-gesture {
+            root.pan(distance);
             if root.clock-ms() - root.last-move < 65 {
                 root.coast = clamp(root.velocity * 16, -82px, 82px);
             }
         }
+        root.tracking = false;
     }
     cancelled => {
         root.tracking = false;
         root.axis = ChatSwipeAxis.none;
         root.coast = 0px;
-        root.navigation-drag = 0px;
     }
 
     Timer {
@@ -2276,8 +2207,21 @@ export component MainWindow inherits Window {
     in property <bool> selected-thread-archived;
     in property <bool> search-has-more;
     in-out property <bool> search-done;
-    in property <[string]> target-labels: ["自动选择"];
+    in property <[DeviceChoice]> target-devices: [{label: "自动选择", short: "自动", icon: "auto"}];
+    in property <string> request-connection: "模型连接";
+    in property <string> request-connection-icon: "link";
+    in property <string> request-connection-short: "连接";
+    in property <string> request-model-short: "模型";
+    in property <string> request-effort-short: "强度";
+    in property <string> setting-provider-id;
+    in property <string> setting-provider-name;
+    in property <string> setting-provider-icon;
+    in property <string> setting-provider-custom-icon;
+    in property <bool> display-icons-available;
+    in property <[IconChoice]> device-icon-choices;
+    in property <[IconChoice]> connection-icon-choices;
     in property <[ModelGroup]> request-model-groups;
+    in property <ModelGroup> request-active-model-group;
     in property <bool> request-default-available;
     in property <string> request-default-model;
     in property <string> request-model-status;
@@ -2427,7 +2371,7 @@ export component MainWindow inherits Window {
         !root.trash-open && !root.busy && !root.settings-open && !root.nav-open &&
         !root.preview-open && root.name-dialog == NameDialog.closed && root.selected-project != "";
     out property <bool> can-drop-attachment: root.showing-composer && root.attachments-available &&
-        !root.busy && !(root.use-window-insets && root.composer-options-open);
+        !root.busy;
     in property <string> focused-notice;
     in property <string> focused-timeline-event;
     property <bool> dot-open: root.dot-conversation != "" && root.selected-thread == root.dot-conversation;
@@ -2450,7 +2394,7 @@ export component MainWindow inherits Window {
         !root.keyboard-open && !root.ime-composing && !root.file-hovered && !root.busy &&
         !ConversationTransfer.touch-held &&
         !root.settings-open && !root.preview-open && !root.activity-open && !root.about-open &&
-        !root.composer-options-open && !root.chat-actions-open &&
+        root.chat-option == ChatOption.closed && !root.chat-actions-open &&
         root.name-dialog == NameDialog.closed;
     out property <length> navigation-reveal: workspace-swipe.revealed;
     callback gesture-clock-ms() -> float;
@@ -2469,7 +2413,11 @@ export component MainWindow inherits Window {
         clamp(root.workspace-width * 0.46, 340px, 620px) : 0px;
     property <length> side-panel-width: max(root.reference-panel-width, root.activity-panel-width);
     property <length> chat-width: root.workspace-width - root.side-panel-width;
+    property <length> option-rail-width: root.phone-chat ? 86px : 98px;
+    property <length> timeline-gutter: root.showing-composer ? root.option-rail-width + Theme.gap : 0px;
     property <length> chat-page-width: min(Theme.page-width, max(0px, root.chat-width - 2 * root.chat-inset));
+    property <string> composer-stop-job: root.showing-composer && root.turns.length > 0 &&
+        root.turns[root.turns.length - 1].stop-reply ? root.turns[root.turns.length - 1].id : "";
     property <bool> showing-project: root.connected && !root.settings-open &&
         !root.showing-navigation && !root.dot-open && root.selected-project != "" &&
         root.pane != Pane.search && root.pane != Pane.assign;
@@ -2491,12 +2439,70 @@ export component MainWindow inherits Window {
     property <bool> can-jump-to-latest: !root.follow-latest && root.focused-job == "" && root.turns.length > 0;
     property <bool> chat-actions-open;
     property <bool> project-actions-open;
-    property <bool> composer-options-open;
+    in-out property <ChatOption> chat-option;
+    in-out property <bool> attachment-menu-open;
+    property <bool> icon-dialog-open;
+    property <bool> icon-for-provider;
+    property <string> icon-dialog-id;
+    property <string> icon-dialog-title;
+    property <string> icon-dialog-current;
+    in-out property <string> icon-selection;
     property <bool> about-open;
     property <image> empty-preview;
     property <ReferencePreview> empty-reference;
     callback background-ready;
-    callback preview-visibility-changed(bool);
+    out property <bool> mobile-back-available: root.use-window-insets &&
+        (root.icon-dialog-open || root.about-open || root.name-dialog != NameDialog.closed ||
+         root.preview-open || root.activity-open || root.chat-option != ChatOption.closed ||
+         root.attachment-menu-open || root.chat-actions-open || root.project-actions-open ||
+         (root.connected && (root.settings-open || root.pane != Pane.conversation ||
+                             root.focused-job != "" || !root.nav-open || root.history-archived)));
+    callback back-availability-changed(bool);
+    changed mobile-back-available => { root.back-availability-changed(root.mobile-back-available); }
+
+    public function mobile-back() {
+        if root.icon-dialog-open {
+            root.icon-dialog-open = false;
+        } else if root.name-dialog != NameDialog.closed {
+            root.name-dialog = NameDialog.closed;
+        } else if root.about-open {
+            root.about-open = false;
+        } else if root.preview-open {
+            root.preview-open = false;
+        } else if root.activity-open {
+            root.activity-open = false;
+        } else if root.chat-option != ChatOption.closed || root.attachment-menu-open ||
+                root.chat-actions-open || root.project-actions-open {
+            root.close-options();
+        } else if root.settings-open && root.connected {
+            root.settings-open = false;
+            root.nav-open = false;
+        } else if root.pane == Pane.versions {
+            root.pane = Pane.materials;
+        } else if root.pane != Pane.conversation {
+            root.pane = Pane.conversation;
+        } else if root.focused-job != "" {
+            root.action(Action.show-full-chat, "", 0);
+        } else if root.connected && !root.nav-open {
+            root.nav-open = true;
+        } else if root.history-archived {
+            root.toggle-history();
+        }
+    }
+
+    function choose-icon(id: string, title: string, icon: string, provider: bool) {
+        root.icon-dialog-id = id;
+        root.icon-dialog-title = title;
+        root.icon-dialog-current = icon;
+        root.icon-for-provider = provider;
+        root.icon-dialog-open = true;
+    }
+
+    function save-icon(icon: string) {
+        root.icon-selection = icon;
+        root.icon-dialog-open = false;
+        root.action(Action.save-display-icon, root.icon-dialog-id, root.icon-for-provider ? 1 : 0);
+    }
     callback show-web-source(string);
     callback open-message-link(string);
     show-web-source(url) => { Platform.open-url(url); }
@@ -2569,7 +2575,8 @@ export component MainWindow inherits Window {
     function close-options() {
         root.chat-actions-open = false;
         root.project-actions-open = false;
-        root.composer-options-open = false;
+        root.attachment-menu-open = false;
+        root.chat-option = ChatOption.closed;
     }
 
     function close-reference() {
@@ -2632,13 +2639,23 @@ export component MainWindow inherits Window {
         }
     }
     changed chat-actions-open => {
-        if root.chat-actions-open { root.composer-options-open = false; root.project-actions-open = false; }
+        if root.chat-actions-open { root.chat-option = ChatOption.closed; root.project-actions-open = false; }
     }
     changed project-actions-open => {
-        if root.project-actions-open { root.chat-actions-open = false; root.composer-options-open = false; }
+        if root.project-actions-open { root.chat-actions-open = false; root.chat-option = ChatOption.closed; }
     }
-    changed composer-options-open => {
-        if root.composer-options-open { root.chat-actions-open = false; root.project-actions-open = false; }
+    changed attachment-menu-open => {
+        if root.attachment-menu-open { root.chat-option = ChatOption.closed; }
+    }
+    changed chat-option => {
+        if root.chat-option != ChatOption.closed {
+            root.chat-actions-open = false;
+            root.project-actions-open = false;
+            root.attachment-menu-open = false;
+        }
+        if !root.busy && root.chat-option != ChatOption.closed && root.chat-option != ChatOption.device {
+            root.action(Action.load-request-models, "", 0);
+        }
     }
 
     changed name-dialog => { if root.name-dialog != NameDialog.closed { root.close-options(); } }
@@ -2651,14 +2668,12 @@ export component MainWindow inherits Window {
             root.preview-image = root.empty-preview;
             root.preview-reference = root.empty-reference;
         }
-        if root.use-window-insets { root.preview-visibility-changed(root.preview-open || root.activity-open); }
     }
     changed activity-open => {
         if root.activity-open {
             root.preview-open = false;
             root.close-options();
         }
-        if root.use-window-insets { root.preview-visibility-changed(root.preview-open || root.activity-open); }
     }
 
     workspace-swipe := WorkspaceSwipe {
@@ -2989,6 +3004,8 @@ export component MainWindow inherits Window {
                                 DeviceRow {
                                     device: device;
                                     editable: root.device-names-available;
+                                    icon-editable: root.display-icons-available;
+                                    change-icon => { root.choose-icon(device.id, device.label, device.custom-icon, false); }
                                     capabilities-available: root.device-capabilities-available;
                                     capabilities-open: root.capability-device == device.id;
                                     busy: root.busy;
@@ -3086,6 +3103,18 @@ export component MainWindow inherits Window {
                                     selected-index: root.default-provider;
                                     enabled: !root.busy;
                                     selected(index) => { root.action(Action.choose-default-provider, "", index); }
+                                }
+                            }
+                            if root.display-icons-available && root.setting-provider-id != "" : HorizontalLayout {
+                                alignment: start;
+                                ActionButton {
+                                    label: "连接图标";
+                                    leading-icon: Icons.display-icon(root.setting-provider-icon);
+                                    enabled: !root.busy;
+                                    pressed => {
+                                        root.choose-icon(root.setting-provider-id, root.setting-provider-name,
+                                            root.setting-provider-custom-icon, true);
+                                    }
                                 }
                             }
                             if root.default-provider == 2 : Surface {
@@ -3398,8 +3427,12 @@ export component MainWindow inherits Window {
                             pressed => { root.action(Action.open-assistant-update, "", 0); }
                         }
                     }
-                    if root.pane == Pane.conversation : HorizontalLayout {
+                    if root.pane == Pane.conversation : Rectangle {
+                        vertical-stretch: 1;
                         VerticalLayout {
+                            x: 0px;
+                            width: parent.width;
+                            height: parent.height;
                             if root.turns.length > 0 && !root.keyboard-open &&
                                 (root.focused-job != "" || (!root.phone-chat && !root.dot-open)) : HorizontalLayout {
                                 alignment: center;
@@ -3437,11 +3470,13 @@ export component MainWindow inherits Window {
                                 vertical-stretch: 1;
                                 min-height: root.keyboard-open ? 0px : 50px;
                                 chat-swipe := ChatTimelineSwipe {
+                                    x: 0px;
                                     width: parent.width;
                                     height: parent.height;
+                                    reading-width: max(0px, self.width - root.timeline-gutter);
                                     enabled: root.phone-chat;
                                     can-open-navigation: root.navigation-swipes-enabled && !root.nav-open;
-                                    navigation-drag <=> root.opening-navigation;
+                                    navigation-dragged(distance) => { root.opening-navigation = distance; }
                                     open-navigation => { root.nav-open = true; }
                                     bottom: timeline.bottom;
                                     scroll-y <=> timeline.content-y;
@@ -3450,7 +3485,8 @@ export component MainWindow inherits Window {
                                     timeline := ScrollView {
                                         horizontal-scrollbar-policy: always-off;
                                         mouse-drag-pan-enabled: root.use-window-insets;
-                                        width: parent.width;
+                                        x: 0px;
+                                        width: chat-swipe.reading-width;
                                         height: parent.height;
                                         property <length> bottom: min(0px, self.visible-height - self.content-height);
                                         property <bool> following: root.follow-latest;
@@ -3522,6 +3558,7 @@ export component MainWindow inherits Window {
                                                 }
                                                 for record in root.turns : TurnCard {
                                                     turn: record;
+                                                    stop-in-composer: root.composer-stop-job == record.id;
                                                     busy: root.busy;
                                                     compact: root.compact;
                                                     action(op, id, arg) => { root.action(op, id, arg); }
@@ -3533,16 +3570,47 @@ export component MainWindow inherits Window {
                                 }
                                 if root.can-jump-to-latest && timeline.content-y > timeline.bottom + 2px &&
                                     parent.height >= Theme.touch-height : ActionButton {
-                                    x: root.phone-chat ? parent.width - self.width - root.chat-inset :
-                                        (parent.width - self.width) / 2;
+                                    x: root.phone-chat ? chat-swipe.reading-width - self.width - root.chat-inset :
+                                        (chat-swipe.reading-width - self.width) / 2;
                                     y: parent.height - self.height - Theme.tight-gap;
                                     width: root.phone-chat ? Theme.touch-height : self.preferred-width;
+                                    height: Theme.target-height(1rem, root.phone-chat);
                                     label: "回到最新";
                                     icon-path: root.phone-chat ? Icons.chevron-down : "";
                                     icon-disc: root.phone-chat ? 36px : 0px;
                                     framed: true;
                                     touch-target: root.phone-chat;
                                     pressed => { root.follow-latest = true; }
+                                }
+                                if root.showing-composer : ChatOptions {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    rail-width: root.option-rail-width;
+                                    option <=> root.chat-option;
+                                    target <=> root.target-choice;
+                                    workspace <=> root.workspace-choice;
+                                    manage <=> root.manage-files;
+                                    allow-manage: root.allow-manage && root.selected-project != "";
+                                    workspace-labels: root.workspace-labels;
+                                    workspace-terminal: root.workspace-terminal;
+                                    devices: root.target-devices;
+                                    provider-choice: root.provider-choice;
+                                    model-groups: root.request-model-groups;
+                                    active-model-group: root.request-active-model-group;
+                                    presets: root.request-model-presets;
+                                    default-available: root.request-default-available;
+                                    connection: root.request-connection;
+                                    connection-icon: root.request-connection-icon;
+                                    connection-short: root.request-connection-short;
+                                    model: root.request-default-model;
+                                    model-short: root.request-model-short;
+                                    model-status: root.request-model-status;
+                                    efforts: root.request-effort-labels;
+                                    effort-short: root.request-effort-short;
+                                    effort-choice: root.request-effort-choice;
+                                    effort-status: root.request-effort-status;
+                                    busy: root.busy;
+                                    action(op, id, arg) => { root.action(op, id, arg); }
                                 }
                                 if root.phone-chat && root.file-hovered && root.can-drop-attachment : Rectangle {
                                     x: root.chat-inset;
@@ -3628,13 +3696,12 @@ export component MainWindow inherits Window {
                                         }
                                     }
                                     Composer {
-                                        compact: root.compact;
                                         mobile: root.use-window-insets;
                                         page-width: root.chat-page-width;
                                         available-height: root.content-height;
                                         keyboard-open: root.keyboard-open;
-                                        desktop-shortcuts: !root.use-window-insets;
-                                        options <=> root.composer-options-open;
+                                        chat-option <=> root.chat-option;
+                                        attachment-menu-open <=> root.attachment-menu-open;
                                         ime-composing: root.ime-composing;
                                         draft-status: root.draft-status;
                                         draft-edited(text) => { root.draft-edited(text); }
@@ -3645,39 +3712,25 @@ export component MainWindow inherits Window {
                                         dictation-toggle => { root.dictation-toggle(); }
                                         dictation-download => { root.dictation-download(); }
                                         dictation-cancel => { root.dictation-cancel(); }
-                                        options-height-limit: root.keyboard-open ? 122px : max(142px, root.content-height * 0.41);
                                         draft <=> root.draft;
-                                        placeholder: "写消息";
-                                        target <=> root.target-choice;
-                                        provider-choice: root.provider-choice;
-                                        model-groups: root.request-model-groups;
-                                        model-presets: root.request-model-presets;
-                                        default-model-available: root.request-default-available;
-                                        default-model: root.request-default-model;
+                                        stop-job: root.composer-stop-job;
                                         file-messages: root.file-messages;
-                                        custom-effort: root.request-effort != "";
-                                        effort-labels: root.request-effort-labels;
-                                        effort-status: root.request-effort-status;
-                                        effort-choice: root.request-effort-choice;
-                                        manage <=> root.manage-files;
-                                        allow-manage: root.allow-manage && root.selected-project != "";
                                         has-attachments: root.draft-attachments.length > 0;
                                         camera-available: root.camera-available;
                                         photo-picker-available: root.photo-picker-available;
                                         attachments-available: root.attachments-available;
                                         file-hovered: root.file-hovered && root.can-drop-attachment;
                                         references: root.draft-references;
-                                        targets: root.target-labels;
-                                        workspace-labels: root.workspace-labels;
-                                        workspace-choice <=> root.workspace-choice;
-                                        workspace-terminal: root.workspace-terminal;
-                                        model-status: root.request-model-status;
                                         busy: root.busy;
-                                        action(op, id, arg) => { root.action(op, id, arg); }
+                                        action(op, id, arg) => {
+                                            root.chat-option = ChatOption.closed;
+                                            root.action(op, id, arg);
+                                        }
                                     }
                                 }
                             }
                         }
+
                     }
                     if root.pane == Pane.materials : WorkspacePanel {
                         compact: root.compact;
@@ -4631,54 +4684,39 @@ export component MainWindow inherits Window {
         }
     }
 
-    if root.use-window-insets && root.showing-composer && root.composer-options-open : Modal {
+    if root.icon-dialog-open : Modal {
         x: root.content-insets.left;
         y: root.content-insets.top;
         width: root.content-width;
         height: root.content-height;
-        at-bottom: true;
-        panel-width: Theme.page-width;
-        panel-height: options-sheet.preferred-height;
-        dismiss => { root.composer-options-open = false; }
-        options-sheet := VerticalLayout {
-            padding: Theme.inset;
-            spacing: Theme.gap;
+        panel-width: 390px;
+        panel-height: icons-content.preferred-height;
+        dismiss => { root.icon-dialog-open = false; }
+        icons-content := DialogBody {
+            row-gap: Theme.gap;
             HorizontalLayout {
                 cross-axis-alignment: center;
-                SectionTitle {
-                    text: "对话选项";
-                    horizontal-stretch: 1;
-                }
+                SectionTitle { text: root.icon-dialog-title; horizontal-stretch: 1; overflow: elide; }
                 ActionButton {
-                    label: "完成";
-                    accessible-label: "完成对话选项";
-                    touch-target: true;
-                    tonal: true;
-                    pressed => { root.composer-options-open = false; }
+                    label: "关闭图标选择";
+                    icon-path: Icons.close;
+                    touch-target: Theme.mobile;
+                    pressed => { root.icon-dialog-open = false; }
                 }
             }
-            Rule {}
-            ConversationOptions {
-                vertical-stretch: 1;
-                compact: root.compact;
-                busy: root.busy;
-                target <=> root.target-choice;
-                provider-choice: root.provider-choice;
-                manage <=> root.manage-files;
-                allow-manage: root.allow-manage && root.selected-project != "";
-                targets: root.target-labels;
-                workspace-labels: root.workspace-labels;
-                workspace-choice <=> root.workspace-choice;
-                workspace-terminal: root.workspace-terminal;
-                model-groups: root.request-model-groups;
-                model-presets: root.request-model-presets;
-                default-model-available: root.request-default-available;
-                default-model: root.request-default-model;
-                model-status: root.request-model-status;
-                effort-labels: root.request-effort-labels;
-                effort-status: root.request-effort-status;
-                effort-choice: root.request-effort-choice;
-                action(op, id, arg) => { root.action(op, id, arg); }
+            HorizontalChoices {
+                ChatChoiceButton {
+                    label: "自动";
+                    leading-icon: Icons.display-icon("auto");
+                    selected: root.icon-dialog-current == "";
+                    pressed => { root.save-icon(""); }
+                }
+                for choice in (root.icon-for-provider ? root.connection-icon-choices : root.device-icon-choices) : ChatChoiceButton {
+                    label: choice.label;
+                    leading-icon: Icons.display-icon(choice.id);
+                    selected: root.icon-dialog-current == choice.id;
+                    pressed => { root.save-icon(choice.id); }
+                }
             }
         }
     }

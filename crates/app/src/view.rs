@@ -504,6 +504,7 @@ pub(crate) fn render_device_capabilities(ui: &MainWindow, report: DeviceCapabili
 }
 
 fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&str>) {
+    ui.set_display_icons_available(state.supports("display_icons"));
     let local_executor = ui.get_local_executor_id();
     ui.set_local_executor_pairing_available(state.supports("windows_executor_pairing"));
     ui.set_local_executor_online(
@@ -537,6 +538,8 @@ fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&st
                     status: status.into(),
                     online: device.online,
                     registered: device.registered,
+                    icon: device_icon(device).into(),
+                    custom_icon: device.custom_icon.as_str().into(),
                 }
             })
             .collect(),
@@ -570,6 +573,7 @@ fn render_status_panels(ui: &MainWindow, state: &State, local_client: Option<&st
                     .into(),
                     online: device.online,
                     registered: true,
+                    ..DeviceItem::default()
                 }
             })
             .collect(),
@@ -654,6 +658,57 @@ pub(crate) fn device_options(state: &State, targets: &[String]) -> ModelRc<slint
     rows(labels)
 }
 
+fn device_icon(device: &Device) -> &str {
+    if device.icon.is_empty() {
+        crate::display_icons::executor(&device.id, "", "", "")
+    } else {
+        &device.icon
+    }
+}
+
+pub(crate) fn chat_devices(state: &State, targets: &[String]) -> ModelRc<crate::DeviceChoice> {
+    rows(
+        std::iter::once(crate::DeviceChoice {
+            label: format!("自动（优先{}）", device_name(state, "center")).into(),
+            short: "自动".into(),
+            icon: "auto".into(),
+        })
+        .chain(
+            targets
+                .iter()
+                .filter_map(|id| state.devices.iter().find(|device| device.id == *id))
+                .map(|device| crate::DeviceChoice {
+                    label: device_label(state, device).into(),
+                    short: device_name(state, &device.id)
+                        .rsplit(" · ")
+                        .next()
+                        .unwrap_or(&device.id)
+                        .into(),
+                    icon: device_icon(device).into(),
+                }),
+        )
+        .collect(),
+    )
+}
+
+pub(crate) fn provider_icon<'a>(state: &'a State, provider: &str) -> &'a str {
+    state.provider_icons.get(provider).map_or_else(
+        || match provider {
+            "codex" => "code",
+            "gemini" => "spark",
+            "anthropic" => "triangle",
+            "deepseek" => "wave",
+            "minimax" => "bars",
+            "kimi" => "moon",
+            "qwen" => "grid",
+            "glm" => "diamond",
+            "openai" | "openrouter" | "xai" => "globe",
+            _ => "link",
+        },
+        String::as_str,
+    )
+}
+
 fn device_label(state: &State, device: &Device) -> String {
     if device.online {
         device_name(state, &device.id).to_owned()
@@ -697,6 +752,16 @@ pub(crate) fn model_providers_in_order(state: &State) -> impl Iterator<Item = &'
 }
 
 pub(crate) fn render_model_connection(ui: &MainWindow, state: &State, provider: &str) {
+    ui.set_setting_provider_id(provider.into());
+    ui.set_setting_provider_name(provider_name(provider).into());
+    ui.set_setting_provider_icon(provider_icon(state, provider).into());
+    ui.set_setting_provider_custom_icon(
+        state
+            .provider_icons
+            .get(provider)
+            .map_or("", String::as_str)
+            .into(),
+    );
     ui.set_model_provider_sections(rows(
         PROVIDER_SECTIONS
             .iter()

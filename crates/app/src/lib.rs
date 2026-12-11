@@ -7,6 +7,8 @@ mod chatgpt_login;
 mod desktop;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod dictation;
+#[path = "../../../shared/display_icons.rs"]
+mod display_icons;
 mod drafts;
 mod image_upload;
 #[cfg(windows)]
@@ -28,8 +30,8 @@ mod workspaces;
 #[cfg(not(target_os = "android"))]
 pub use desktop::DesktopPlatform;
 pub use platform::{
-    FileDrop, FileDropHandler, InputFile, LocalRecord, MAX_IMPORTED_FILES, Platform,
-    PreviewBackHandler, Settings,
+    BackHandler, FileDrop, FileDropHandler, InputFile, LocalRecord, MAX_IMPORTED_FILES, Platform,
+    Settings,
 };
 
 slint::include_modules!();

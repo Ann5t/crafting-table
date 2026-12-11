@@ -625,3 +625,17 @@ Android ARM64 发布 APK 的包名是 `dev.craftingtable.desk`，版本号是 0.
 Windows、Linux x64 和 QEMU ARM64 从 0.3.9 覆盖升级后，原管理连接、执行端配对、项目、资料版本、PDF、ZIP 和加密凭据仍可访问。包内安装器通过模拟 apt 验证缺失扫描组件的补装参数，独立 Linux 执行端也会检查 Poppler 和 Bubblewrap。 [覆盖升级](../tests/upgrade_workflows.py) · [安装验收](../tests/install_onboarding.py)
 
 QEMU ARM64 也运行了完整工具工作流。Android ARM64 正式包的应用标识为 `dev.craftingtable.desk`，版本码 20。APK 的证书与 0.3.9 一致，清单、启动入口、ABI 和对齐检查通过。
+
+### 项目删除检查
+
+独立中枢验证归档对话会单独计数，真正排队的重跑任务会继续阻挡删除。重跑完成并移出对话后，旧执行记录仍可查阅，项目可以删除。停止 Codex 回复后也能移出该对话。
+
+### 聊天输入、对话选项和手机返回
+
+Windows 和手机尺寸的原生界面回归覆盖短草稿、自动增高、展开与收起、输入框下方发送和停止、四个贴右入口、快速横滑选模型与选择后继续输入。手机尺寸回归也从正文中间和靠右处拉开导航，检查附件横滑优先级、长回复快滑和应用内返回。设备图标的自动选择、预设覆盖和恢复自动经独立中枢测试。 [客户端界面](../crates/app/tests/project_sidebar.rs) · [中枢测试](../crates/center/src/tests.rs)
+
+Ubuntu 的独立中枢和执行端用模拟服务验证普通 DeepSeek 对话发起网页搜索，拿到标题、发布日期和原始 HTTPS 链接，结果进入原对话。后台复查、兼容模型、文件与终端、子代理的工作流也通过。 [原生端到端](../tests/native_e2e.py) · [跟进验收](../tests/followup_workflows.py) · [工具工作流](../tests/toolset_workflows.py)
+
+工作区格式、严格 Clippy 和工作区测试通过。鸿蒙 7 的系统手势和在线模型账号待实机验收。
+
+0.3.11 的 Windows 安装程序和 Android ARM64 安装包已构建。Android 清单版本码为 21，签名与 0.3.10 一致。Linux x64 发布构建完成原生端到端测试和 0.3.10 覆盖升级回归，ARM64 在 QEMU 中通过版本和启动检查，两种架构的二进制均满足 glibc 2.28 基线。Ubuntu 清空重装脚本用隔离的命令桩验证了校验失败时中止、先验证安装资源、再停服清理和重装的顺序。

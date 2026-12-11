@@ -123,12 +123,9 @@ fn deleting_a_project_checks_archived_conversations_and_the_material_trash() {
     )
     .unwrap();
     search::archive(&mut db, &conversation, &json!({"archived":true})).unwrap();
-    assert_eq!(
-        library::delete_empty_project(&mut db, &project)
-            .unwrap_err()
-            .status,
-        axum::http::StatusCode::CONFLICT
-    );
+    let blocked = library::delete_empty_project(&mut db, &project).unwrap_err();
+    assert_eq!(blocked.status, axum::http::StatusCode::CONFLICT);
+    assert!(blocked.to_string().contains("还有 1 段归档对话"));
     associate(&mut db, &conversation, &json!({"project":null})).unwrap();
 
     let material = record_id();
@@ -156,6 +153,95 @@ fn deleting_a_project_checks_archived_conversations_and_the_material_trash() {
     }
     library::delete_empty_project(&mut db, &project).unwrap();
     assert!(library::projects(&db).unwrap().is_empty());
+    assert_eq!(
+        search::conversation_project(&db, &conversation).unwrap(),
+        Some(None)
+    );
+}
+
+#[test]
+fn deleting_a_project_waits_for_the_retry_and_ignores_its_replaced_run() {
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    let original = record_id();
+    let retry = record_id();
+    let caps = json!({"caps":["minimax"]});
+    library::create_project(&mut db, &json!({"id":project,"name":"光电知识学习"})).unwrap();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":original,"kind":"chat","target":"worker","project":project,"prompt":"核对资料"}),
+    )
+    .unwrap();
+    let abandoned = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(abandoned["id"], original);
+    db.execute("UPDATE jobs SET touched=0 WHERE id=?1", [&original])
+        .unwrap();
+    jobs::retry(
+        &store,
+        &mut db,
+        &original,
+        &json!({"id":retry,"confirmed":true}),
+    )
+    .unwrap();
+
+    crate::project_history::associate(&mut db, &original, &json!({"project":null})).unwrap();
+    let blocked = library::delete_empty_project(&mut db, &project).unwrap_err();
+    assert!(blocked.to_string().contains("还有 1 个排队或执行中的任务"));
+
+    let run = jobs::claim(&store, &mut db, &worker, &caps).unwrap();
+    assert_eq!(run["id"], retry);
+    jobs::finish(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"id":retry,"lease":run["lease"],"message":"资料已核对"}),
+    )
+    .unwrap();
+
+    library::delete_empty_project(&mut db, &project).unwrap();
+    assert!(library::project_info(&db, &project).is_err());
+    assert_eq!(
+        search::conversation_project(&db, &original).unwrap(),
+        Some(None)
+    );
+    let statuses: (String, String) = db
+        .query_row(
+            "SELECT old.status,new.status FROM job_retries r
+             JOIN jobs old ON old.id=r.original JOIN jobs new ON new.id=r.retry
+             WHERE r.original=?1",
+            [&original],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(statuses, ("running".into(), "done".into()));
+}
+
+#[test]
+fn stopped_codex_conversations_can_move_out_of_a_project() {
+    let (_folder, store, mut db) = fixture();
+    let _worker = device(&store, "worker");
+    let project = record_id();
+    let conversation = record_id();
+    library::create_project(&mut db, &json!({"id":project,"name":"旧项目"})).unwrap();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":conversation,"kind":"chat","target":"worker",
+            "project":project,"prompt":"待停止的回复"}),
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET provider='codex' WHERE id=?1",
+        [&conversation],
+    )
+    .unwrap();
+    let independent = json!({"project":null});
+    assert!(crate::project_history::associate(&mut db, &conversation, &independent).is_err());
+    assert!(jobs::stop_reply(&mut db, &conversation, &crate::replies::Replies::new()).unwrap());
+    crate::project_history::associate(&mut db, &conversation, &independent).unwrap();
+    library::delete_empty_project(&mut db, &project).unwrap();
     assert_eq!(
         search::conversation_project(&db, &conversation).unwrap(),
         Some(None)
@@ -1915,4 +2001,54 @@ fn conversation_move_retires_codex_binding_after_the_task_finishes() {
 
 fn state_json(store: &Store, db: &mut rusqlite::Connection) -> serde_json::Value {
     serde_json::to_value(jobs::state(store, db).unwrap()).unwrap()
+}
+
+#[test]
+fn display_icons_follow_reported_hardware_and_sync_without_changing_labels() {
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "field-node");
+    crate::devices::rename(&db, "executor", "field-node", &json!({"name":"实测机"})).unwrap();
+    jobs::claim(
+        &store,
+        &mut db,
+        &worker,
+        &json!({
+            "caps":["minimax"],
+            "capability_report":{
+                "probe":record_id(), "platform":"linux", "architecture":"aarch64",
+                "hardware_model":"Raspberry Pi 4 Model B", "cpu_threads":4, "capabilities":[]
+            }
+        }),
+    )
+    .unwrap();
+    let read_device = |db: &mut Connection| {
+        state_json(&store, db)["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["id"] == "field-node")
+            .unwrap()
+            .clone()
+    };
+    let original = read_device(&mut db);
+    assert_eq!(original["icon"], "board");
+    assert_eq!(original["custom_icon"], "");
+    crate::devices::set_icon(&db, "executor", "field-node", &json!({"icon":"screen"})).unwrap();
+    crate::devices::set_icon(&db, "provider", "deepseek", &json!({"icon":"spark"})).unwrap();
+    let mut reopened = store.connect().unwrap();
+    let updated = read_device(&mut reopened);
+    assert_eq!(updated["name"], original["name"]);
+    assert_eq!(updated["caps"], original["caps"]);
+    assert_eq!(updated["icon"], "screen");
+    assert_eq!(updated["custom_icon"], "screen");
+    assert_eq!(
+        state_json(&store, &mut reopened)["provider_icons"]["deepseek"],
+        "spark"
+    );
+    assert!(
+        crate::devices::set_icon(&db, "provider", "deepseek", &json!({"icon":"windows"})).is_err()
+    );
+    assert!(crate::devices::set_icon(&db, "executor", "unknown", &json!({"icon":"chip"})).is_err());
+    crate::devices::set_icon(&db, "executor", "field-node", &json!({"icon":""})).unwrap();
+    assert_eq!(read_device(&mut reopened)["icon"], "board");
 }

@@ -44,8 +44,9 @@ pub(crate) fn previous_device(db: &Connection, conversation: &str) -> Result<Opt
 
 pub(crate) fn retire_conversation_session(db: &Connection, conversation: &str) -> Result<()> {
     let pending: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs WHERE conversation=?1 AND provider='codex'
-         AND status NOT IN ('done','error'))",
+        "SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.conversation=?1 AND j.provider='codex'
+         AND j.status IN ('queued','running')
+         AND NOT EXISTS(SELECT 1 FROM job_retries r WHERE r.original=j.id))",
         [conversation],
         |row| row.get(0),
     )?;

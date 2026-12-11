@@ -1,8 +1,7 @@
 //! JNI bridge between the shared app and Android's document and credential APIs.
 
 use crafting_table_app::{
-    FileDrop, FileDropHandler, InputFile, LocalRecord, MAX_IMPORTED_FILES, Platform,
-    PreviewBackHandler,
+    BackHandler, FileDrop, FileDropHandler, InputFile, LocalRecord, MAX_IMPORTED_FILES, Platform,
 };
 use jni::errors::{Error as JniError, ThrowRuntimeExAndDefault};
 use jni::objects::{JByteArray, JClass, JIntArray, JObject, JObjectArray, JString};
@@ -30,7 +29,7 @@ struct PendingDocument {
 static NEXT_TICKET: AtomicI64 = AtomicI64::new(1);
 static DOCUMENT_REQUEST: Mutex<Option<PendingDocument>> = Mutex::new(None);
 static FILE_DROPS: Mutex<Option<FileDropHandler>> = Mutex::new(None);
-static PREVIEW_BACK: Mutex<Option<PreviewBackHandler>> = Mutex::new(None);
+static BACK_HANDLER: Mutex<Option<BackHandler>> = Mutex::new(None);
 
 struct AndroidPlatform {
     vm: JavaVM,
@@ -325,15 +324,15 @@ impl Platform for AndroidPlatform {
         });
     }
 
-    fn set_preview_back_handler(&self, handler: Option<PreviewBackHandler>) {
+    fn set_back_handler(&self, handler: Option<BackHandler>) {
         let active = handler.is_some();
-        if let Ok(mut current) = PREVIEW_BACK.lock() {
+        if let Ok(mut current) = BACK_HANDLER.lock() {
             *current = handler;
         }
-        let _ = self.call("无法设置预览返回操作。", |env| {
+        let _ = self.call("无法设置工作区返回操作。", |env| {
             env.call_method(
                 &self.activity,
-                jni_str!("setPreviewBackEnabled"),
+                jni_str!("setWorkspaceBackEnabled"),
                 jni_sig!((boolean) -> void),
                 &[JValue::Bool(active)],
             )?
@@ -424,11 +423,11 @@ fn file_drop(event: FileDrop) {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_dismissPreviewFromBack(
+extern "system" fn Java_dev_craftingtable_desk_CraftingTableActivity_workspaceBack(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
 ) {
-    let handler = PREVIEW_BACK.lock().ok().and_then(|current| current.clone());
+    let handler = BACK_HANDLER.lock().ok().and_then(|current| current.clone());
     if let Some(handler) = handler {
         handler();
     }
@@ -524,7 +523,7 @@ fn run(app: AndroidApp) -> Result<(), Box<dyn std::error::Error>> {
     if let Ok(mut handler) = FILE_DROPS.lock() {
         *handler = None;
     }
-    if let Ok(mut handler) = PREVIEW_BACK.lock() {
+    if let Ok(mut handler) = BACK_HANDLER.lock() {
         *handler = None;
     }
     Ok(result?)

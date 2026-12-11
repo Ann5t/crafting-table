@@ -114,3 +114,42 @@ pub(crate) fn rename(db: &Connection, kind: &str, id: &str, body: &Value) -> Res
     }
     Ok(json!({"id":id,"name":name}))
 }
+
+pub(crate) fn set_icon(db: &Connection, kind: &str, id: &str, body: &Value) -> Result<()> {
+    let choices = match kind {
+        "executor" => {
+            let id = device_id(id)?;
+            if id != "center"
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM devices WHERE id=?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(Problem::missing("未找到这台执行设备。"));
+            }
+            crate::display_icons::DEVICES
+        }
+        "provider" if crate::model_providers::get(id).is_some() => {
+            crate::display_icons::CONNECTIONS
+        }
+        _ => return Err(Problem::bad("无法更改此图标。")),
+    };
+    let icon = body["icon"]
+        .as_str()
+        .filter(|value| value.is_empty() || choices.iter().any(|(id, _)| value == id))
+        .ok_or_else(|| Problem::bad("请选择列表中的图标。"))?;
+    if icon.is_empty() {
+        db.execute(
+            "DELETE FROM display_icons WHERE kind=?1 AND id=?2",
+            params![kind, id],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO display_icons(kind,id,icon) VALUES (?1,?2,?3)
+             ON CONFLICT(kind,id) DO UPDATE SET icon=excluded.icon",
+            params![kind, id, icon],
+        )?;
+    }
+    Ok(())
+}

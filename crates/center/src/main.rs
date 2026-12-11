@@ -8,6 +8,8 @@ mod cloud_codex;
 mod devices;
 mod discovery;
 mod dispatch;
+#[path = "../../../shared/display_icons.rs"]
+mod display_icons;
 mod dot;
 mod error;
 mod jobs;

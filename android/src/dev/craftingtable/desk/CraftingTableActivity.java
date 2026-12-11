@@ -62,15 +62,15 @@ public final class CraftingTableActivity extends NativeActivity {
     private boolean openingDrop;
     private boolean openingShare;
     private final ArrayDeque<Intent> pendingShares = new ArrayDeque<>();
-    private boolean previewHandlesBack;
-    private Runnable unregisterPreviewBack;
+    private boolean workspaceHandlesBack;
+    private Runnable unregisterWorkspaceBack;
 
     private static native void documentResult(long ticket, int[] descriptors, String[] names, String error);
     private static native void documentDragChanged(boolean active);
     private static native void documentDropStarted(long ticket);
     private static native void documentDropResult(long ticket, int[] descriptors, String[] names, String error);
     private static native void sharedDocumentsResult(int[] descriptors, String[] names, String error);
-    private static native void dismissPreviewFromBack();
+    private static native void workspaceBack();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -113,34 +113,34 @@ public final class CraftingTableActivity extends NativeActivity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
-        if (previewHandlesBack) {
-            dismissPreviewFromBack();
+        if (workspaceHandlesBack) {
+            workspaceBack();
         } else {
             super.onBackPressed();
         }
     }
 
-    public void setPreviewBackEnabled(boolean enabled) {
+    public void setWorkspaceBackEnabled(boolean enabled) {
         runOnUiThread(() -> {
-            if (previewHandlesBack == enabled) {
+            if (workspaceHandlesBack == enabled) {
                 return;
             }
-            previewHandlesBack = enabled;
+            workspaceHandlesBack = enabled;
             if (Build.VERSION.SDK_INT >= 33) {
                 if (enabled) {
-                    unregisterPreviewBack = registerPreviewBack();
-                } else if (unregisterPreviewBack != null) {
-                    unregisterPreviewBack.run();
-                    unregisterPreviewBack = null;
+                    unregisterWorkspaceBack = registerWorkspaceBack();
+                } else if (unregisterWorkspaceBack != null) {
+                    unregisterWorkspaceBack.run();
+                    unregisterWorkspaceBack = null;
                 }
             }
         });
     }
 
     @TargetApi(33)
-    private Runnable registerPreviewBack() {
+    private Runnable registerWorkspaceBack() {
         OnBackInvokedDispatcher dispatcher = getOnBackInvokedDispatcher();
-        OnBackInvokedCallback callback = CraftingTableActivity::dismissPreviewFromBack;
+        OnBackInvokedCallback callback = CraftingTableActivity::workspaceBack;
         dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
         return () -> dispatcher.unregisterOnBackInvokedCallback(callback);
     }

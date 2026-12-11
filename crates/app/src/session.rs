@@ -8,10 +8,10 @@ use crate::media::{self, Gallery, ThumbnailTarget};
 use crate::model_providers::{self, PROVIDERS, Route};
 use crate::replies::Replies;
 use crate::view::{
-    device_options, effort_name, model_name, model_provider_visible, model_providers_in_order,
-    page_name, provider_name, render, render_device_capabilities, render_external_sources,
-    render_history, render_materials, render_model_connection, render_search, render_timeline,
-    rows, safe_source_url,
+    chat_devices, device_options, effort_name, model_name, model_provider_visible,
+    model_providers_in_order, page_name, provider_icon, provider_name, render,
+    render_device_capabilities, render_external_sources, render_history, render_materials,
+    render_model_connection, render_search, render_timeline, rows, safe_source_url,
 };
 use crate::worker::{
     AttachmentInput, Command, Draft, DraftAttachment, Event, ExternalSourceChange,
@@ -266,6 +266,19 @@ enum ImportTarget {
 
 pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
+    let icon_choices = |choices: &[(&str, &str)]| {
+        rows(
+            choices
+                .iter()
+                .map(|(id, label)| crate::IconChoice {
+                    id: (*id).into(),
+                    label: (*label).into(),
+                })
+                .collect(),
+        )
+    };
+    ui.set_device_icon_choices(icon_choices(crate::display_icons::DEVICES));
+    ui.set_connection_icon_choices(icon_choices(crate::display_icons::CONNECTIONS));
     let started = Instant::now();
     ui.on_gesture_clock_ms(move || started.elapsed().as_secs_f32() * 1000.0);
     let qa = platform.is_qa();
@@ -291,19 +304,13 @@ pub(crate) fn run(platform: Arc<dyn Platform>) -> Result<(), slint::PlatformErro
         ui.set_platform_font_family(cjk.into());
         ui.set_use_window_insets(true);
         ui.global::<crate::Theme>().set_mobile(true);
-        let preview_platform = Arc::clone(&platform);
+        let back_platform = Arc::clone(&platform);
         let weak = ui.as_weak();
-        let dismiss: crate::PreviewBackHandler = Arc::new(move || {
-            let _ = weak.upgrade_in_event_loop(|ui| {
-                if ui.get_activity_open() {
-                    ui.set_activity_open(false);
-                } else {
-                    ui.set_preview_open(false);
-                }
-            });
+        let back: crate::BackHandler = Arc::new(move || {
+            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_mobile_back());
         });
-        ui.on_preview_visibility_changed(move |open| {
-            preview_platform.set_preview_back_handler(open.then(|| Arc::clone(&dismiss)));
+        ui.on_back_availability_changed(move |available| {
+            back_platform.set_back_handler(available.then(|| Arc::clone(&back)));
         });
     }
     let (send, commands) = mpsc::sync_channel(1);
@@ -1106,6 +1113,16 @@ impl Session {
                     client: arg == 1,
                     id: id.to_owned(),
                     name: name.to_owned(),
+                }
+            }
+            Action::SaveDisplayIcon => {
+                if !self.state.supports("display_icons") {
+                    return;
+                }
+                Command::SaveDisplayIcon {
+                    provider: arg == 1,
+                    id: id.to_owned(),
+                    icon: ui.get_icon_selection().into(),
                 }
             }
             Action::OpenDeviceCapabilities => {
@@ -2265,7 +2282,7 @@ impl Session {
             })
             .map(|device| device.id.clone())
             .collect();
-        ui.set_target_labels(device_options(&self.state, &self.targets));
+        ui.set_target_devices(chat_devices(&self.state, &self.targets));
         self.render_request_models(ui);
         let keep = preserve.and_then(|target| self.targets.iter().position(|id| id == target));
         ui.set_target_choice(
@@ -2485,6 +2502,42 @@ impl Session {
         let override_model = ui.get_override_model();
         let (connection, model) = self.request_connection(ui);
         let model_label = self.configured_model_label(connection, &model);
+        ui.set_request_connection(if connection.is_empty() {
+            "尚未选择".into()
+        } else {
+            provider_name(connection).into()
+        });
+        ui.set_request_connection_icon(provider_icon(&self.state, connection).into());
+        ui.set_request_connection_short(
+            match connection {
+                "" => "连接",
+                "deepseek" => "DeepSeek",
+                "minimax" => "MiniMax",
+                "qwen" => "千问",
+                "glm" => "智谱",
+                "codex" => "Codex",
+                "anthropic" => "Anthropic",
+                "custom" => "API",
+                other => provider_name(other),
+            }
+            .into(),
+        );
+        let short_model = match model_label {
+            "V4.1 Flash" => "Flash",
+            "使用套餐默认模型" if model.is_empty() => "自动",
+            label => ["gpt-", "claude-", "minimax-", "gemini-", "deepseek-"]
+                .iter()
+                .find_map(|prefix| {
+                    let (start, rest) = label.split_at_checked(prefix.len())?;
+                    start.eq_ignore_ascii_case(prefix).then_some(rest)
+                })
+                .unwrap_or(label),
+        };
+        ui.set_request_model_short(if connection.is_empty() {
+            "模型".into()
+        } else {
+            short_model.into()
+        });
         let usable =
             self.provider_ready(connection) && (!model.is_empty() || connection == "codex");
         ui.set_request_default_available(
@@ -2526,9 +2579,15 @@ impl Session {
                 Some(ModelGroup {
                     id: provider.into(),
                     label: provider_name(provider).into(),
+                    icon: provider_icon(&self.state, provider).into(),
+                    choice: combo_index(
+                        PROVIDERS
+                            .iter()
+                            .position(|definition| definition.id == provider),
+                    ),
                     active: connection == provider,
                     can_fetch,
-                    selected: if overridden {
+                    selected: if overridden || chosen.is_empty() && connection == provider {
                         choices.iter().position(|id| id == current).unwrap_or(0) as i32
                     } else {
                         -1
@@ -2571,6 +2630,14 @@ impl Session {
                     .collect(),
             )
         });
+        ui.set_request_effort_short(
+            match current.as_str() {
+                "" => stored.map_or("随设置", |value| effort_name(value)),
+                "auto" => "自动",
+                value => effort_name(value),
+            }
+            .into(),
+        );
         ui.set_request_effort_choice(match current.as_str() {
             "auto" => 1,
             value => efforts
@@ -2590,6 +2657,13 @@ impl Session {
             ""
         };
         ui.set_request_model_status(status.into());
+        ui.set_request_active_model_group(
+            groups
+                .iter()
+                .find(|group| group.active)
+                .cloned()
+                .unwrap_or_default(),
+        );
         ui.set_request_model_groups(rows(groups));
     }
 

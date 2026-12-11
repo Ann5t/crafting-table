@@ -141,12 +141,12 @@ fn mobile_swipes_open_and_close_navigation_without_stealing_vertical_scroll() {
     assert!(!ui.get_nav_open());
     assert_eq!(ui.get_navigation_reveal(), 0.);
 
-    press(38., 160.);
-    move_to(76., 165.);
+    press(154., 160.);
+    move_to(192., 165.);
     assert_eq!(ui.get_navigation_reveal(), 38.);
-    move_to(197., 166.);
-    assert_eq!(ui.get_navigation_reveal(), 159.);
-    release(197., 166.);
+    move_to(298., 166.);
+    assert_eq!(ui.get_navigation_reveal(), 144.);
+    release(298., 166.);
     assert!(ui.get_nav_open());
     assert_eq!(ui.get_navigation_reveal(), 360.);
 
@@ -158,11 +158,53 @@ fn mobile_swipes_open_and_close_navigation_without_stealing_vertical_scroll() {
     assert!(!ui.get_nav_open());
     assert_eq!(ui.get_navigation_reveal(), 0.);
 
+    press(274., 160.);
+    move_to(306., 161.);
+    assert_eq!(ui.get_navigation_reveal(), 32.);
+    move_to(340., 163.);
+    release(340., 163.);
+    assert!(ui.get_nav_open());
+    ui.set_nav_open(false);
+
     ui.set_settings_open(true);
     press(38., 160.);
     move_to(197., 166.);
     release(197., 166.);
     assert!(!ui.get_nav_open());
+}
+
+#[test]
+fn mobile_system_back_closes_chat_layers_before_showing_navigation() {
+    use crafting_table_app::ChatOption;
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    window.set_size(PhysicalSize::new(360, 650));
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_draft("仍在编辑的草稿".into());
+    ui.show().unwrap();
+    ui.set_pane(Pane::Versions);
+    ui.set_preview_open(true);
+    assert!(ui.get_mobile_back_available());
+
+    ui.invoke_mobile_back();
+    assert!(!ui.get_preview_open());
+    assert_eq!(ui.get_pane(), Pane::Versions);
+    ui.invoke_mobile_back();
+    assert_eq!(ui.get_pane(), Pane::Materials);
+    ui.invoke_mobile_back();
+    assert_eq!(ui.get_pane(), Pane::Conversation);
+
+    ui.set_chat_option(ChatOption::Effort);
+    ui.invoke_mobile_back();
+    assert_eq!(ui.get_chat_option(), ChatOption::Closed);
+    assert!(!ui.get_nav_open());
+    ui.invoke_mobile_back();
+    assert!(ui.get_nav_open());
+    assert_eq!(ui.get_draft(), "仍在编辑的草稿");
+    assert!(!ui.get_mobile_back_available());
 }
 
 #[test]
@@ -227,7 +269,7 @@ fn quick_horizontal_swipe_scrolls_attachment_cards_before_the_vertical_view_take
     let initial_y = ui.get_conversation_offset();
     let button = PointerEventButton::Left;
     ui.window().dispatch_event(WindowEvent::PointerPressed {
-        position: LogicalPosition::new(309., rail_y),
+        position: LogicalPosition::new(245., rail_y),
         button,
     });
     clock.set(Duration::from_millis(39));
@@ -245,6 +287,25 @@ fn quick_horizontal_swipe_scrolls_attachment_cards_before_the_vertical_view_take
         position: LogicalPosition::new(86., rail_y + 7.),
         button,
     });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(125., rail_y),
+        button,
+    });
+    clock.set(Duration::from_millis(91));
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(280., rail_y + 4.),
+    });
+    render();
+    assert_eq!(
+        ui.get_navigation_reveal(),
+        0.,
+        "a right swipe on the attachment row belongs to the cards"
+    );
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: LogicalPosition::new(280., rail_y + 4.),
+        button,
+    });
+    assert!(!ui.get_nav_open());
     ui.window().dispatch_event(WindowEvent::PointerPressed {
         position: LogicalPosition::new(190., rail_y),
         button,
@@ -340,9 +401,14 @@ fn long_mobile_chat_keeps_scrolling_during_reply_layout_updates() {
     assert!(ui.get_conversation_offset() > moving_up);
     release(220., 410.);
 
+    let prior = ui.get_conversation_offset();
     press(185., 440.);
     move_to(210., 220.);
-    assert!(ui.get_conversation_offset() < moving_up);
+    assert!(
+        ui.get_conversation_offset() < moving_up,
+        "chat offset is {} after a 220px upward drag from {prior}, versus {moving_up} during the previous drag",
+        ui.get_conversation_offset()
+    );
     release(210., 220.);
     assert!(!ui.get_follow_latest());
     assert!(!ui.get_nav_open());
@@ -364,6 +430,7 @@ fn device_capability_settings_open_and_toggle_on_a_narrow_window() {
             status: "在线".into(),
             online: true,
             registered: true,
+            ..Default::default()
         }]))
         .into(),
     );
@@ -855,11 +922,6 @@ fn check_reference_view(mobile: bool) {
         ]))
         .into(),
     );
-    let visibility = Rc::new(RefCell::new(Vec::new()));
-    ui.on_preview_visibility_changed({
-        let visibility = visibility.clone();
-        move |open| visibility.borrow_mut().push(open)
-    });
     ui.on_action({
         let weak = ui.as_weak();
         move |action, id, index| {
@@ -911,7 +973,11 @@ fn check_reference_view(mobile: bool) {
     assert_eq!(ui.get_selected_thread(), "measurement");
     assert_eq!(ui.get_reference_covers_chat(), mobile);
     assert_eq!(ui.get_showing_composer(), !mobile);
-    click(if mobile { 32. } else { width as f32 - 25. }, 28.);
+    if mobile {
+        ui.invoke_mobile_back();
+    } else {
+        click(width as f32 - 25., 28.);
+    }
     draw();
     assert!(
         !ui.get_preview_open(),
@@ -922,9 +988,7 @@ fn check_reference_view(mobile: bool) {
     assert_eq!(ui.get_conversation_offset(), offset);
     assert!(!ui.get_follow_latest());
     assert!(ui.get_showing_composer());
-    if mobile {
-        assert_eq!(visibility.take(), [true, false]);
-    } else {
+    if !mobile {
         click(citation_x, citation_y as f32);
         draw();
         assert!(ui.get_preview_open());
@@ -1406,52 +1470,81 @@ fn mobile_conversation_hold_releases_to_the_menu_or_moves_to_the_drop_destinatio
 }
 
 #[test]
-fn mobile_chat_options_leave_the_draft_intact() {
+fn mobile_chat_options_and_a_growing_editor_keep_the_draft() {
+    use crafting_table_app::{ChatOption, DeviceChoice, ModelGroup, Theme};
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(TestPlatform(window.clone(), Rc::default()))).unwrap();
     let ui = MainWindow::new().unwrap();
     window.set_size(PhysicalSize::new(360, 500));
     ui.set_use_window_insets(true);
+    ui.global::<Theme>().set_mobile(true);
     ui.set_connected(true);
     ui.set_settings_open(false);
     ui.set_attachments_available(true);
+    ui.set_request_default_available(true);
     ui.set_request_default_model("验收模型".into());
+    let group = ModelGroup {
+        id: "deepseek".into(),
+        label: "DeepSeek".into(),
+        icon: "wave".into(),
+        choice: 1,
+        active: true,
+        selected: 0,
+        models: Rc::new(VecModel::from(
+            (1..=12)
+                .map(|index| format!("验收模型 {index:02}").into())
+                .collect::<Vec<_>>(),
+        ))
+        .into(),
+        ..Default::default()
+    };
+    ui.set_request_model_groups(Rc::new(VecModel::from(vec![group.clone()])).into());
+    ui.set_request_active_model_group(group);
     ui.set_request_effort_labels(
+        Rc::new(VecModel::from(vec!["跟随设置".into(), "高".into()])).into(),
+    );
+    ui.set_target_devices(
         Rc::new(VecModel::from(vec![
-            SharedString::from("跟随设置"),
-            SharedString::from("高"),
+            DeviceChoice {
+                label: "自动".into(),
+                short: "自动".into(),
+                icon: "auto".into(),
+            },
+            DeviceChoice {
+                label: "Windows".into(),
+                short: "Windows".into(),
+                icon: "windows".into(),
+            },
         ]))
         .into(),
     );
-    ui.set_draft("这条草稿会留在输入框。".into());
+    let short = "草稿留在这里";
+    ui.set_draft(short.into());
     ui.show().unwrap();
 
     let calls = Rc::new(RefCell::new(Vec::new()));
     ui.on_action({
         let calls = calls.clone();
-        move |action, _, index| {
-            if matches!(
-                action,
-                Action::LoadRequestModels | Action::ChooseRequestEffort | Action::Submit
-            ) {
-                calls.borrow_mut().push((action, index));
+        move |action, id, index| {
+            if action != Action::LoadRequestModels {
+                calls.borrow_mut().push((action, id.to_string(), index));
             }
         }
     });
-    let draw = || {
-        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 500];
+    let draw = |height: usize| {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * height];
         ui.window().request_redraw();
+        slint::platform::update_timers_and_animations();
         window.draw_if_needed(|renderer| {
             renderer.render(&mut pixels, 360);
         });
-        let send_ink = (412..492)
-            .filter(|y| {
-                pixels[y * 360 + 294..y * 360 + 345]
-                    .iter()
-                    .any(|pixel| (pixel.r, pixel.g, pixel.b) == (0x2e, 0x51, 0x41))
+        let composer_top = (60..height)
+            .find(|y| {
+                let p = pixels[y * 360 + 24];
+                (p.r, p.g, p.b) == (255, 254, 250)
             })
-            .count();
-        (send_ink, pixels[330 * 360 + 20])
+            .expect("editor surface is visible");
+        (composer_top, pixels)
     };
     let click = |x, y| {
         let position = LogicalPosition::new(x, y);
@@ -1461,69 +1554,110 @@ fn mobile_chat_options_leave_the_draft_intact() {
         ui.window()
             .dispatch_event(WindowEvent::PointerReleased { position, button });
     };
-    let (short_button, canvas) = draw();
-    let long_draft = "适合放入很多行的验收草稿。".repeat(14);
-    ui.set_draft(long_draft.into());
-    let (long_button, above_composer) = draw();
-    assert!((30..=34).contains(&short_button), "send is a small circle");
+    let (compact_top, compact) = draw(500);
+    click(323., 423.);
     assert_eq!(
-        short_button, long_button,
-        "wrapping cannot grow the send button"
+        draw(500).0,
+        compact_top,
+        "focus alone keeps the short editor compact"
     );
+
+    let long = "第一行草稿
+第二行草稿
+"
+    .repeat(10);
+    ui.set_draft(long.as_str().into());
+    let (grown_top, grown) = draw(500);
+    assert!(grown_top < compact_top, "several lines grow the editor");
     assert_eq!(
-        canvas, above_composer,
-        "the wrapped draft has a capped height"
+        compact[469 * 360 + 321],
+        grown[469 * 360 + 321],
+        "typing does not move the send control"
     );
-    let pasted = format!("reference-{}", "A1b2".repeat(68));
-    ui.set_draft(pasted.as_str().into());
-    let (pasted_button, above_paste) = draw();
+    click(323., 423.);
+    assert!(
+        draw(500).0 < grown_top,
+        "a wrapped draft exposes the expand control"
+    );
+    click(323., 423.);
     assert_eq!(
-        short_button, pasted_button,
-        "send stays inside the phone viewport"
+        draw(500).0,
+        grown_top,
+        "collapse restores the auto-growing height"
     );
+    assert_eq!(ui.get_draft(), long);
+
+    ui.set_draft(short.into());
+    for (y, option) in [
+        (227., ChatOption::Device),
+        (278., ChatOption::Connection),
+        (329., ChatOption::Model),
+        (380., ChatOption::Effort),
+    ] {
+        draw(500);
+        click(321., y);
+        assert_eq!(ui.get_chat_option(), option);
+        assert_eq!(ui.get_draft(), short);
+    }
+    draw(500);
+    click(142., 368.);
     assert_eq!(
-        canvas, above_paste,
-        "the pasted text scrolls within the composer"
+        calls.take(),
+        [(Action::ChooseRequestEffort, "".to_owned(), 1)]
     );
-    assert_eq!(ui.get_draft(), pasted);
-    ui.set_draft("这条草稿会留在输入框。".into());
-    draw();
+    assert_eq!(ui.get_chat_option(), ChatOption::Closed);
+    assert_eq!(ui.get_draft(), short);
 
-    click(92., 468.);
-    slint::platform::update_timers_and_animations();
-    assert_eq!(calls.take(), [(Action::LoadRequestModels, 0)]);
-    draw();
-
-    click(112., 464.);
-    assert_eq!(calls.take(), [(Action::ChooseRequestEffort, 1)]);
-    assert_eq!(ui.get_draft(), "这条草稿会留在输入框。");
-
-    click(180., 100.);
-    draw();
-    click(320., 468.);
-    assert_eq!(calls.take(), [(Action::Submit, 0)]);
-    assert_eq!(ui.get_draft(), "这条草稿会留在输入框。");
-
-    click(274., 468.);
-    let (expanded_button, expanded_area) = draw();
-    assert_eq!(expanded_button, short_button);
-    assert_ne!(expanded_area, canvas, "expand opens a larger editor");
+    click(150., 415.);
+    click(321., 329.);
+    assert_eq!(ui.get_chat_option(), ChatOption::Model);
+    let (_, before_swipe) = draw(500);
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position: LogicalPosition::new(245., 348.),
+        button,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(80., 350.),
+    });
+    let (_, after_swipe) = draw(500);
+    assert_ne!(
+        &before_swipe[340 * 360..366 * 360],
+        &after_swipe[340 * 360..366 * 360],
+        "a fast horizontal swipe scrolls the options without closing the panel",
+    );
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: LogicalPosition::new(78., 350.),
+        button,
+    });
+    draw(500);
+    assert_eq!(ui.get_chat_option(), ChatOption::Model);
+    assert!(!ui.get_nav_open());
+    click(171., 349.);
+    let selected = calls.take();
+    assert!(
+        matches!(selected.as_slice(), [(Action::ChooseRequestModel, id, index)]
+        if id == "deepseek" && *index >= 2),
+        "{selected:?}"
+    );
     ui.window()
         .dispatch_event(WindowEvent::KeyPressed { text: "字".into() });
     assert!(
         ui.get_draft().contains('字'),
-        "the expanded field accepts text"
+        "choosing a model leaves the editor focused"
     );
-    assert_eq!(
-        draw().1,
-        expanded_area,
-        "editing keeps the expanded area stable"
-    );
-    let edited_draft = ui.get_draft();
 
-    click(274., 468.);
-    assert_eq!(draw().1, canvas, "collapse restores the shorter editor");
-    assert_eq!(ui.get_draft(), edited_draft);
+    ui.set_turns(
+        Rc::new(VecModel::from(vec![TimelineItem {
+            id: "running".into(),
+            stop_reply: true,
+            ..Default::default()
+        }]))
+        .into(),
+    );
+    draw(500);
+    click(269., 469.);
+    assert_eq!(calls.take(), [(Action::StopReply, "running".to_owned(), 0)]);
 
     window.set_size(PhysicalSize::new(360, 310));
     ui.set_draft_attachments(
@@ -1538,13 +1672,9 @@ fn mobile_chat_options_leave_the_draft_intact() {
         ))
         .into(),
     );
-    draw();
-    click(320., 278.);
-    assert_eq!(
-        calls.take(),
-        [(Action::Submit, 0)],
-        "the send button remains visible under ten files in split-screen"
-    );
+    draw(310);
+    click(321., 279.);
+    assert_eq!(calls.take(), [(Action::Submit, "".to_owned(), 0)]);
 }
 
 #[test]

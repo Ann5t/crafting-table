@@ -84,6 +84,10 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
                 .layer(DefaultBodyLimit::max(1024)),
         )
         .route(
+            "/api/display-icons/{kind}/{id}",
+            post(set_display_icon).layer(DefaultBodyLimit::max(SMALL_JSON)),
+        )
+        .route(
             "/api/devices/{kind}/{id}/name",
             post(rename_device).layer(DefaultBodyLimit::max(SMALL_JSON)),
         )
@@ -388,6 +392,18 @@ async fn get_state(
         })
         .await
         .map(Json)
+}
+
+async fn set_display_icon(
+    State(app): State<App>,
+    Path((kind, id)): Path<(String, String)>,
+    input: JsonInput,
+) -> Result<StatusCode> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| crate::devices::set_icon(db, &kind, &id, &body))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn rename_device(
