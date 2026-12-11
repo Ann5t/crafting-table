@@ -30,6 +30,67 @@ fn record_id() -> String {
 }
 
 #[test]
+fn html_materials_are_readable_from_the_index_or_saved_original() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let (_folder, store, mut db) = fixture();
+    let worker = device(&store, "worker");
+    let project = record_id();
+    library::create_project(&mut db, &json!({"id":project,"name":"扫描资料"})).unwrap();
+    let material = record_id();
+    let html = "<!doctype html><meta charset=gb18030><title>网页标题</title>
+        <script>invisible_script</script><style>invisible_style</style>
+        <h2>第五章</h2><p>习题 7 计算 19 &amp; 23。</p>";
+    let (bytes, _, invalid) = encoding_rs::GB18030.encode(html);
+    assert!(!invalid);
+    library::material_action(
+        &store,
+        &mut db,
+        &project,
+        &json!({"action":"upload","id":material,"name":"习题.HTML","data":STANDARD.encode(&bytes)}),
+    )
+    .unwrap();
+    let job = record_id();
+    jobs::submit(
+        &store,
+        &mut db,
+        json!({"id":job,"kind":"chat","project":project,"target":"worker","prompt":"查找习题"}),
+    )
+    .unwrap();
+    let lease = jobs::claim(&store, &mut db, &worker, &json!({"caps":["minimax"]})).unwrap();
+    let listed = library::tool(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"id":job,"lease":lease["lease"],"tool":"find_materials","arguments":{"query":"第五章"}}),
+    )
+    .unwrap();
+    assert_eq!(listed["files"][0]["id"], material);
+
+    // Simulate a saved HTML material from before HTML text extraction was supported.
+    db.execute("UPDATE materials SET extracted='' WHERE id=?1", [&material])
+        .unwrap();
+    db.execute(
+        "UPDATE material_versions SET extracted='' WHERE material=?1",
+        [&material],
+    )
+    .unwrap();
+    let result = library::tool(
+        &store,
+        &mut db,
+        &worker,
+        &json!({"id":job,"lease":lease["lease"],"tool":"read_material",
+               "arguments":{"id":material,"query":"习题 7"}}),
+    )
+    .unwrap();
+    let text = result["text"].as_str().unwrap();
+    assert!(text.contains("第五章") && text.contains("习题 7 计算 19 & 23。"));
+    assert!(!text.contains("invisible_"));
+    assert_eq!(result["sha"], digest(&bytes));
+    assert_eq!(result["revision"], 1);
+}
+
+#[test]
 fn deleting_a_project_checks_archived_conversations_and_the_material_trash() {
     use crate::project_history::associate;
     use base64::{Engine, engine::general_purpose::STANDARD};

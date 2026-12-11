@@ -43,6 +43,45 @@ def command(*args, capture=False, check=True):
     return subprocess.run(args, check=check, capture_output=capture, text=True)
 
 
+def missing_runtime_packages(roles):
+    missing = []
+    if not all(shutil.which(program) for program in ("pdfinfo", "pdftoppm", "pdftotext")):
+        missing.append("poppler-utils")
+    if "worker" in roles and not shutil.which("bwrap"):
+        missing.append("bubblewrap")
+    if "center" not in roles:
+        return missing
+    try:
+        report = command("tesseract", "--list-langs", capture=True, check=False)
+    except OSError:
+        missing.append("tesseract-ocr")
+        languages = []
+    else:
+        languages = report.stdout.splitlines() if report.returncode == 0 else []
+    missing.extend(package for lang, package in (("eng", "tesseract-ocr-eng"), ("chi_sim", "tesseract-ocr-chi-sim"))
+                   if lang not in languages)
+    return missing
+
+
+def prepare_runtime(roles):
+    missing = missing_runtime_packages(roles)
+    if not missing:
+        return
+    if shutil.which("apt-get"):
+        print(f"正在安装工作台所需的系统组件：{' '.join(missing)}。", flush=True)
+        try:
+            command("apt-get", "update")
+            command("env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install",
+                    "-y", "--no-install-recommends", *missing)
+        except (OSError, subprocess.CalledProcessError):
+            print("未能通过 apt 准备系统组件。工作台安装会继续。", file=sys.stderr)
+        else:
+            missing = missing_runtime_packages(roles)
+    if missing:
+        print(f"工作台系统组件尚未就绪。请补装 {' '.join(missing)}。",
+              file=sys.stderr)
+
+
 def service(action, *options):
     command("systemctl", action, *options)
 
@@ -336,6 +375,7 @@ class Installation:
             for file in (BUNDLE / f"{PREFIX}{role}", BUNDLE / name):
                 if not file.is_file():
                     raise RuntimeError(f"安装包缺少 {file.name}")
+        prepare_runtime(self.units)
         with_worker = "worker" in self.units
         https_changed = self.prepare_https() if self.args.public_address else None
         changed = {}

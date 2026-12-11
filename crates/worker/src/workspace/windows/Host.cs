@@ -22,6 +22,11 @@ namespace CraftingTable.WindowsTools
             }
             Console.InputEncoding = new UTF8Encoding(false);
             Console.OutputEncoding = new UTF8Encoding(false);
+            if (args.Length == 2 && args[0] == "--persistent-terminal")
+            {
+                Terminal.Serve(args[1]);
+                return;
+            }
             if (args.Length == 1 && args[0] == "--isolated-host")
             {
                 // The desktop must be assigned before this thread owns any native windows or hooks.

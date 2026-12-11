@@ -427,6 +427,7 @@ pub(crate) fn state(store: &Store, db: &mut Connection) -> Result<Sections> {
                 "attachment_text_preview",
                 "file_messages",
                 "workspace_activity",
+                "subagents",
                 MODEL_EFFORT,
                 "live_replies",
                 "structured_references",
@@ -1538,13 +1539,14 @@ pub(crate) fn claim(
     let mut response = json!({"id":job.id,"lease":lease,"kind":job.kind,"prompt":prompt,"provider":job.provider,
         "model":model,"context":context,"project":job.project,"manage_files":job.manage_files,"filename":job.filename,
         "credential_source":source});
+    if job.kind == "chat" {
+        response["conversation"] = json!(job.conversation);
+        response["subagents"] = Value::Bool(true);
+    }
     if !workspace_id.is_empty() {
         response["workspace_id"] = json!(workspace_id);
         if job.kind == "chat" && body["workspace_activity"] == true {
             response["workspace_activity"] = Value::Bool(true);
-        }
-        if workspace_id == workspaces::CONVERSATION_DIRECTORY {
-            response["conversation"] = json!(job.conversation);
         }
     }
     if parallel {

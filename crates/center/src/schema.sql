@@ -30,6 +30,15 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS pending ON jobs(target,status,created);
 CREATE INDEX IF NOT EXISTS history ON jobs(conversation,created);
 CREATE INDEX IF NOT EXISTS project_history_lookup ON jobs(project,created DESC,id DESC) WHERE status='done';
+CREATE TABLE IF NOT EXISTS chat_subagents (
+    id TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    lease_hash BLOB NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL,
+    result TEXT NOT NULL DEFAULT '', created REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chat_subagents_job ON chat_subagents(job,created DESC);
+CREATE TRIGGER IF NOT EXISTS chat_subagents_job_deleted AFTER DELETE ON jobs BEGIN
+    DELETE FROM chat_subagents WHERE job=old.id;
+END;
 CREATE TABLE IF NOT EXISTS job_image_previews (
     job TEXT PRIMARY KEY, preview_sha TEXT NOT NULL, original_sha TEXT NOT NULL, original_bytes INTEGER NOT NULL
 );

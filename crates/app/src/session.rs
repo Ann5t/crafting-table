@@ -1065,8 +1065,15 @@ impl Session {
             Action::SignOut => Command::SignOut(self.last_url.clone()),
             Action::Refresh => Command::Refresh(None, None),
             Action::OpenActivity => {
-                if !self.conversation.is_empty() && self.state.supports("workspace_activity") {
-                    self.activity.open(ui);
+                let agents = arg == 1 || !self.state.supports("workspace_activity");
+                if !self.conversation.is_empty()
+                    && self.state.supports(if agents {
+                        "subagents"
+                    } else {
+                        "workspace_activity"
+                    })
+                {
+                    self.activity.open(ui, agents);
                 }
                 return;
             }
@@ -1077,6 +1084,7 @@ impl Session {
                 return;
             }
             Action::StopReply => Command::StopReply(id.to_owned()),
+            Action::StopSubagent => Command::StopSubagent(id.to_owned()),
             Action::EnableLocalExecutor => {
                 #[cfg(windows)]
                 if self.state.supports(crate::local_executor::CAPABILITY) {

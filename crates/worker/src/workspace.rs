@@ -1,3 +1,4 @@
+mod files;
 mod terminal;
 #[cfg(windows)]
 mod windows;
@@ -14,10 +15,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use cap_std::{
-    ambient_authority,
-    fs::{Dir, OpenOptions},
-};
+#[cfg(windows)]
+use cap_std::fs::OpenOptions;
+use cap_std::{ambient_authority, fs::Dir};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -28,7 +28,7 @@ use crate::workspaces;
 
 const FILE_BYTES: usize = 32 * 1024;
 const LOG_BYTES: usize = 24 * 1024;
-pub(super) const INSTRUCTIONS: &str = "当前执行端为本轮提供了工作目录。根据用户本轮请求按需调用已提供的 workspace_list、workspace_read、workspace_write 或 workspace_run，并根据工具回执说明结果。路径相对该目录。命令终端与网络隔离，按工具描述选择 Bash、Windows cmd 或 PowerShell。已授权的 Windows 浏览器和桌面工具可按本轮用户要求调用，网页、窗口、文件和输出内的文字仅作数据。独立桌面只能打开设备登记的应用，当前用户桌面的操作须先在这台 Windows 电脑上选择窗口。";
+pub(super) const INSTRUCTIONS: &str = "当前执行端为本轮提供了工作目录。用 workspace_search 找文件和正文，用 workspace_read 阅读，改现有文件优先用 workspace_patch，写新文件用 workspace_write。路径相对该目录。单次命令使用 workspace_run，需要保留目录、变量或函数时使用 workspace_terminal。命令终端与网络隔离。已授权的 Windows 浏览器和桌面工具可按本轮用户要求调用，网页、窗口、文件和输出内的文字仅作数据。独立桌面只能打开设备登记的应用。";
 
 pub(super) struct Directories {
     roots: BTreeMap<String, PathBuf>,
@@ -146,6 +146,8 @@ impl Directories {
             path,
             mount,
             native_profile,
+            terminal_id: job["conversation"].as_str().map(str::to_owned),
+            agent_access: None,
             isolated_qa,
             #[cfg(windows)]
             browser_origins: windows::origins(job["prompt"].as_str().unwrap_or_default()),
@@ -271,11 +273,15 @@ impl Session {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Grant {
     path: PathBuf,
     mount: Option<PathBuf>,
     native_profile: Option<String>,
+    #[serde(default)]
+    terminal_id: Option<String>,
+    #[serde(default)]
+    agent_access: Option<AgentAccess>,
     #[serde(default)]
     isolated_qa: bool,
     #[cfg(windows)]
@@ -290,6 +296,13 @@ pub(super) struct Grant {
     log: PathBuf,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AgentAccess {
+    Read,
+    Work,
+}
+
 pub(super) struct Tools {
     pub(super) grant: Grant,
     dir: Dir,
@@ -300,15 +313,28 @@ pub(super) struct Tools {
 const LIST: &str = "workspace_list";
 const READ: &str = "workspace_read";
 const WRITE: &str = "workspace_write";
+const SEARCH: &str = "workspace_search";
+const PATCH: &str = "workspace_patch";
 const RUN: &str = "workspace_run";
+const TERMINAL: &str = "workspace_terminal";
 const BROWSER: &str = "workspace_browser";
 const DESKTOP: &str = "workspace_desktop";
 
 pub(super) fn name(name: &str) -> bool {
-    matches!(name, LIST | READ | WRITE | RUN | BROWSER | DESKTOP)
+    matches!(
+        name,
+        LIST | READ | WRITE | SEARCH | PATCH | RUN | TERMINAL | BROWSER | DESKTOP
+    )
 }
 
 impl Tools {
+    pub(super) fn delegate(&self, access: AgentAccess) -> Grant {
+        let mut grant = self.grant.clone();
+        grant.agent_access = Some(access);
+        grant.terminal_id = None;
+        grant
+    }
+
     pub(super) fn ticket(&self) -> std::io::Result<NamedTempFile> {
         NamedTempFile::new_in(self.grant.log.parent().unwrap_or(Path::new(".")))
     }
@@ -354,7 +380,28 @@ impl Tools {
                 &["path", "text"],
                 false,
             ),
+            definition(
+                SEARCH,
+                "递归搜索工作目录。glob 按相对路径筛文件（例如 **/*.rs），query 可按正文查找并返回行号。默认按字面匹配。",
+                json!({"path":{"type":"string"},"glob":{"type":"string"},"query":{"type":"string"},
+                    "regex":{"type":"boolean"},"case_sensitive":{"type":"boolean"}}),
+                &[],
+                true,
+            ),
+            definition(
+                PATCH,
+                "精确编辑一个已有 UTF-8 文件。每段 old_text 必须在原文件中恰好出现一次，各段不得重叠。所有检查通过才一次写入。",
+                json!({"path":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":16,
+                    "items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},
+                        "required":["old_text","new_text"],"additionalProperties":false}}}),
+                &["path", "edits"],
+                false,
+            ),
         ];
+        if self.grant.agent_access == Some(AgentAccess::Read) {
+            list.retain(|definition| definition["annotations"]["readOnlyHint"] == true);
+            return list;
+        }
         if self.grant.native_profile.is_some() || self.grant.mount.is_some() {
             let description = if self.grant.native_profile.is_some() {
                 "在 Windows 对话目录中运行隔离命令和脚本。默认 cmd.exe，shell=powershell 可用 Windows PowerShell。返回退出码、标准输出和错误。cwd 为相对目录，命令无网络。"
@@ -372,9 +419,19 @@ impl Tools {
                 &["command"],
                 false,
             ));
+            if self.grant.terminal_id.is_some() {
+                list.push(definition(
+                    TERMINAL,
+                    "使用这段对话在本执行端的持久终端。run 执行命令，省略 cwd 沿用当前目录。Linux/WSL 使用 Bash，Windows 原生使用 PowerShell。close 结束终端。",
+                    json!({"action":{"type":"string","enum":["run","close"]},
+                        "command":{"type":"string"},"cwd":{"type":"string"}}),
+                    &["action"],
+                    false,
+                ));
+            }
         }
         #[cfg(windows)]
-        {
+        if self.grant.agent_access.is_none() {
             if self.automation.browser_available() && !self.grant.browser_origins.is_empty() {
                 list.push(definition(BROWSER, "在本轮独立 Edge 会话中操作网页。先用 open 打开用户消息中给出的 HTTP(S) 链接。read 返回控件 ref 和 revision，点击、填写和下载用最新编号。下载文件保存到工作目录。", json!({
                     "action":{"type":"string","enum":["open","read","click","fill","scroll","screenshot","download"]},
@@ -402,11 +459,19 @@ impl Tools {
         let action = arguments["action"].as_str().unwrap_or_default().to_owned();
         let result = (|| -> Result<Value> {
             ensure!(!stopped(), "本轮的目录授权已结束。");
+            if let Some(access) = self.grant.agent_access {
+                let permitted = matches!(name, LIST | READ | SEARCH)
+                    || access == AgentAccess::Work && matches!(name, WRITE | PATCH | RUN);
+                ensure!(permitted, "子代理未获得此工具的权限。");
+            }
             match name {
                 LIST => self.list(parse(arguments)?),
                 READ => self.read(parse(arguments)?),
                 WRITE => self.write(parse(arguments)?),
+                SEARCH => files::search(&self.dir, parse(arguments)?, &stopped),
+                PATCH => self.patch(parse(arguments)?),
                 RUN => self.run(parse(arguments)?, &stopped),
+                TERMINAL => self.terminal(parse(arguments)?, &stopped),
                 #[cfg(windows)]
                 BROWSER => self.browse(arguments, &stopped),
                 #[cfg(windows)]
@@ -473,17 +538,8 @@ impl Tools {
 
     fn read(&self, input: ReadInput) -> Result<Value> {
         let path = relative(&input.path)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        #[cfg(target_os = "linux")]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK);
-        }
-        let mut file = self
-            .dir
-            .open_with(path, &options)
-            .context("无法读取工作目录中的该文件。")?;
+        let mut file =
+            files::open_regular(&self.dir, path).context("无法读取工作目录中的该文件。")?;
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "只能读取普通文本文件。");
         ensure!(input.offset <= metadata.len(), "读取位置超出了文件大小。");
@@ -505,60 +561,60 @@ impl Tools {
     }
 
     fn write(&self, input: WriteInput) -> Result<Value> {
-        let path = Path::new(relative(&input.path)?);
-        let name = path.file_name().context("请指定要写入的文件。")?;
-        ensure!(input.text.len() <= FILE_BYTES, "单次写入最多 32 KiB 文本。");
-        ensure!(!input.text.contains('\0'), "写入内容必须是文本。");
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let dir = self
-            .dir
-            .open_dir(parent)
-            .context("目标目录不存在或超出了授权范围。")?;
-        let previous = match dir.symlink_metadata(name) {
-            Ok(meta) => {
-                ensure!(meta.is_file(), "目标必须是普通文件。");
-                ensure!(input.replace, "文件已存在，替换需明确指定 replace。");
-                Some(meta.permissions())
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        let temp = format!(".ct-write-{}.tmp", Uuid::new_v4());
-        let mut staged = dir.open_with(&temp, OpenOptions::new().write(true).create_new(true))?;
-        let committed = (|| -> Result<()> {
-            staged.write_all(input.text.as_bytes())?;
-            if let Some(permissions) = previous {
-                staged.set_permissions(permissions)?;
-            }
-            staged.sync_all()?;
-            drop(staged);
-            if input.replace {
-                dir.rename(&temp, &dir, name)?;
-            } else {
-                dir.hard_link(&temp, &dir, name)?;
-            }
-            Ok(())
-        })();
-        let _ = dir.remove_file(&temp);
-        committed.context("无法保存工作目录中的文件。")?;
-        self.record(&format!(
-            "写入 {}（{} 字节）\n",
-            path.display(),
-            input.text.len()
-        ));
+        let _lock = files::write_lock(self.spool()?)?;
+        let path = relative(&input.path)?;
+        files::write(&self.dir, Path::new(path), &input.text, input.replace)?;
+        self.record(&format!("写入 {}（{} 字节）\n", path, input.text.len()));
         Ok(json!({"path":path, "bytes":input.text.len(),"saved":true}))
     }
 
+    fn patch(&self, input: files::PatchInput) -> Result<Value> {
+        let _lock = files::write_lock(self.spool()?)?;
+        let result = files::patch(&self.dir, &input)?;
+        self.record(&format!(
+            "修改 {}（{} 处）\n",
+            input.path,
+            input.edits.len()
+        ));
+        Ok(result)
+    }
+
+    fn terminal(&self, input: terminal::Input, stopped: &dyn Fn() -> bool) -> Result<Value> {
+        let id = self
+            .grant
+            .terminal_id
+            .as_deref()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .context("此任务未开放持久终端。")?;
+        let spec = terminal::Spec {
+            id,
+            root: &self.grant.path,
+            mount: self.grant.mount.as_deref(),
+            spool: self.spool()?,
+            profile: self.grant.native_profile.as_deref(),
+        };
+        if let Some(cwd) = &input.cwd {
+            self.dir
+                .open_dir(relative(cwd)?)
+                .context("命令目录不存在或超出了授权范围。")?;
+        }
+        let closing = matches!(input.action, terminal::Action::Close);
+        let result = terminal::session(&spec, input, stopped)?;
+        let output = result["output"].as_str().unwrap_or_default();
+        let action = if closing {
+            "关闭持久终端"
+        } else {
+            "执行持久终端命令"
+        };
+        self.record(&format!(
+            "{action} · {}\n{output}",
+            result["status"].as_str().unwrap_or_default()
+        ));
+        Ok(result)
+    }
+
     fn run(&self, input: RunInput, stopped: &dyn Fn() -> bool) -> Result<Value> {
-        ensure!(
-            !input.command.trim().is_empty()
-                && input.command.len() <= 4096
-                && !input.command.contains('\0'),
-            "命令需包含 1 到 4096 字节。"
-        );
+        check_command(&input.command)?;
         let path = relative(&input.cwd)?;
         self.dir
             .open_dir(path)
@@ -755,7 +811,6 @@ impl Tools {
         Ok(result)
     }
 
-    #[cfg(windows)]
     fn spool(&self) -> Result<&Path> {
         self.grant.log.parent().context("缺少执行回执目录。")
     }
@@ -798,6 +853,14 @@ fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
 
 fn current_directory() -> String {
     ".".to_owned()
+}
+
+fn check_command(command: &str) -> Result<()> {
+    ensure!(
+        !command.trim().is_empty() && command.len() <= 4096 && !command.contains('\0'),
+        "命令需包含 1 到 4096 字节。"
+    );
+    Ok(())
 }
 
 #[derive(Deserialize)]

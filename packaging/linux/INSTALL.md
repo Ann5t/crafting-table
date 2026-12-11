@@ -2,7 +2,7 @@
 
 `crafting-table-<版本>-<目标>.tar.gz` 包含 `crafting-table-center` 和 `crafting-table-worker`、systemd 服务，以及备份和安装工具。服务使用 `crafting-table` 账号和组，数据存放在 `/var/lib/crafting-table`。ChatGPT 套餐由中枢直接连接。 [ChatGPT 套餐授权](../../docs/network-setup.md#云端-codex-授权)
 
-运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。安装需要 systemd 和 Python 3.8 或更高版本。提供 PDF 预览的中心和执行 PDF 转图的机器都使用 `pdfinfo` 与 `pdftoppm`，Debian 和 Ubuntu 可用 `sudo apt install poppler-utils`。运行 `crafting-table-worker --capabilities` 可查看当前进程的执行能力。
+运行 `uname -m` 和 `getconf GNU_LIBC_VERSION` 选择 x86_64 或 aarch64 包。两个包均以 glibc 2.28 为构建基线。安装需要 systemd 和 Python 3.8 或更高版本。在 Debian 和 Ubuntu 上，安装器会通过 apt 补装缺少的 Poppler、中枢扫描识别组件或执行端所需的 Bubblewrap。独立执行端可用 `crafting-table-worker --capabilities` 查看当前能力。
 
 ## 首次部署
 
@@ -11,17 +11,17 @@
 在电脑上登录 GitHub，从发布页下载适合云机的服务包。打开终端，进入安装包所在目录。下面以 x64 为例，换成自己的 SSH 用户和公网 IP。ARM64 机器把命令里的 `x86_64` 换成 `aarch64`。 [工作台发布页](https://github.com/Ann5t/crafting-table/releases)
 
 ```sh
-scp ./crafting-table-0.3.9-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
+scp ./crafting-table-0.3.10-x86_64-unknown-linux-gnu.tar.gz ubuntu@203.0.113.10:~/
 ssh ubuntu@203.0.113.10
 ```
 
-以下命令在已登录的云机执行。Ubuntu 或 Debian 可用前两行安装 Python、证书和 PDF 工具。
+以下命令在已登录的云机执行。Ubuntu 或 Debian 可用前两行安装 Python 和证书。
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y ca-certificates python3 poppler-utils
-tar -xzf ~/crafting-table-0.3.9-x86_64-unknown-linux-gnu.tar.gz
-cd ~/crafting-table-0.3.9-x86_64-unknown-linux-gnu
+sudo apt-get install -y ca-certificates python3
+tar -xzf ~/crafting-table-0.3.10-x86_64-unknown-linux-gnu.tar.gz
+cd ~/crafting-table-0.3.10-x86_64-unknown-linux-gnu
 sudo ./install-server.sh --guided
 ```
 
@@ -37,14 +37,21 @@ sudo ./install-server.sh --connection-code
 
 ## 扫描 PDF 和语音附件
 
-在运行中枢的 Debian 或 Ubuntu 机器上安装中文 OCR 和音频解码器。语音模型单独下载，约 240 MB。转写在中枢本机完成。
+如果安装器提示 PDF 组件尚未就绪，或现有中枢提示缺少 Poppler、OCR，在中枢的 Debian 或 Ubuntu 终端执行以下命令。装好后可在原对话重试，用预览器显示的 PDF 页码指定扫描页。
 
 ```sh
-sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-chi-sim ffmpeg
+sudo apt-get update
+sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim
+```
+
+需要语音转写时，再安装音频解码器和约 240 MB 的离线模型。转写在中枢本机完成。
+
+```sh
+sudo apt-get install -y ffmpeg
 sudo python3 install-media.py
 ```
 
-现有中枢也可运行这两步。已有可执行文件时，可以通过中枢服务环境配置 `CRAFTING_TABLE_TESSERACT_BIN` 或 `CRAFTING_TABLE_FFMPEG_BIN`。中枢默认识别简体中文和英文，可用 `CRAFTING_TABLE_OCR_LANG` 指定已安装的识别语言。语音资产默认保存在 `/usr/local/lib/crafting-table/sensevoice`，也可将 `CRAFTING_TABLE_SENSEVOICE_DIR` 指向另一个已安装目录。云机无法直接下载时，安装脚本可用 `--assets` 读取电脑上预先下载并传到云机的固定版本文件。 [SenseVoice 模型](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07) · [离线运行时](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3)
+已有自定义工具时，可以通过中枢服务环境配置 `CRAFTING_TABLE_TESSERACT_BIN` 或 `CRAFTING_TABLE_FFMPEG_BIN`。中枢默认识别简体中文和英文，可用 `CRAFTING_TABLE_OCR_LANG` 指定已安装的识别语言。语音资产默认保存在 `/usr/local/lib/crafting-table/sensevoice`，也可将 `CRAFTING_TABLE_SENSEVOICE_DIR` 指向另一个已安装目录。云机无法直接下载时，安装脚本可用 `--assets` 读取电脑上预先下载并传到云机的固定版本文件。 [SenseVoice 模型](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/tree/2365baeacb507f821a0c8120fcee3d484dba7a07) · [离线运行时](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v2.0.3)
 
 ## 升级中心
 
@@ -142,8 +149,8 @@ sudo chown -R crafting-table:crafting-table /var/lib/crafting-table-restored
 2. 把 `pi4.device.json` 和 Linux ARM64 安装包传到树莓派的主目录。SSH 登录树莓派，运行以下命令。
 
    ```sh
-   tar -xzf ~/crafting-table-0.3.9-aarch64-unknown-linux-gnu.tar.gz
-   cd ~/crafting-table-0.3.9-aarch64-unknown-linux-gnu
+   tar -xzf ~/crafting-table-0.3.10-aarch64-unknown-linux-gnu.tar.gz
+   cd ~/crafting-table-0.3.10-aarch64-unknown-linux-gnu
    sudo ./install-server.sh --worker-only --device-config ~/pi4.device.json
    ```
 

@@ -101,6 +101,11 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
             "/api/conversations/{conversation}/activity",
             get(read_activity),
         )
+        .route(
+            "/api/conversations/{conversation}/subagents",
+            get(read_subagents),
+        )
+        .route("/api/subagents/{agent}/stop", post(stop_subagent))
         .route("/api/search", get(search_records))
         .route(
             "/api/conversations/{conversation}/archive",
@@ -200,6 +205,12 @@ pub(crate) fn router(store: Store, owner: [u8; 32], qa: bool) -> Router {
         .route(
             "/node/activity",
             post(publish_activity).layer(DefaultBodyLimit::max(activity::MAX_BODY)),
+        )
+        .route(
+            "/node/subagents",
+            post(subagent_report).layer(DefaultBodyLimit::max(
+                crate::subagents::MAX_RESULT * 6 + 1024,
+            )),
         )
         .route(
             "/node/claim",
@@ -968,6 +979,46 @@ async fn read_activity(
 ) -> Result<Json<Value>> {
     app.store
         .run(move |_, db| app.activity.read(db, &conversation, query))
+        .await
+        .map(Json)
+}
+
+async fn read_subagents(
+    State(app): State<App>,
+    Path(conversation): Path<String>,
+) -> Result<Json<Value>> {
+    app.store
+        .run(move |_, db| Ok(json!({"agents":crate::subagents::recent(db, &conversation, None)?})))
+        .await
+        .map(Json)
+}
+
+async fn stop_subagent(State(app): State<App>, Path(agent): Path<String>) -> Result<StatusCode> {
+    app.store
+        .run(move |_, db| {
+            crate::subagents::stop(db, &agent)?;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
+async fn subagent_report(
+    State(app): State<App>,
+    Extension(device): Extension<Device>,
+    input: JsonInput,
+) -> Result<Json<Value>> {
+    let body = payload(input)?;
+    app.store
+        .run(move |_, db| {
+            if body["action"] == "status" {
+                return crate::subagents::report(db, &device, &body);
+            }
+            let tx = write_transaction(db)?;
+            device.authenticate(&tx)?;
+            let result = crate::subagents::report(&tx, &device, &body)?;
+            tx.commit()?;
+            Ok(result)
+        })
         .await
         .map(Json)
 }

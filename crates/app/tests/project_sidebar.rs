@@ -3,7 +3,7 @@
 use crafting_table_app::{
     Action, CapabilityItem, CitationItem, ConversationTransfer, DeviceItem, DraftFileItem, Entry,
     MainWindow, MediaKind, NameDialog, Pane, ProviderSection, ReferencePreview, SearchItem,
-    SettingsTab, TimelineItem,
+    SettingsTab, SubagentRow, TimelineItem,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -31,6 +31,70 @@ impl Platform for TestPlatform {
 
 fn model(entries: Vec<Entry>) -> ModelRc<Entry> {
     Rc::new(VecModel::from(entries)).into()
+}
+
+#[test]
+fn mobile_subagent_panel_stops_the_running_row_by_id() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(Duration::from_millis(10)));
+    slint::platform::set_platform(Box::new(TestPlatform(window.clone(), clock))).unwrap();
+    let ui = MainWindow::new().unwrap();
+    ui.set_use_window_insets(true);
+    ui.set_connected(true);
+    ui.set_settings_open(false);
+    ui.set_subagents_available(true);
+    ui.set_activity_open(true);
+    ui.set_activity_agents_mode(true);
+    ui.set_subagent_items(
+        Rc::new(VecModel::from(vec![
+            SubagentRow {
+                id: "completed".into(),
+                title: "核对目录".into(),
+                status: "已完成".into(),
+                result: "记录第 2 行。".into(),
+                stoppable: false,
+            },
+            SubagentRow {
+                id: "running".into(),
+                title: "核对正文".into(),
+                status: "执行中".into(),
+                result: "".into(),
+                stoppable: true,
+            },
+        ]))
+        .into(),
+    );
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let actions = observed.clone();
+    ui.on_action(move |action, id, _| actions.borrow_mut().push((action, id)));
+    window.set_size(PhysicalSize::new(360, 680));
+    ui.show().unwrap();
+    window.draw_if_needed(|renderer| {
+        let mut pixels = vec![slint::Rgb8Pixel::default(); 360 * 680];
+        renderer.render(&mut pixels, 360);
+    });
+    for y in (60..300).step_by(4) {
+        let position = LogicalPosition::new(312., y as f32);
+        ui.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: PointerEventButton::Left,
+        });
+        ui.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: PointerEventButton::Left,
+        });
+    }
+    let actions = observed.borrow();
+    assert!(
+        actions
+            .iter()
+            .any(|(action, id)| *action == Action::StopSubagent && id == "running")
+    );
+    assert!(
+        actions
+            .iter()
+            .all(|(action, id)| *action != Action::StopSubagent || id == "running")
+    );
 }
 
 #[test]

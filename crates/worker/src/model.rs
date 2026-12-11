@@ -7,6 +7,7 @@ mod stream;
 
 use crate::{
     NodeClient, attachment_tool, device_tool, followup, model_http, net, replies::Reply, setting,
+    subagents,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
@@ -45,7 +46,7 @@ pub fn capabilities(qa: bool) -> Vec<&'static str> {
     capabilities
 }
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+pub(super) fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","function":{"name":name,"description":description,"parameters":{
         "type":"object","properties":properties,"required":required}}})
 }
@@ -547,6 +548,7 @@ fn conversation(
     workspace: Option<&crate::workspace::Tools>,
 ) -> std::result::Result<String, Failure> {
     let preview_only = attachment_tool::preview_only(job, content.is_array());
+    let can_delegate = !preview_only && job["kind"] == "chat" && job["subagents"] == true;
     let project_tools = !preview_only
         && job["project"].as_str().is_some_and(|p| !p.is_empty())
         && (api.anthropic
@@ -573,6 +575,12 @@ fn conversation(
         messages.insert(
             0,
             json!({"role":"system","content":crate::workspace::INSTRUCTIONS}),
+        );
+    }
+    if can_delegate {
+        messages.insert(
+            0,
+            json!({"role":"system","content":subagents::INSTRUCTIONS}),
         );
     }
     if project_tools {
@@ -662,92 +670,118 @@ fn conversation(
             })
         }));
     }
+    if can_delegate {
+        active.extend(subagents::definitions());
+    }
     if !active.is_empty() {
         request["tools"] = json!(active);
     }
-    loop {
-        let body = api.completion(&mut request, receipt, live)?;
-        let message = &body["choices"][0]["message"];
-        let calls = message["tool_calls"].as_array().filter(|c| !c.is_empty());
-        let Some(calls) = calls else {
-            let content = message["content"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| Failure::response("模型未返回可展示正文。"))?;
-            return Ok(content
-                .chars()
-                .filter(|c| *c != '\0')
-                .take(300_000)
-                .collect());
-        };
-        if request["tools"].is_null() || calls.len() > 12 {
-            return Err(Failure::response("工具请求超出本轮授权范围。"));
-        }
-        let history = request["messages"]
-            .as_array_mut()
-            .ok_or_else(|| Failure::response("会话格式无效。"))?;
-        history.push(message.clone());
-        for call in calls {
-            let id = call["id"]
-                .as_str()
-                .ok_or_else(|| Failure::response("工具调用缺少编号。"))?;
-            let function = &call["function"];
-            let params = function["arguments"]
-                .as_str()
-                .and_then(|v| serde_json::from_str::<Value>(v).ok());
-            let name = function["name"].as_str().unwrap_or_default();
-            let read_attachment = name == attachment_tool::READ;
-            let permitted = match name {
-                device_tool::NAME => device_tools,
-                attachment_tool::READ => attachment_tools,
-                attachment_tool::PROJECT_CONVERSATIONS => project_conversations,
-                _ if crate::workspace::name(name) => workspace.is_some(),
-                _ => project_tools,
+    std::thread::scope(|scope| {
+        let agents =
+            can_delegate.then(|| subagents::Group::new(scope, remote, job, live.stop_signal()));
+        loop {
+            let body = api.completion(&mut request, receipt, live)?;
+            let message = &body["choices"][0]["message"];
+            let calls = message["tool_calls"].as_array().filter(|c| !c.is_empty());
+            let Some(calls) = calls else {
+                let content = message["content"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| Failure::response("模型未返回可展示正文。"))?;
+                return Ok(content
+                    .chars()
+                    .filter(|c| *c != '\0')
+                    .take(300_000)
+                    .collect());
             };
-            let result = match params.filter(|params| params.is_object() && permitted) {
-                Some(params) if name == device_tool::NAME => {
-                    device_tool::inspect(&remote.pair.id, &params)
-                }
-                Some(mut params) if crate::workspace::name(name) => {
-                    redact(&mut params, api.secret);
-                    let workspace =
-                        workspace.ok_or_else(|| Failure::response("工作目录授权已结束。"))?;
-                    let running = match name {
-                        "workspace_run" => "\n正在工作目录中运行命令…",
-                        "workspace_browser" => "\n正在操作浏览器…",
-                        "workspace_desktop" => "\n正在处理 Windows 窗口…",
-                        _ => "",
-                    };
-                    if !running.is_empty() {
-                        live.thinking(running);
+            if request["tools"].is_null() || calls.len() > 12 {
+                return Err(Failure::response("工具请求超出本轮授权范围。"));
+            }
+            let history = request["messages"]
+                .as_array_mut()
+                .ok_or_else(|| Failure::response("会话格式无效。"))?;
+            history.push(message.clone());
+            for call in calls {
+                let id = call["id"]
+                    .as_str()
+                    .ok_or_else(|| Failure::response("工具调用缺少编号。"))?;
+                let function = &call["function"];
+                let params = function["arguments"]
+                    .as_str()
+                    .and_then(|v| serde_json::from_str::<Value>(v).ok());
+                let name = function["name"].as_str().unwrap_or_default();
+                let read_attachment = name == attachment_tool::READ;
+                let permitted = match name {
+                    device_tool::NAME => device_tools,
+                    attachment_tool::READ => attachment_tools,
+                    attachment_tool::PROJECT_CONVERSATIONS => project_conversations,
+                    _ if crate::workspace::name(name) => workspace.is_some(),
+                    _ if subagents::name(name) => agents.is_some(),
+                    "find_materials" | "read_material" => project_tools,
+                    "save_note" => {
+                        project_tools
+                            && (job["manage_files"] == true || job["draft_outputs"] == true)
                     }
-                    let mut result = workspace.call(name, params, || live.stopped());
-                    redact(&mut result, api.secret);
-                    result
-                }
-                Some(mut params) => {
-                    redact(&mut params, api.secret);
-                    let input = json!({"id":job["id"],"lease":job["lease"],"tool":function["name"],"call_id":id,
+                    "rename_material" | "remove_material" => {
+                        project_tools && job["manage_files"] == true
+                    }
+                    _ => false,
+                };
+                let result = match params.filter(|params| params.is_object() && permitted) {
+                    Some(params) if name == device_tool::NAME => {
+                        device_tool::inspect(&remote.pair.id, &params)
+                    }
+                    Some(mut params) if crate::workspace::name(name) => {
+                        redact(&mut params, api.secret);
+                        let workspace =
+                            workspace.ok_or_else(|| Failure::response("工作目录授权已结束。"))?;
+                        let running = match name {
+                            "workspace_run" | "workspace_terminal" => "\n正在工作目录中运行命令…",
+                            "workspace_browser" => "\n正在操作浏览器…",
+                            "workspace_desktop" => "\n正在处理 Windows 窗口…",
+                            _ => "",
+                        };
+                        if !running.is_empty() {
+                            live.thinking(running);
+                        }
+                        let mut result = workspace.call(name, params, || live.stopped());
+                        redact(&mut result, api.secret);
+                        result
+                    }
+                    Some(mut params) if subagents::name(name) => {
+                        redact(&mut params, api.secret);
+                        let group = agents
+                            .as_ref()
+                            .ok_or_else(|| Failure::response("本轮未开放委派。"))?;
+                        if name == "wait_agents" {
+                            live.thinking("\n正在等待子代理的结果…");
+                        }
+                        group.call(name, params, workspace)
+                    }
+                    Some(mut params) => {
+                        redact(&mut params, api.secret);
+                        let input = json!({"id":job["id"],"lease":job["lease"],"tool":function["name"],"call_id":id,
                         "page_images":read_attachment && attachment_tool::page_images(job),"arguments":params});
-                    attachment_tool::exchange(remote, &input)
-                        .map_err(|_| Failure::new("network", "与中枢的资料连接中断。"))?
-                }
-                None => json!({"error":"本轮未授权该工具，或工具参数不是 JSON 对象。"}),
-            };
-            let content = if (read_attachment || crate::workspace::name(name))
-                && let Some(data) = result["image"]["data"].as_str()
-            {
-                json!([
-                    {"type":"text","text":attachment_tool::image_label(&result)},
-                    {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{data}")}}
-                ])
-            } else {
-                json!(result.to_string())
-            };
-            history.push(json!({"role":"tool","tool_call_id":id,"content":content}));
+                        attachment_tool::exchange(remote, &input)
+                            .map_err(|_| Failure::new("network", "与中枢的资料连接中断。"))?
+                    }
+                    None => json!({"error":"本轮未授权该工具，或工具参数不是 JSON 对象。"}),
+                };
+                let content = if (read_attachment || crate::workspace::name(name))
+                    && let Some(data) = result["image"]["data"].as_str()
+                {
+                    json!([
+                        {"type":"text","text":attachment_tool::image_label(&result)},
+                        {"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{data}")}}
+                    ])
+                } else {
+                    json!(result.to_string())
+                };
+                history.push(json!({"role":"tool","tool_call_id":id,"content":content}));
+            }
+            live.replace("");
         }
-        live.replace("");
-    }
+    })
 }
 
 #[cfg(test)]

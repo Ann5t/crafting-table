@@ -9,7 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,6 +92,28 @@ class OnboardingTests(unittest.TestCase):
             self.assertNotIn("ct-connect-v1:", terminal.getvalue())
             self.assertNotIn(token, terminal.getvalue())
             self.assertIn("--connection-code", terminal.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux installer uses apt")
+    def test_install_repairs_missing_pdf_components(self):
+        import install_server
+
+        with patch.object(install_server.shutil, "which", return_value=None), \
+             patch.object(install_server, "command", side_effect=FileNotFoundError):
+            missing = install_server.missing_runtime_packages(["center"])
+            worker = install_server.missing_runtime_packages(["worker"])
+        self.assertEqual(worker, ["poppler-utils", "bubblewrap"])
+        self.assertEqual(missing, ["poppler-utils", "tesseract-ocr", "tesseract-ocr-eng",
+                                   "tesseract-ocr-chi-sim"])
+
+        with patch.object(install_server, "missing_runtime_packages", side_effect=[missing, []]), \
+             patch.object(install_server.shutil, "which", return_value="/usr/bin/apt-get"), \
+             patch.object(install_server, "command") as command:
+            install_server.prepare_runtime(["center"])
+        self.assertEqual(command.call_args_list, [
+            call("apt-get", "update"),
+            call("env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "install",
+                 "-y", "--no-install-recommends", *missing),
+        ])
 
 
 if __name__ == "__main__":

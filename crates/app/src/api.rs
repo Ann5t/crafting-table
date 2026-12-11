@@ -842,6 +842,19 @@ impl Connection {
             .map_err(|_| "无法读取执行画面列表。".into())
     }
 
+    pub(crate) fn subagents(
+        &self,
+        conversation: &str,
+    ) -> Result<crate::activity::AgentList, Error> {
+        let response = checked(
+            self.request("GET", &["api", "conversations", conversation, "subagents"])?
+                .timeout(Duration::from_secs(3))
+                .send()?,
+        )?;
+        serde_json::from_reader(response.take(crate::activity::MAX_AGENTS_BODY))
+            .map_err(|_| "无法读取子代理列表。".into())
+    }
+
     fn state_request(
         &self,
         client_id: Option<&str>,

@@ -609,3 +609,19 @@ Linux 候选归档以 glibc 2.28 构建，0.3.9 的 x64 包为 8,674,291 字节�
 从两份归档解出的中枢和执行端均报告 0.3.9。Windows 客户端与安装器的版本信息也为 0.3.9。Android ARM64 验收 APK 使用独立包名 `dev.craftingtable.desk.qa`，签名与清单核验通过，版本号为 0.3.9，版本码为 19。
 
 Android ARM64 发布 APK 的包名是 `dev.craftingtable.desk`，版本号是 0.3.9，版本码是 19。签名证书与 GitHub 上的 0.3.8 发布包一致。
+
+### Linux 中枢读取扫描件和 HTML
+
+用 0.3.9 正式包启动独立 Ubuntu 中枢，上传中文扫描测试件作为项目资料。模拟缺少 Poppler 后，读取第 2 页返回相应错误。将真实 Poppler 和中英文 Tesseract 放入验收进程的搜索路径后，0.3.9 和修复后的中枢都能从同一份扫描件读出第 2 页的题干，取回的原件字节一致。验收模型由本地测试服务提供。
+
+新版 Linux 中枢安装器检查并补齐 PDF 转页和扫描识别依赖。模拟 apt 验证了缺失组件的安装参数。HTML 回归覆盖上传后的正文搜索，以及旧资料索引为空时从原件读取中文正文。工作区格式、严格 Clippy、单元测试及 Windows、Linux x64、Linux ARM64 的中枢发布构建均通过。
+
+### 0.3.10 工作目录与子代理
+
+用独立 Windows 和 Linux x64 发布构建验证了通配路径及正文行搜索、精确编辑、过期补丁拒绝和原换行保留。Windows PowerShell 和 Linux Bash 在同一对话的下一条消息仍保留目录和变量。另一段对话的终端从自己的状态启动，可独立关闭。
+
+独立中枢同时运行两个子代理。只读子任务没有收到父对话正文或编辑权限，成功读取修订后的第 2 行。另一项通过停止入口取消，父任务继承已完成的结果。手机宽度的界面测试核对了停止按钮会提交正在运行的子代理编号。 [工具工作流](../tests/toolset_workflows.py) · [客户端界面](../crates/app/tests/project_sidebar.rs)
+
+Windows、Linux x64 和 QEMU ARM64 从 0.3.9 覆盖升级后，原管理连接、执行端配对、项目、资料版本、PDF、ZIP 和加密凭据仍可访问。包内安装器通过模拟 apt 验证缺失扫描组件的补装参数，独立 Linux 执行端也会检查 Poppler 和 Bubblewrap。 [覆盖升级](../tests/upgrade_workflows.py) · [安装验收](../tests/install_onboarding.py)
+
+QEMU ARM64 也运行了完整工具工作流。Android ARM64 正式包的应用标识为 `dev.craftingtable.desk`，版本码 20。APK 的证书与 0.3.9 一致，清单、启动入口、ABI 和对齐检查通过。

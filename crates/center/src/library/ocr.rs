@@ -78,7 +78,11 @@ pub(crate) fn page(mut input: File, page: u32, image: bool, visual_only: bool) -
     let pdf_error = |error: io::Error| match error.kind() {
         io::ErrorKind::NotFound => Problem::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "中枢缺少 Poppler。安装中枢的 PDF 工具后可读取扫描页。",
+            if cfg!(target_os = "linux") {
+                "中枢找不到 Poppler。Ubuntu 或 Debian 可安装 poppler-utils。"
+            } else {
+                "中枢找不到 Poppler。请在中枢安装或检查 PDF 工具。"
+            },
         ),
         io::ErrorKind::TimedOut => {
             Problem::new(StatusCode::REQUEST_TIMEOUT, "扫描页渲染超时，请稍后重试。")
@@ -148,7 +152,7 @@ pub(crate) fn page(mut input: File, page: u32, image: bool, visual_only: bool) -
             Err(error) => (
                 String::new(),
                 match error.kind() {
-                    io::ErrorKind::NotFound => "中枢缺少 Tesseract OCR。",
+                    io::ErrorKind::NotFound => "中枢找不到 Tesseract OCR。请在中枢安装 OCR 工具。",
                     io::ErrorKind::TimedOut => "扫描页文字识别超时。",
                     _ => "扫描页识别失败。请检查中枢的中英文识别包。",
                 },

@@ -11,6 +11,7 @@ mod pdf;
 mod photo;
 mod replies;
 mod research;
+mod subagents;
 mod transport;
 mod workspace;
 #[path = "../../../shared/workspaces.rs"]

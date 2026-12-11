@@ -24,6 +24,7 @@ mod replies;
 mod research;
 mod search;
 mod storage;
+mod subagents;
 mod synchronization;
 mod validate;
 mod vault;

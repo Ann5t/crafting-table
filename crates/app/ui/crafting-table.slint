@@ -22,7 +22,7 @@ export enum Action {
     add-external-source, remove-external-source, begin-research, choose-research-operation,
     submit-research, assign-conversation, move-chat-to-project, move-chat-to-independent,
     open-job, show-full-chat, preview-media, turn-preview, save-preview, stop-reply, retry-job,
-    open-activity, select-activity,
+    open-activity, select-activity, stop-subagent,
     codex-login, codex-status, cloud-codex-login, cloud-codex-cancel, cloud-codex-open, cloud-codex-logout,
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
     choose-request-target, choose-workspace,
@@ -53,6 +53,14 @@ export struct ExecutionWindow {
     has-pointer: bool,
     pointer-x: float,
     pointer-y: float,
+}
+
+export struct SubagentRow {
+    id: string,
+    title: string,
+    status: string,
+    result: string,
+    stoppable: bool,
 }
 
 export enum DictationStage { idle, setup, downloading, starting, recording, transcribing }
@@ -2404,6 +2412,9 @@ export component MainWindow inherits Window {
     in property <string> preview-text;
     in property <MediaKind> preview-kind;
     in property <bool> activity-available;
+    in property <bool> subagents-available;
+    in-out property <bool> activity-agents-mode;
+    in property <[SubagentRow]> subagent-items;
     in-out property <bool> activity-open;
     in property <[ExecutionWindow]> activity-items;
     in property <ExecutionWindow> activity-focused;
@@ -2716,9 +2727,9 @@ export component MainWindow inherits Window {
                     side-padding: root.compact ? 6px : 12px;
                     pressed => { root.pane = Pane.materials; }
                 }
-                if root.activity-available && root.connected && !root.settings-open && !root.showing-navigation &&
+                if (root.activity-available || root.subagents-available) && root.connected && !root.settings-open && !root.showing-navigation &&
                     !root.activity-open && root.pane == Pane.conversation && root.selected-thread != "" : ActionButton {
-                    label: "执行画面";
+                    label: root.subagents-available ? "执行详情" : "执行画面";
                     icon-path: root.compact ? Icons.monitor : "";
                     leading-icon: root.compact ? "" : Icons.monitor;
                     framed: false;
@@ -4202,16 +4213,70 @@ export component MainWindow inherits Window {
             spacing: Theme.gap;
             HorizontalLayout {
                 cross-axis-alignment: center;
-                SectionTitle { text: "执行画面"; horizontal-stretch: 1; }
+                SectionTitle {
+                    text: root.subagents-available ? "执行详情" : "执行画面";
+                    horizontal-stretch: 1;
+                }
                 ActionButton {
-                    label: "关闭执行画面";
+                    label: root.subagents-available ? "关闭执行详情" : "关闭执行画面";
                     icon-path: Icons.close;
                     framed: false;
                     touch-target: root.phone-chat;
                     pressed => { root.activity-open = false; }
                 }
             }
-            if root.activity-items.length > 0 : windows := ScrollView {
+            if root.subagents-available && root.activity-available : HorizontalLayout {
+                spacing: Theme.tight-gap;
+                ActionButton {
+                    label: "执行画面";
+                    selected: !root.activity-agents-mode;
+                    framed: self.selected;
+                    touch-target: root.phone-chat;
+                    pressed => { if root.activity-agents-mode { root.action(Action.open-activity, "", 0); } }
+                }
+                ActionButton {
+                    label: "子代理";
+                    selected: root.activity-agents-mode;
+                    framed: self.selected;
+                    touch-target: root.phone-chat;
+                    pressed => { if !root.activity-agents-mode { root.action(Action.open-activity, "", 1); } }
+                }
+            }
+            if root.activity-agents-mode && root.activity-message != "" : Detail {
+                text: root.activity-message;
+                wrap: word-wrap;
+            }
+            if root.activity-agents-mode : agents := ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: agent-list.preferred-height;
+                agent-list := VerticalLayout {
+                    width: agents.visible-width;
+                    height: self.preferred-height;
+                    spacing: Theme.gap;
+                    for entry[i] in root.subagent-items : VerticalLayout {
+                        spacing: Theme.tight-gap;
+                        if i > 0 : Rule {}
+                        HorizontalLayout {
+                            spacing: Theme.tight-gap;
+                            cross-axis-alignment: center;
+                            Body { text: entry.title; wrap: word-wrap; horizontal-stretch: 1; }
+                            if entry.stoppable : ActionButton {
+                                label: "停止";
+                                accessible-label: "停止子代理 " + entry.title;
+                                leading-icon: Icons.stop;
+                                touch-target: root.phone-chat;
+                                enabled: !root.busy;
+                                pressed => { root.action(Action.stop-subagent, entry.id, 0); }
+                            }
+                        }
+                        Detail { text: entry.status; wrap: word-wrap; }
+                        if entry.result != "" : Body { text: entry.result; wrap: word-wrap; }
+                    }
+                }
+            }
+            if !root.activity-agents-mode && root.activity-items.length > 0 : windows := ScrollView {
                 height: min(3 * Theme.touch-height + 3 * Theme.gap, window-list.preferred-height);
                 vertical-stretch: 0;
                 horizontal-scrollbar-policy: always-off;
@@ -4237,8 +4302,8 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if root.activity-focused.id != "" : Detail { text: root.activity-focused.detail; wrap: word-wrap; }
-            Rectangle {
+            if !root.activity-agents-mode && root.activity-focused.id != "" : Detail { text: root.activity-focused.detail; wrap: word-wrap; }
+            if !root.activity-agents-mode : Rectangle {
                 vertical-stretch: 1;
                 clip: true;
                 border-radius: Theme.control-radius;
@@ -4275,11 +4340,11 @@ export component MainWindow inherits Window {
                     wrap: word-wrap;
                 }
             }
-            if root.activity-image.width > 0 && root.activity-message != "" : Detail {
+            if !root.activity-agents-mode && root.activity-image.width > 0 && root.activity-message != "" : Detail {
                 text: root.activity-message;
                 wrap: word-wrap;
             }
-            if root.activity-focused.running : HorizontalLayout {
+            if !root.activity-agents-mode && root.activity-focused.running : HorizontalLayout {
                 alignment: end;
                 ActionButton {
                     label: "停止这轮";

@@ -98,6 +98,21 @@ fn host(spool: &Path) -> Result<Command> {
     Ok(tool_process(&path))
 }
 
+pub(super) fn persistent_command(spool: &Path, profile: &str) -> Result<Command> {
+    let mut command = host(spool)?;
+    command.args(["--persistent-terminal", profile]);
+    Ok(command)
+}
+
+pub(super) fn protect_process(child: &Child) -> Result<OwnedHandle> {
+    let job = kill_on_close()?;
+    // SAFETY: the child and job handles are both live for this call.
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        return Err(io::Error::last_os_error()).context("无法管理本机工具进程。");
+    }
+    Ok(job)
+}
+
 pub(super) fn workspace(
     spool: &Path,
     profile: &str,
@@ -289,7 +304,6 @@ struct Helper {
 
 impl Helper {
     fn start(mut command: Command, script: Option<NamedTempFile>) -> Result<Self> {
-        let job = kill_on_close()?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -297,12 +311,10 @@ impl Helper {
             .spawn()
             .context("无法启动本机工具进程。")?;
         // The helper waits for a request on stdin before starting any subprocesses.
-        // SAFETY: both handles remain owned and live for the duration of the call.
-        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0 {
+        let job = protect_process(&child).inspect_err(|_| {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::last_os_error()).context("无法管理本机工具进程。");
-        }
+        })?;
         let input = child.stdin.take().context("无法向本机工具发送请求。")?;
         let stdout = child.stdout.take().context("无法读取本机工具结果。")?;
         let (sender, lines) = mpsc::sync_channel(1);

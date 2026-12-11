@@ -101,6 +101,7 @@ pub(crate) fn render(
     ui.set_assign_independent(state.supports("conversation_project"));
     ui.set_attachments_available(state.supports("chat_attachments"));
     ui.set_activity_available(state.supports("workspace_activity"));
+    ui.set_subagents_available(state.supports("subagents"));
     ui.set_file_messages(state.supports("file_messages"));
     ui.set_project_labels(rows(
         state

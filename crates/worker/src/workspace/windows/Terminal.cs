@@ -253,22 +253,12 @@ namespace CraftingTable.WindowsTools
                 bool powershell = selected == "powershell";
                 string shell = Path.Combine(system, powershell
                     ? @"WindowsPowerShell\v1.0\powershell.exe" : "cmd.exe");
-                string environment = "APPDATA=" + profile.Data + "\0LOCALAPPDATA=" + profile.Data
-                    + "\0PATH=" + system + ";" + windows + "\0SystemRoot=" + windows
-                    + "\0TEMP=" + profile.Temp + "\0TMP=" + profile.Temp
-                    + "\0USERPROFILE=" + profile.Data + "\0windir=" + windows + "\0\0";
+                string environment = EnvironmentBlock(profile, windows, system);
                 string batch = null;
                 string commandLine;
                 if (powershell)
                 {
-                    string location = "'" + directory.Replace("'", "''") + "'";
-                    // AppContainer can open the authorized folder directly, but the PowerShell
-                    // C: provider can try to inspect its parents when resolving Set-Location.
-                    string body = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\r\n"
-                        + "$ProgressPreference = 'SilentlyContinue'\r\n"
-                        + "try { [void](New-PSDrive -Name Workspace -PSProvider FileSystem -Root "
-                        + location + " -ErrorAction Stop); Set-Location -LiteralPath 'Workspace:\\' -ErrorAction Stop } "
-                        + "catch { Write-Error -ErrorRecord $_; exit 1 }\r\n" + script;
+                    string body = InitializePowerShell(directory) + "\r\n" + script;
                     commandLine = " -NoLogo -NoProfile -NonInteractive -EncodedCommand "
                         + Convert.ToBase64String(Encoding.Unicode.GetBytes(body));
                 }
@@ -298,11 +288,97 @@ namespace CraftingTable.WindowsTools
             }
         }
 
-        static object Launch(Profile profile, string directory, string shell, StringBuilder args,
-            string environment, IntPtr[] handles, SafeFileHandle job,
-            SafeFileHandle[] stdout, SafeFileHandle[] stderr)
+        static string EnvironmentBlock(Profile profile, string windows, string system)
         {
-            using (var attributes = new Attributes(profile, handles))
+            return "APPDATA=" + profile.Data + "\0LOCALAPPDATA=" + profile.Data
+                + "\0PATH=" + system + ";" + windows + "\0SystemRoot=" + windows
+                + "\0TEMP=" + profile.Temp + "\0TMP=" + profile.Temp
+                + "\0USERPROFILE=" + profile.Data + "\0windir=" + windows + "\0\0";
+        }
+
+        static string InitializePowerShell(string directory)
+        {
+            // The C: provider can try to inspect folder parents outside the AppContainer.
+            string location = "'" + directory.Replace("'", "''") + "'";
+            return "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                + "$ProgressPreference = 'SilentlyContinue'; "
+                + "try { [void](New-PSDrive -Name Workspace -PSProvider FileSystem -Root "
+                + location + " -ErrorAction Stop); Set-Location -LiteralPath 'Workspace:\\' -ErrorAction Stop } "
+                + "catch { Write-Error -ErrorRecord $_; exit 1 }";
+        }
+
+        internal static void Serve(string profileName)
+        {
+            using (var source = Console.OpenStandardInput())
+            {
+                // Rust joins the helper to its kill-on-close job before sending the first byte.
+                if (source.ReadByte() < 0) return;
+                using (var profile = new Profile(profileName))
+                using (var client = Console.OpenStandardOutput())
+                using (var job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero))
+                {
+                    Check(!job.IsInvalid, "无法创建 Windows 持久终端任务。");
+                    string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    string system = Path.Combine(windows, "System32");
+                    string shell = Path.Combine(system, @"WindowsPowerShell\v1.0\powershell.exe");
+                    var args = new StringBuilder("\"" + shell + "\" -NoLogo -NoProfile -NonInteractive -Command -");
+                    var input = Pipe();
+                    var output = Pipe();
+                    using (input[0]) using (input[1])
+                    using (output[0]) using (output[1])
+                    {
+                        Check(SetHandleInformation(input[1], HandleInherit, 0)
+                            && SetHandleInformation(output[0], HandleInherit, 0), "无法安全设置终端通道。");
+                        IntPtr stdOut = output[1].DangerousGetHandle();
+                        IntPtr[] handles = { input[0].DangerousGetHandle(), stdOut, stdOut };
+                        var process = Start(profile, profile.Workspace, shell, args,
+                            EnvironmentBlock(profile, windows, system), handles, job);
+                        try
+                        {
+                            input[0].Dispose();
+                            output[1].Dispose();
+                            using (var commands = new FileStream(input[1], FileAccess.Write))
+                            using (var results = new FileStream(output[0], FileAccess.Read))
+                            {
+                                string initial = Convert.ToBase64String(Encoding.UTF8.GetBytes(InitializePowerShell(profile.Workspace)));
+                                byte[] boot = Encoding.ASCII.GetBytes(". ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"
+                                    + initial + "'))))\r\n");
+                                commands.Write(boot, 0, boot.Length);
+                                commands.Flush();
+                                var sent = Task.Run(() => Relay(source, commands));
+                                var received = Task.Run(() => Relay(results, client));
+                                if (Task.WaitAny(sent, received) == 0)
+                                    TerminateJobObject(job, 1);
+                                received.GetAwaiter().GetResult();
+                            }
+                        }
+                        finally
+                        {
+                            TerminateJobObject(job, 1);
+                            CloseHandle(process.Thread);
+                            CloseHandle(process.Process);
+                        }
+                    }
+                }
+            }
+        }
+
+        static void Relay(Stream input, Stream output)
+        {
+            var buffer = new byte[4096];
+            int count;
+            while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                output.Write(buffer, 0, count);
+                output.Flush();
+            }
+        }
+
+        static ProcessInfo Start(Profile profile, string directory, string shell, StringBuilder args,
+            string environment, IntPtr[] handles, SafeFileHandle job)
+        {
+            var allowed = handles[1] == handles[2] ? new[] { handles[0], handles[1] } : handles;
+            using (var attributes = new Attributes(profile, allowed))
             {
                 var startup = new Extended {
                     Attributes = attributes.List,
@@ -319,31 +395,49 @@ namespace CraftingTable.WindowsTools
                 }
                 finally { Marshal.FreeHGlobal(env); }
 
-                var timer = Stopwatch.StartNew();
                 try
                 {
                     Check(AssignProcessToJobObject(job, process.Process), "无法管理 Windows 命令的子进程。");
                     Check(ResumeThread(process.Thread) != uint.MaxValue, "无法启动 Windows 命令。");
-                    stdout[1].Dispose();
-                    stderr[1].Dispose();
-                    var output = Task.Run(() => Capture(stdout[0]));
-                    var error = Task.Run(() => Capture(stderr[0]));
-                    uint wait = WaitForSingleObject(process.Process, 42000);
-                    int code = 0;
-                    if (wait == 0) Check(GetExitCodeProcess(process.Process, out code), "无法读取命令退出值。");
-                    TerminateJobObject(job, 1);
-                    Task.WaitAll(output, error);
-                    return new { status = wait != 0 ? "timeout" : code == 0 ? "ok" : "failed",
-                        exit_code = wait == 0 ? (int?)code : null, stdout = output.Result.Item1,
-                        stderr = error.Result.Item1, stdout_truncated = output.Result.Item2,
-                        stderr_truncated = error.Result.Item2, elapsed_ms = timer.ElapsedMilliseconds };
+                    return process;
                 }
-                finally
+                catch
                 {
                     TerminateProcess(process.Process, 1);
                     CloseHandle(process.Thread);
                     CloseHandle(process.Process);
+                    throw;
                 }
+            }
+        }
+
+        static object Launch(Profile profile, string directory, string shell, StringBuilder args,
+            string environment, IntPtr[] handles, SafeFileHandle job,
+            SafeFileHandle[] stdout, SafeFileHandle[] stderr)
+        {
+            var process = Start(profile, directory, shell, args, environment, handles, job);
+            var timer = Stopwatch.StartNew();
+            try
+            {
+                stdout[1].Dispose();
+                stderr[1].Dispose();
+                var output = Task.Run(() => Capture(stdout[0]));
+                var error = Task.Run(() => Capture(stderr[0]));
+                uint wait = WaitForSingleObject(process.Process, 42000);
+                int code = 0;
+                if (wait == 0) Check(GetExitCodeProcess(process.Process, out code), "无法读取命令退出值。");
+                TerminateJobObject(job, 1);
+                Task.WaitAll(output, error);
+                return new { status = wait != 0 ? "timeout" : code == 0 ? "ok" : "failed",
+                    exit_code = wait == 0 ? (int?)code : null, stdout = output.Result.Item1,
+                    stderr = error.Result.Item1, stdout_truncated = output.Result.Item2,
+                    stderr_truncated = error.Result.Item2, elapsed_ms = timer.ElapsedMilliseconds };
+            }
+            finally
+            {
+                TerminateJobObject(job, 1);
+                CloseHandle(process.Thread);
+                CloseHandle(process.Process);
             }
         }
 

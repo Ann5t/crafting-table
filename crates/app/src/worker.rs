@@ -298,6 +298,7 @@ pub(crate) enum Command {
         thumbnail: bool,
     },
     StopReply(String),
+    StopSubagent(String),
     RetryJob {
         previous: String,
         id: String,
@@ -1080,6 +1081,10 @@ impl<'a> Worker<'a> {
                 } else {
                     "这条回复已结束。"
                 }))
+            }
+            Command::StopSubagent(id) => {
+                connection.post(&["api", "subagents", &id, "stop"], &json!({}))?;
+                Ok(Event::Changed("正在停止子代理。"))
             }
             Command::RetryJob {
                 previous,

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::{
-    ExecutionWindow, MainWindow,
+    ExecutionWindow, MainWindow, SubagentRow,
     api::{Connection, Error},
     view::rows,
 };
@@ -18,6 +18,7 @@ use crate::{
 const MAX_JPEG: usize = 384 * 1024;
 pub(crate) const MAX_BODY: u64 = (MAX_JPEG.div_ceil(3) * 4 + 32 * 1024) as u64;
 const REFRESH: Duration = Duration::from_millis(550);
+pub(crate) const MAX_AGENTS_BODY: u64 = 24 * (6 * 1024 * 6 + 1024);
 
 #[derive(Deserialize)]
 pub(crate) struct Snapshot {
@@ -96,20 +97,65 @@ struct Request {
     view: String,
     revision: String,
     generation: u64,
+    agents: bool,
 }
 
-struct View {
+enum View {
+    Windows(Windows),
+    Agents(AgentList),
+}
+
+struct Windows {
     snapshot: Snapshot,
     picture: Option<SharedPixelBuffer<Rgba8Pixel>>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AgentList {
+    agents: Vec<Agent>,
+}
+
+#[derive(Deserialize)]
+struct Agent {
+    id: String,
+    title: String,
+    status: String,
+    result: String,
+}
+
+impl Agent {
+    fn row(self) -> SubagentRow {
+        let status = match self.status.as_str() {
+            "running" => "执行中",
+            "stopping" => "正在停止",
+            "done" => "已完成",
+            "stopped" => "已停止",
+            "error" => "执行失败",
+            _ => "执行中断",
+        };
+        SubagentRow {
+            id: self.id.into(),
+            title: self.title.into(),
+            status: status.into(),
+            result: self.result.into(),
+            stoppable: self.status == "running",
+        }
+    }
+}
+
 impl Request {
     fn fetch(&self) -> Result<View, Error> {
+        if self.agents {
+            return self
+                .connection
+                .subagents(&self.conversation)
+                .map(View::Agents);
+        }
         let mut snapshot =
             self.connection
                 .activity(&self.conversation, &self.view, &self.revision)?;
         let picture = snapshot.jpeg.take().map(|jpeg| decode(&jpeg)).transpose()?;
-        Ok(View { snapshot, picture })
+        Ok(View::Windows(Windows { snapshot, picture }))
     }
 }
 
@@ -144,6 +190,7 @@ pub(crate) struct Viewer {
     view: String,
     revision: String,
     windows: Vec<ExecutionWindow>,
+    agents: Vec<SubagentRow>,
 }
 
 impl Viewer {
@@ -174,12 +221,16 @@ impl Viewer {
             view: String::new(),
             revision: String::new(),
             windows: Vec::new(),
+            agents: Vec::new(),
         })
     }
 
-    pub(crate) fn open(&mut self, ui: &MainWindow) {
+    pub(crate) fn open(&mut self, ui: &MainWindow, agents: bool) {
         self.windows.clear();
+        self.agents.clear();
         ui.set_activity_items(rows(Vec::new()));
+        ui.set_subagent_items(rows(Vec::new()));
+        ui.set_activity_agents_mode(agents);
         ui.set_activity_open(true);
         self.select(ui, "");
     }
@@ -192,7 +243,14 @@ impl Viewer {
         ui.set_activity_selected(view.into());
         ui.set_activity_focused(ExecutionWindow::default());
         ui.set_activity_image(Image::default());
-        ui.set_activity_message("正在获取执行画面…".into());
+        ui.set_activity_message(
+            if ui.get_activity_agents_mode() {
+                "正在获取子代理…"
+            } else {
+                "正在获取执行画面…"
+            }
+            .into(),
+        );
     }
 
     pub(crate) fn due(&self, ui: &MainWindow) -> Option<Instant> {
@@ -204,9 +262,17 @@ impl Viewer {
             self.in_flight = false;
             if ui.get_activity_open() && previous == conversation && generation == self.generation {
                 match result {
-                    Ok(view) => self.show(ui, view),
+                    Ok(View::Windows(view)) => self.show(ui, view),
+                    Ok(View::Agents(list)) => self.show_agents(ui, list),
                     Err(_) => {
-                        ui.set_activity_message("暂时无法获取执行画面，正在重试。".into());
+                        ui.set_activity_message(
+                            if ui.get_activity_agents_mode() {
+                                "暂时无法获取子代理状态，正在重试。"
+                            } else {
+                                "暂时无法获取执行画面，正在重试。"
+                            }
+                            .into(),
+                        );
                         self.due = Instant::now() + Duration::from_secs(2);
                     }
                 }
@@ -226,13 +292,31 @@ impl Viewer {
                     view: self.view.clone(),
                     revision: self.revision.clone(),
                     generation: self.generation,
+                    agents: ui.get_activity_agents_mode(),
                 })
                 .is_ok();
             self.due = Instant::now() + REFRESH;
         }
     }
 
-    fn show(&mut self, ui: &MainWindow, view: View) {
+    fn show_agents(&mut self, ui: &MainWindow, list: AgentList) {
+        let agents = list.agents.into_iter().map(Agent::row).collect::<Vec<_>>();
+        if self.agents != agents {
+            self.agents = agents;
+            ui.set_subagent_items(rows(self.agents.clone()));
+        }
+        ui.set_activity_message(
+            if self.agents.is_empty() {
+                "这段对话还没有委派子任务。"
+            } else {
+                ""
+            }
+            .into(),
+        );
+        self.due = Instant::now() + Duration::from_secs(1);
+    }
+
+    fn show(&mut self, ui: &MainWindow, view: Windows) {
         let selected = view.snapshot.selected.unwrap_or_default();
         let window = view
             .snapshot

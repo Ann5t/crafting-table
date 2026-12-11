@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     io::{self, Read},
     path::Path,
 };
@@ -55,12 +56,15 @@ fn extract(name: &str, data: &[u8], allow_ocr: bool) -> String {
     match extension.as_str() {
         "docx" | "xlsx" | "pptx" => office::extract(&extension, data).unwrap_or_default(),
         "pdf" => pdf_text(data, allow_ocr).unwrap_or_default(),
-        extension if TEXT_EXTENSIONS.contains(&extension) => plain_text(data),
+        "html" | "htm" => html_text(data),
+        extension if TEXT_EXTENSIONS.contains(&extension) => decode_text(data)
+            .map(|text| text.chars().take(MAX_TEXT).collect())
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
 
-fn plain_text(data: &[u8]) -> String {
+fn decode_text(data: &[u8]) -> Option<Cow<'_, str>> {
     let text = if let Some(contents) = data.strip_prefix(b"\xff\xfe") {
         UTF_16LE.decode_without_bom_handling_and_without_replacement(contents)
     } else if let Some(contents) = data.strip_prefix(b"\xfe\xff") {
@@ -69,11 +73,23 @@ fn plain_text(data: &[u8]) -> String {
         let bytes = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
         std::str::from_utf8(bytes)
             .ok()
-            .map(std::borrow::Cow::Borrowed)
+            .map(Cow::Borrowed)
             .or_else(|| GB18030.decode_without_bom_handling_and_without_replacement(bytes))
     };
     text.filter(|value| !value.contains('\0'))
-        .map(|value| value.chars().take(MAX_TEXT).collect())
+}
+
+fn html_text(data: &[u8]) -> String {
+    decode_text(data)
+        .and_then(|document| {
+            html2text::config::plain()
+                .raw_mode(true)
+                .link_footnotes(false)
+                .allow_width_overflow()
+                .string_from_read(document.as_bytes(), 4096)
+                .ok()
+        })
+        .map(|text| text.trim().chars().take(MAX_TEXT).collect())
         .unwrap_or_default()
 }
 
@@ -714,10 +730,9 @@ pub(crate) fn tool(
         "read_material" => {
             let id = uuid(&args["id"])?;
             let mut document = MaterialText::load(&tx, &grant.project, &id)?;
-            if let Some(format) = document.legacy_office_format() {
+            if document.can_extract_saved_text() {
                 tx.commit()?;
-                document.extracted =
-                    document.extract_legacy_office(store, db, &grant.project, &id, format)?;
+                document.extracted = document.extract_saved_text(store, db, &grant.project, &id)?;
                 let tx = write_transaction(db)?;
                 device.authenticate(&tx)?;
                 let checked = job_grant(&tx, device, body)?;
@@ -797,23 +812,25 @@ impl MaterialText {
         .ok_or_else(|| Problem::missing("本项目中找不到这份可读资料。"))
     }
 
-    fn legacy_office_format(&self) -> Option<&'static str> {
-        if !self.extracted.is_empty() || !(1..=MAX_INPUT as i64).contains(&self.bytes) {
-            return None;
-        }
-        let suffix = Path::new(&self.name).extension()?.to_str()?;
-        ["xlsx", "pptx"]
-            .into_iter()
-            .find(|format| suffix.eq_ignore_ascii_case(format))
+    fn can_extract_saved_text(&self) -> bool {
+        self.extracted.is_empty()
+            && (1..=MAX_INPUT as i64).contains(&self.bytes)
+            && Path::new(&self.name)
+                .extension()
+                .and_then(|suffix| suffix.to_str())
+                .is_some_and(|suffix| {
+                    ["xlsx", "pptx", "html", "htm"]
+                        .iter()
+                        .any(|format| suffix.eq_ignore_ascii_case(format))
+                })
     }
 
-    fn extract_legacy_office(
+    fn extract_saved_text(
         &self,
         store: &Store,
         db: &Connection,
         project: &str,
         id: &str,
-        format: &str,
     ) -> Result<String> {
         let original = crate::project_history::version(store, db, project, id, self.revision)?;
         let mismatch = || Problem::conflict("资料原件与保存的版本不一致。");
@@ -824,14 +841,14 @@ impl MaterialText {
             Blob::Disk(file) => {
                 let mut data = Vec::new();
                 file.take(self.bytes as u64 + 1).read_to_end(&mut data)?;
-                std::borrow::Cow::Owned(data)
+                Cow::Owned(data)
             }
-            Blob::Legacy(ref data) => std::borrow::Cow::Borrowed(data.as_ref()),
+            Blob::Legacy(ref data) => Cow::Borrowed(data.as_ref()),
         };
         if document.len() as i64 != self.bytes || auth::digest(&document) != self.sha {
             return Err(mismatch());
         }
-        Ok(office::extract(format, &document).unwrap_or_default())
+        Ok(extract(&self.name, &document, false))
     }
 
     fn is_current(&self, db: &Connection, project: &str, id: &str) -> Result<bool> {
