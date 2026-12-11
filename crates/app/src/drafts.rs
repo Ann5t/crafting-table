@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,17 +32,21 @@ pub(crate) struct DraftReference {
     pub title: String,
 }
 
-/// Attachment files and one-time options stay available while the app is open.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChatChoices {
+    pub target: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub automatic_model: bool,
+    pub effort: String,
+}
+
+/// Attachments and unsubmitted work stay available while the app is open.
 #[derive(Default)]
 pub(crate) struct ComposerDraft {
     pub attachments: Vec<DraftAttachment>,
     pub references: Vec<DraftReference>,
-    pub target: Option<String>,
     pub workspace_id: Option<String>,
-    pub provider: i32,
-    pub model: String,
-    pub automatic_model: bool,
-    pub effort: String,
     pub manage_files: bool,
     pub pending: Option<Submission>,
 }
@@ -50,12 +55,7 @@ impl ComposerDraft {
     fn is_empty(&self) -> bool {
         self.attachments.is_empty()
             && self.references.is_empty()
-            && self.target.is_none()
             && self.workspace_id.is_none()
-            && self.provider == 0
-            && self.model.is_empty()
-            && !self.automatic_model
-            && self.effort.is_empty()
             && !self.manage_files
             && self.pending.is_none()
     }
@@ -74,29 +74,59 @@ struct Entry {
     attempt: Option<Attempt>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedChoices {
+    location: Location,
+    choices: ChatChoices,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Book(Vec<Entry>);
+#[serde(default, deny_unknown_fields)]
+struct Book {
+    drafts: Vec<Entry>,
+    choices: Vec<SavedChoices>,
+    preferred_devices: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredBook {
+    Current(Book),
+    DraftsOnly(Vec<Entry>),
+}
+
+impl StoredBook {
+    fn into_book(self) -> Book {
+        match self {
+            Self::Current(book) => book,
+            Self::DraftsOnly(drafts) => Book {
+                drafts,
+                ..Book::default()
+            },
+        }
+    }
+}
 
 impl Book {
     fn entry(&self, location: &Location) -> Option<&Entry> {
-        self.0
+        self.drafts
             .iter()
             .find(|entry| entry.location.same_chat(location))
     }
 
     fn edit(&mut self, location: Location, text: &str) -> bool {
         let previous = self
-            .0
+            .drafts
             .iter()
             .position(|entry| entry.location.same_chat(&location));
-        if previous.is_some_and(|index| self.0[index].text == text) {
+        if previous.is_some_and(|index| self.drafts[index].text == text) {
             return false;
         }
         if let Some(index) = previous {
-            self.0.remove(index);
+            self.drafts.remove(index);
         }
         if !text.is_empty() {
-            self.0.push(Entry {
+            self.drafts.push(Entry {
                 location,
                 text: text.to_owned(),
                 attempt: None,
@@ -106,15 +136,15 @@ impl Book {
     }
 
     fn acknowledge(&mut self, scope: &str, delivered: impl Fn(&str) -> bool) -> bool {
-        let previous = self.0.len();
-        self.0.retain(|entry| {
+        let previous = self.drafts.len();
+        self.drafts.retain(|entry| {
             entry.location.scope != scope
                 || !entry
                     .attempt
                     .as_ref()
                     .is_some_and(|attempt| delivered(&attempt.id))
         });
-        self.0.len() != previous
+        self.drafts.len() != previous
     }
 }
 
@@ -153,7 +183,11 @@ impl Drafts {
                 let loaded = platform.load_local(LocalRecord::Drafts).and_then(|stored| {
                     stored.map_or_else(
                         || Ok(Book::default()),
-                        |bytes| serde_json::from_slice(&bytes).map_err(|_| "无法读取草稿。".into()),
+                        |bytes| {
+                            serde_json::from_slice::<StoredBook>(&bytes)
+                                .map(StoredBook::into_book)
+                                .map_err(|_| "无法读取草稿。".into())
+                        },
                     )
                 });
                 let available = loaded.is_ok();
@@ -257,6 +291,57 @@ impl Drafts {
         }
     }
 
+    pub fn chat_choices(&self, location: &Location) -> ChatChoices {
+        self.book
+            .choices
+            .iter()
+            .find(|saved| saved.location.same_chat(location))
+            .map_or_else(ChatChoices::default, |saved| saved.choices.clone())
+    }
+
+    pub fn set_chat_choices(&mut self, location: Location, choices: ChatChoices) {
+        if self.chat_choices(&location) == choices {
+            return;
+        }
+        let saved = &mut Arc::make_mut(&mut self.book).choices;
+        saved.retain(|entry| !entry.location.same_chat(&location));
+        if choices != ChatChoices::default() {
+            saved.push(SavedChoices { location, choices });
+        }
+        self.changed();
+    }
+
+    pub fn bind_new_conversation(&mut self, location: &Location, conversation: &str) {
+        if location.conversation.is_empty() && !conversation.is_empty() {
+            let choices = self.chat_choices(location);
+            self.set_chat_choices(
+                Location {
+                    conversation: conversation.to_owned(),
+                    ..location.clone()
+                },
+                choices,
+            );
+            self.set_chat_choices(location.clone(), ChatChoices::default());
+        }
+    }
+
+    pub fn preferred_device(&self, scope: &str) -> Option<&str> {
+        self.book.preferred_devices.get(scope).map(String::as_str)
+    }
+
+    pub fn set_preferred_device(&mut self, scope: &str, device: Option<&str>) {
+        if self.preferred_device(scope) == device {
+            return;
+        }
+        let devices = &mut Arc::make_mut(&mut self.book).preferred_devices;
+        if let Some(device) = device {
+            devices.insert(scope.to_owned(), device.to_owned());
+        } else {
+            devices.remove(scope);
+        }
+        self.changed();
+    }
+
     pub fn stash_composer(&mut self, location: Location, draft: ComposerDraft) {
         let _ = self.take_composer(&location);
         if !draft.is_empty() || !self.text(&location).is_empty() {
@@ -272,8 +357,25 @@ impl Drafts {
         Some(self.composers.remove(index).1)
     }
 
-    pub fn acknowledge(&mut self, scope: &str, delivered: impl Fn(&str) -> bool) {
-        if Arc::make_mut(&mut self.book).acknowledge(scope, &delivered) {
+    pub fn acknowledge<'a>(&mut self, scope: &str, delivered: impl Fn(&str) -> Option<&'a str>) {
+        let started: Vec<_> = self
+            .book
+            .drafts
+            .iter()
+            .filter_map(|entry| {
+                if entry.location.scope != scope || !entry.location.conversation.is_empty() {
+                    return None;
+                }
+                Some((
+                    entry.location.clone(),
+                    delivered(&entry.attempt.as_ref()?.id)?,
+                ))
+            })
+            .collect();
+        for (location, conversation) in started {
+            self.bind_new_conversation(&location, conversation);
+        }
+        if Arc::make_mut(&mut self.book).acknowledge(scope, |id| delivered(id).is_some()) {
             self.changed();
         }
         self.composers.retain(|(location, draft)| {
@@ -281,13 +383,13 @@ impl Drafts {
                 || !draft
                     .pending
                     .as_ref()
-                    .is_some_and(|pending| delivered(&pending.id))
+                    .is_some_and(|pending| delivered(&pending.id).is_some())
         });
     }
 
     pub fn mark_attempt(&mut self, location: &Location, attempt: Attempt) -> Option<u64> {
         let entry = Arc::make_mut(&mut self.book)
-            .0
+            .drafts
             .iter_mut()
             .find(|entry| entry.location.same_chat(location))?;
         if entry.attempt.as_ref() != Some(&attempt) {
@@ -300,7 +402,7 @@ impl Drafts {
 
     pub fn clear_attempt(&mut self, location: &Location) {
         if let Some(entry) = Arc::make_mut(&mut self.book)
-            .0
+            .drafts
             .iter_mut()
             .find(|entry| entry.location.same_chat(location))
             && entry.attempt.take().is_some()
@@ -329,7 +431,7 @@ impl Drafts {
             .iter()
             .rev()
             .map(|(location, _)| location)
-            .chain(self.book.0.iter().rev().map(|entry| &entry.location))
+            .chain(self.book.drafts.iter().rev().map(|entry| &entry.location))
             .find(|location| location.scope == scope && valid(location))
             .cloned()
     }
@@ -418,6 +520,14 @@ mod tests {
         let later = prepare(b"another project notes");
         assert!(original != later);
         drafts.edit(first.clone(), "Summarize this.");
+        let choices = ChatChoices {
+            target: Some("device-id".into()),
+            provider: "codex".into(),
+            model: "specific-model".into(),
+            effort: "high".into(),
+            ..ChatChoices::default()
+        };
+        drafts.set_chat_choices(first.clone(), choices.clone());
         drafts.stash_composer(
             first.clone(),
             ComposerDraft {
@@ -431,10 +541,6 @@ mod tests {
                     },
                     title: "Project brief".into(),
                 }],
-                target: Some("device-id".into()),
-                provider: 2,
-                model: "specific-model".into(),
-                effort: "high".into(),
                 ..ComposerDraft::default()
             },
         );
@@ -465,10 +571,8 @@ mod tests {
         let restored = drafts.take_composer(&moved).unwrap();
         assert!(restored.attachments == [original]);
         assert_eq!(restored.references[0].input.revision, Some(2));
-        assert_eq!(restored.target.as_deref(), Some("device-id"));
-        assert_eq!(restored.provider, 2);
-        assert_eq!(restored.model, "specific-model");
-        assert_eq!(restored.effort, "high");
+        assert!(drafts.chat_choices(&moved) == choices);
+        assert!(drafts.chat_choices(&other) == ChatChoices::default());
         assert!(drafts.take_composer(&moved).is_none());
         let restored_blank = drafts.take_composer(&blank).unwrap();
         assert!(restored_blank.attachments == [later]);
@@ -482,7 +586,7 @@ mod tests {
         let mut book = Book::default();
         for location in [first.clone(), second.clone()] {
             book.edit(location, "待确认");
-            book.0.last_mut().unwrap().attempt = Some(Attempt {
+            book.drafts.last_mut().unwrap().attempt = Some(Attempt {
                 id: "job".into(),
                 retry_key: None,
             });
@@ -491,6 +595,53 @@ mod tests {
         assert!(book.acknowledge("one", |id| id == "job"));
         assert!(book.entry(&first).is_none());
         assert_eq!(book.entry(&second).unwrap().text, "待确认");
+    }
+
+    #[test]
+    fn settings_survive_send_and_restart_with_a_legacy_draft() {
+        let blank = place("one", "");
+        let old_book = serde_json::to_vec(&[Entry {
+            location: blank.clone(),
+            text: "第一条消息".into(),
+            attempt: Some(Attempt {
+                id: "delivered".into(),
+                retry_key: None,
+            }),
+        }])
+        .unwrap();
+        let platform = Arc::new(MemoryPlatform(std::sync::Mutex::new(old_book)));
+        let reopen = || {
+            let (signal, ready) = mpsc::channel();
+            let mut drafts = Drafts::start(platform.clone(), move || {
+                let _ = signal.send(());
+            })
+            .unwrap();
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(drafts.receive());
+            drafts
+        };
+        let mut drafts = reopen();
+        assert_eq!(drafts.text(&blank), "第一条消息");
+        let choices = ChatChoices {
+            provider: "deepseek".into(),
+            model: "deepseek-flash".into(),
+            effort: "high".into(),
+            target: Some("worker".into()),
+            ..ChatChoices::default()
+        };
+        drafts.set_chat_choices(blank.clone(), choices.clone());
+        drafts.set_preferred_device("one", Some("center"));
+        drafts.acknowledge("one", |id| (id == "delivered").then_some("chat"));
+        drafts.finish();
+
+        let mut drafts = reopen();
+        assert!(drafts.chat_choices(&blank) == ChatChoices::default());
+        assert_eq!(drafts.text(&blank), "");
+        assert!(drafts.chat_choices(&place("one", "chat")) == choices);
+        assert!(drafts.chat_choices(&place("another", "chat")) == ChatChoices::default());
+        assert_eq!(drafts.preferred_device("one"), Some("center"));
+        assert_eq!(drafts.preferred_device("another"), None);
+        drafts.finish();
     }
     #[derive(Default)]
     struct MemoryPlatform(std::sync::Mutex<Vec<u8>>);
@@ -542,7 +693,9 @@ mod tests {
         assert!(!drafts.awaiting(revision));
 
         let bytes = platform.load_local(LocalRecord::Drafts).unwrap().unwrap();
-        let book = serde_json::from_slice::<Book>(&bytes).unwrap();
+        let book = serde_json::from_slice::<StoredBook>(&bytes)
+            .unwrap()
+            .into_book();
         assert_eq!(
             book.entry(&key).unwrap().attempt.as_ref().unwrap().id,
             "stable-request"
@@ -552,7 +705,9 @@ mod tests {
         drafts.edit(key.clone(), "最后编辑");
         drafts.finish();
         let bytes = platform.load_local(LocalRecord::Drafts).unwrap().unwrap();
-        let book = serde_json::from_slice::<Book>(&bytes).unwrap();
+        let book = serde_json::from_slice::<StoredBook>(&bytes)
+            .unwrap()
+            .into_book();
         assert_eq!(book.entry(&key).unwrap().text, "最后编辑");
         assert!(book.entry(&key).unwrap().attempt.is_none());
     }

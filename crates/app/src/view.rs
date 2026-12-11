@@ -666,27 +666,40 @@ fn device_icon(device: &Device) -> &str {
     }
 }
 
-pub(crate) fn chat_devices(state: &State, targets: &[String]) -> ModelRc<crate::DeviceChoice> {
+pub(crate) fn chat_devices(
+    state: &State,
+    targets: &[String],
+    preferred: Option<&str>,
+) -> ModelRc<crate::DeviceChoice> {
     rows(
         std::iter::once(crate::DeviceChoice {
-            label: format!("自动（优先{}）", device_name(state, "center")).into(),
+            label: format!(
+                "自动（优先 {}）",
+                device_name(state, preferred.unwrap_or("center"))
+            )
+            .into(),
             short: "自动".into(),
             icon: "auto".into(),
         })
-        .chain(
-            targets
-                .iter()
-                .filter_map(|id| state.devices.iter().find(|device| device.id == *id))
-                .map(|device| crate::DeviceChoice {
-                    label: device_label(state, device).into(),
-                    short: device_name(state, &device.id)
-                        .rsplit(" · ")
-                        .next()
-                        .unwrap_or(&device.id)
-                        .into(),
-                    icon: device_icon(device).into(),
-                }),
-        )
+        .chain(targets.iter().map(|id| {
+            let Some(device) = state.devices.iter().find(|device| device.id == *id) else {
+                return crate::DeviceChoice {
+                    label: "已保存的设备（不可用）".into(),
+                    short: "不可用".into(),
+                    icon: "auto".into(),
+                };
+            };
+            crate::DeviceChoice {
+                label: device_label(state, device).into(),
+                short: if id == "center" {
+                    "中枢"
+                } else {
+                    device_name(state, id).rsplit(" · ").next().unwrap_or(id)
+                }
+                .into(),
+                icon: device_icon(device).into(),
+            }
+        }))
         .collect(),
     )
 }
@@ -709,7 +722,7 @@ pub(crate) fn provider_icon<'a>(state: &'a State, provider: &str) -> &'a str {
     )
 }
 
-fn device_label(state: &State, device: &Device) -> String {
+pub(crate) fn device_label(state: &State, device: &Device) -> String {
     if device.online {
         device_name(state, &device.id).to_owned()
     } else {

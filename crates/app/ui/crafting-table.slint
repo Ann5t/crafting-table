@@ -1,4 +1,4 @@
-import { AboutSlint, ScrollView } from "std-widgets.slint";
+import { AboutSlint, ScrollView, Slider } from "std-widgets.slint";
 import { MessageBlock, RichMessage } from "rich-message.slint";
 export { MessageBlock, MessageBlockKind, MessageCell, MessageSpan, MessageTableRow, MessageTask } from "rich-message.slint";
 import {
@@ -15,9 +15,9 @@ export enum Action {
     save-reply-material, save-attachment-material, save-pages-material, save-output-material,
     rename-material, trash-material, restore-material, set-access,
     download-zip, download-page, save-models,
-    save-model-preset, edit-model-preset, cancel-model-preset, default-model-preset, remove-model-preset, choose-request-preset,
+    save-model-preset, edit-model-preset, default-model-preset, remove-model-preset, choose-request-preset,
     archive-conversation, search, search-more, open-search-result, cite-search-result,
-    choose-default-provider, choose-default-model, choose-default-effort, refresh-models, save-model-key, clear-model-key,
+    read-automatic-options, choose-default-provider, choose-default-model, choose-default-effort, refresh-models, save-model-key, clear-model-key,
     material-history, replace-material, preview-version, download-version, download-reference, research-with-version,
     project-timeline, more-project-timeline, record-timeline, browse-external-sources,
     add-external-source, remove-external-source, begin-research, choose-research-operation,
@@ -26,7 +26,7 @@ export enum Action {
     open-activity, select-activity, stop-subagent,
     codex-login, codex-status, cloud-codex-login, cloud-codex-cancel, cloud-codex-open, cloud-codex-logout,
     choose-request-provider, choose-request-model, choose-request-effort, load-request-models,
-    choose-request-target, choose-workspace,
+    choose-request-target, choose-automatic-device, choose-workspace,
     set-followup, check-followup, enable-assistant-notifications, retry-elsewhere,
     open-device-capabilities, toggle-device-capability, rename-device-capability, enable-local-executor, save-display-icon
 }
@@ -34,7 +34,7 @@ export enum Action {
 export enum ChatOption { closed, device, connection, model, effort }
 export enum Pane { conversation, materials, source, search, versions, timeline, sources, research, assign }
 export enum NameDialog { closed, project, material, device, capability, model-key, delete-project }
-export enum SettingsTab { center, models, devices, sync, notifications, about }
+export enum SettingsTab { home, defaults, models, model-connection, presets, preset-editor, center, devices, notifications }
 export enum MediaKind { none, pdf, image, pages, document, file }
 
 export struct ReferencePreview {
@@ -1464,15 +1464,85 @@ component ChatChoiceButton inherits ChoiceChip {
 component ChatControlButton inherits ActionButton {
     in property <string> shape;
     in property <string> value;
+    in property <bool> edge;
     framed: false;
     tonal: true;
+    flush-right: root.edge;
     focus-on-click: false;
-    label-size: 0.9rem;
-    side-padding: Theme.tight-gap;
+    label-size: root.edge ? 0.82rem : 0.9rem;
+    side-padding: root.edge ? 3px : Theme.tight-gap;
     label: root.value;
     leading-icon: root.shape;
     icon-size: 15px;
+    button-height: root.edge ? 32px : Theme.control-height;
+}
 
+component EffortSlider inherits VerticalLayout {
+    in property <[string]> levels;
+    in property <int> index: -1;
+    in property <bool> enabled;
+    property <float> position: max(0, root.index);
+    callback selected(int);
+    spacing: 0px;
+
+    if root.levels.length > 1 : Rectangle {
+        height: Theme.mobile ? 42px : 32px;
+        Slider {
+            width: parent.width;
+            height: parent.height;
+            minimum: 0;
+            maximum: root.levels.length - 1;
+            step: 1;
+            value <=> root.position;
+            enabled: root.enabled;
+            accessible-label: "思考强度档位";
+            accessible-value: root.levels[round(self.value)];
+            released(value) => {
+                self.value = round(value);
+                root.selected(round(value));
+            }
+        }
+        if Theme.mobile : TouchArea {
+            // Keep the IME focused and snap the thumb to a real level while dragging.
+            enabled: root.enabled;
+            function move-thumb() {
+                let ratio = clamp((self.mouse-x - 10px) / max(1px, self.width - 20px), 0, 1);
+                root.position = round(ratio * (root.levels.length - 1));
+            }
+            moved => { if self.pressed { self.move-thumb(); } }
+            pointer-event(event) => {
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                    self.move-thumb();
+                }
+                if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                    root.selected(round(root.position));
+                }
+            }
+        }
+    }
+    changed index => { root.position = max(0, root.index); }
+    HorizontalLayout {
+        spacing: 0px;
+        for label[level] in root.levels : ActionButton {
+            label: label;
+            side-padding: 2px;
+            label-size: 0.86rem;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            framed: false;
+            selected: root.index == level;
+            enabled: root.enabled;
+            focus-on-click: false;
+            pressed => { root.selected(level); }
+        }
+    }
+}
+
+component SettingsLink inherits ActionButton {
+    align-left: true;
+    framed: false;
+    trailing-icon: Icons.chevron-right;
+    side-padding: Theme.tight-gap;
 }
 
 component ChatOptions inherits Rectangle {
@@ -1488,7 +1558,7 @@ component ChatOptions inherits Rectangle {
     in property <[ModelGroup]> model-groups;
     in property <ModelGroup> active-model-group;
     in property <[ModelPresetItem]> presets;
-    in property <bool> default-available;
+    in property <bool> edge;
     in property <string> connection;
     in property <string> connection-icon;
     in property <string> connection-short;
@@ -1498,15 +1568,18 @@ component ChatOptions inherits Rectangle {
     in property <[string]> efforts;
     in property <string> effort-short;
     in property <string> effort-status;
+    in property <string> effort-auto-label;
+    in property <bool> effort-overridden;
     in property <int> effort-choice;
     in property <bool> busy;
     in property <length> rail-width;
-    property <length> step: (Theme.mobile ? Theme.touch-height : Theme.control-height) + Theme.tight-gap;
+    property <length> step: (root.edge ? Theme.touch-height : Theme.control-height) + Theme.tight-gap;
     property <length> margin: Theme.gap;
     property <string> device-label: root.devices.length > root.target ? root.devices[root.target].label : "自动选择";
     property <string> device-icon: root.devices.length > root.target ? root.devices[root.target].icon : "auto";
     property <string> device-short: root.devices.length > root.target ? root.devices[root.target].short : "自动";
-    property <string> effort-label: root.efforts.length > root.effort-choice ? root.efforts[root.effort-choice] : root.effort-status;
+    property <string> effort-label: root.effort-choice >= 0 && root.efforts.length > root.effort-choice
+        ? root.efforts[root.effort-choice] : root.effort-short;
     callback action(Action, string, int);
 
     rail := ScrollView {
@@ -1532,9 +1605,10 @@ component ChatOptions inherits Rectangle {
             ] : ChatControlButton {
                 width: root.rail-width;
                 height: root.step - Theme.tight-gap;
-                shape: control.icon;
+                shape: root.edge ? "" : control.icon;
+                edge: root.edge;
                 value: control.caption;
-                touch-target: Theme.mobile;
+                touch-target: root.edge;
                 enabled: !root.busy;
                 selected: root.option == control.option;
                 accessible-label: control.title + " · " + control.value;
@@ -1610,8 +1684,8 @@ component ChatOptions inherits Rectangle {
                     enabled: !root.busy;
                 }
                 if root.option == ChatOption.connection : HorizontalChoices {
-                    if root.default-available : ChatChoiceButton {
-                        label: "随新对话默认";
+                    ChatChoiceButton {
+                        label: "自动";
                         selected: root.provider-choice == 0;
                         enabled: !root.busy;
                         pressed => {
@@ -1666,15 +1740,23 @@ component ChatOptions inherits Rectangle {
                     text: root.effort-status;
                     wrap: word-wrap;
                 }
-                if root.option == ChatOption.effort && root.efforts.length > 0 : HorizontalChoices {
-                    for effort[index] in root.efforts : ChatChoiceButton {
-                        label: effort;
-                        selected: root.effort-choice == index;
-                        enabled: !root.busy;
+                if root.option == ChatOption.effort && root.efforts.length > 0 : EffortSlider {
+                    levels: root.efforts;
+                    index: root.effort-choice;
+                    enabled: !root.busy;
+                    selected(index) => { root.action(Action.choose-request-effort, "", index); }
+                }
+                if root.option == ChatOption.effort : HorizontalLayout {
+                    alignment: start;
+                    if root.effort-overridden : ActionButton {
+                        label: "恢复自动";
+                        framed: false;
                         pressed => {
-                            root.action(Action.choose-request-effort, "", index);
-                            root.option = ChatOption.closed;
+                            root.action(Action.choose-request-effort, "", -1);
                         }
+                    }
+                    if !root.effort-overridden && root.effort-auto-label != "自动" : Detail {
+                        text: root.effort-auto-label;
                     }
                 }
             }
@@ -1683,16 +1765,16 @@ component ChatOptions inherits Rectangle {
 }
 
 component AttachmentSourceButton inherits ActionButton {
-    in property <styled-text> hint;
-    icon-disc: 34px;
-    framed: true;
+    icon-size: 18px;
+    min-width: 0px;
+    framed: false;
     touch-target: true;
-    Tooltip { text: root.hint; }
+    focus-on-click: false;
+    Tooltip { text: @markdown("\{root.label}"); }
 }
 
 component Composer inherits Surface {
     in-out property <string> draft;
-    in-out property <bool> attachment-menu-open;
     in-out property <ChatOption> chat-option;
     in property <string> stop-job;
     in property <bool> has-attachments;
@@ -1704,7 +1786,6 @@ component Composer inherits Surface {
     in property <[string]> references;
     in property <bool> busy;
     in property <bool> mobile;
-    in property <length> page-width;
     in property <length> available-height;
     in property <bool> keyboard-open;
     in property <bool> ime-composing;
@@ -1721,23 +1802,29 @@ component Composer inherits Surface {
     property <bool> editor-expanded;
     property <length> editor-font: 1rem * Theme.body-text-scale;
     property <length> editor-inset: Theme.gap;
+    property <length> side-control-width: min(42px, root.width *
+        (root.dictation-available || root.stop-job != "" ? 0.109 : 0.12));
+    property <int> source-count: (root.attachments-available ? 1 : 0) +
+        (root.photo-picker-available ? 1 : 0) + (root.camera-available ? 1 : 0);
+    property <int> footer-count: 1 + (root.dictation-available ? 1 : 0) + (root.stop-job == "" ? 0 : 1);
+    property <length> controls-height: root.mobile ? Theme.touch-height : Theme.control-height;
     property <length> line-height: reference-line.preferred-height;
     property <bool> wrapped: root.draft != "" && draft-measurement.preferred-height > root.line-height + 1px;
-    property <length> draft-min-height: max(Theme.control-height, root.line-height + 2 * root.editor-inset);
+    property <length> draft-min-height: max(root.controls-height, root.line-height + 2 * root.editor-inset);
     property <length> draft-height-limit: max(root.draft-min-height,
         min(root.available-height * (root.editor-expanded ? 0.53 : 0.28),
             (root.editor-expanded ? 12 : root.mobile ? 3 : 5) * root.line-height + 2 * root.editor-inset));
     property <length> draft-height: root.editor-expanded ? root.draft-height-limit :
         clamp(draft-measurement.preferred-height + 2 * root.editor-inset, root.draft-min-height, root.draft-height-limit);
-    property <length> expand-height: root.wrapped ? (root.mobile ? Theme.control-height : 28px) : 0px;
+    property <length> expand-height: root.wrapped ? (root.mobile ? Theme.touch-height : 28px) : 0px;
     property <bool> manage-references;
-    property <bool> attachment-sources: root.camera-available || root.photo-picker-available;
     callback action(Action, string, int);
     callback draft-edited(string);
     callback dictation-toggle;
     callback dictation-download;
     callback dictation-cancel;
-    background: root.file-hovered ? Theme.selected : Theme.surface;
+    background: root.mobile ? transparent : root.file-hovered ? Theme.selected : Theme.surface;
+    border-width: root.mobile ? 0px : 1px;
     border-color: root.file-hovered || editor.has-focus ? Theme.focus : Theme.line;
     height: contents.preferred-height;
     vertical-stretch: 0;
@@ -1753,94 +1840,17 @@ component Composer inherits Surface {
         visible: false;
         text: root.draft;
         font-size: root.editor-font;
-        width: max(1px, root.page-width - 4px - 2 * root.editor-inset);
+        width: max(1px, editor-frame.width - 2 * root.editor-inset);
         wrap: word-wrap;
     }
 
     contents := VerticalLayout {
         alignment: start;
-        padding: 2px;
+        padding: root.mobile ? 0px : 2px;
         spacing: Theme.tight-gap;
-        Rectangle {
-            height: root.draft-height + root.expand-height;
-            vertical-stretch: 0;
-            editor := TextEdit {
-                y: 0px;
-                width: parent.width;
-                height: root.draft-height;
-                enabled: !root.busy;
-                borderless: true;
-                inset: root.editor-inset;
-                text <=> root.draft;
-                placeholder-text: root.file-hovered ? "放开添加附件" : "写消息";
-                accessible-label: "消息";
-                font-size: root.editor-font;
-                edited(text) => { root.draft-edited(text); }
-                key-pressed(event) => {
-                    if event.text == Key.Escape && root.dictation-stage != DictationStage.idle {
-                        root.dictation-cancel();
-                        return accept;
-                    }
-                    if event.text == Key.Escape && root.chat-option != ChatOption.closed {
-                        root.chat-option = ChatOption.closed;
-                        return accept;
-                    }
-                    if !root.mobile && event.text == Key.Return &&
-                        !event.modifiers.shift && !event.modifiers.alt && !event.modifiers.meta {
-                        if root.can-send && !root.ime-composing && !event.repeat { root.action(Action.submit, "", 0); }
-                        return accept;
-                    }
-                    return reject;
-                }
-            }
-            if root.wrapped : ActionButton {
-                x: parent.width - self.width;
-                y: root.draft-height;
-                width: Theme.touch-height;
-                height: root.expand-height;
-                label: root.editor-expanded ? "收起编辑框" : "展开编辑框";
-                icon-path: root.editor-expanded ? Icons.editor-collapse : Icons.editor-expand;
-                icon-size: 16px;
-                focus-on-click: false;
-                enabled: !root.busy;
-                accessible-expandable: true;
-                accessible-expanded: root.editor-expanded;
-                accessible-action-expand => { if !root.busy { root.editor-expanded = true; } }
-                pressed => {
-                    root.editor-expanded = !root.editor-expanded;
-                    if root.editor-expanded && !editor.has-focus { editor.focus(); }
-                }
-                Tooltip { text: root.editor-expanded ? @markdown("收起编辑框") : @markdown("展开编辑框"); }
-            }
-        }
         if root.draft-status != "" && !root.keyboard-open && !(root.mobile && editor.has-focus) : Detail {
             text: root.draft-status;
             overflow: elide;
-        }
-        if root.mobile && root.attachment-menu-open && root.attachment-sources : HorizontalLayout {
-            alignment: start;
-            spacing: Theme.tight-gap;
-            AttachmentSourceButton {
-                label: "选文件";
-                hint: @markdown("选文件");
-                icon-path: Icons.file;
-                enabled: !root.busy;
-                pressed => { root.attachment-menu-open = false; root.action(Action.attach, "", 0); }
-            }
-            if root.camera-available : AttachmentSourceButton {
-                label: "拍照";
-                hint: @markdown("拍照");
-                icon-path: Icons.camera;
-                enabled: !root.busy;
-                pressed => { root.attachment-menu-open = false; root.action(Action.take-photo, "", 0); }
-            }
-            if root.photo-picker-available : AttachmentSourceButton {
-                label: "图库";
-                hint: @markdown("图库");
-                icon-path: Icons.photo;
-                enabled: !root.busy;
-                pressed => { root.attachment-menu-open = false; root.action(Action.choose-photos, "", 0); }
-            }
         }
         if root.references.length > 0 : VerticalLayout {
             spacing: 3px;
@@ -1892,65 +1902,148 @@ component Composer inherits Surface {
                 Tooltip { text: @markdown("取消语音输入"); }
             }
         }
-        HorizontalLayout {
-            padding-left: Theme.tight-gap;
-            padding-right: Theme.tight-gap;
-            spacing: Theme.tight-gap;
-            if root.attachments-available : ActionButton {
-                label: "添加附件";
-                icon-path: Icons.paperclip;
-                icon-disc: root.mobile ? 34px : 0px;
-                touch-target: root.mobile;
-                enabled: !root.busy;
-                focus-on-click: false;
-                selected: root.attachment-menu-open;
-                accessible-expandable: root.attachment-sources;
-                accessible-expanded: root.attachment-menu-open;
-                accessible-action-expand => {
-                    if !root.busy && root.attachment-sources { root.attachment-menu-open = true; }
-                }
-                pressed => {
-                    if root.attachment-sources {
-                        root.attachment-menu-open = !root.attachment-menu-open;
-                    } else {
-                        root.action(Action.attach, "", 0);
+        Rectangle {
+            height: root.draft-height + root.expand-height +
+                (root.mobile ? 0px : footer.preferred-height + Theme.tight-gap);
+            vertical-stretch: 0;
+            editor-frame := Surface {
+                x: root.mobile ? root.side-control-width * root.source-count : 0px;
+                y: root.mobile ? root.expand-height : 0px;
+                width: max(0px, parent.width - self.x - (root.mobile ? footer.width : 0px));
+                height: root.draft-height;
+                background: !root.mobile ? transparent : root.file-hovered ? Theme.selected : Theme.surface;
+                border-width: root.mobile ? 1px : 0px;
+                border-color: root.file-hovered || editor.has-focus ? Theme.focus : Theme.line;
+                border-radius: Theme.control-radius;
+                editor := TextEdit {
+                    width: parent.width;
+                    height: parent.height;
+                    enabled: !root.busy;
+                    borderless: true;
+                    inset: root.editor-inset;
+                    text <=> root.draft;
+                    placeholder-text: root.file-hovered ? "放开添加附件" : "写消息";
+                    accessible-label: "消息";
+                    font-size: root.editor-font;
+                    edited(text) => { root.draft-edited(text); }
+                    key-pressed(event) => {
+                        if event.text == Key.Escape && root.dictation-stage != DictationStage.idle {
+                            root.dictation-cancel();
+                            return accept;
+                        }
+                        if event.text == Key.Escape && root.chat-option != ChatOption.closed {
+                            root.chat-option = ChatOption.closed;
+                            return accept;
+                        }
+                        if !root.mobile && event.text == Key.Return &&
+                            !event.modifiers.shift && !event.modifiers.alt && !event.modifiers.meta {
+                            if root.can-send && !root.ime-composing && !event.repeat { root.action(Action.submit, "", 0); }
+                            return accept;
+                        }
+                        return reject;
                     }
                 }
-                Tooltip { text: @markdown("添加附件"); }
             }
-            Rectangle { horizontal-stretch: 1; }
-            if root.dictation-available : ActionButton {
-                label: root.dictation-stage == DictationStage.recording ? "停止录音并转文字" : "语音输入";
-                icon-path: root.dictation-stage == DictationStage.recording ? Icons.stop : Icons.microphone;
-                selected: root.dictation-stage != DictationStage.idle;
-                enabled: !root.busy && (root.dictation-stage == DictationStage.idle ||
-                    root.dictation-stage == DictationStage.setup || root.dictation-stage == DictationStage.recording);
-                pressed => { root.dictation-toggle(); }
-                Tooltip {
-                    text: root.dictation-stage == DictationStage.recording ? @markdown("停止录音") : @markdown("语音输入");
+            if root.wrapped : ActionButton {
+                x: root.mobile ? editor-frame.x : parent.width - self.width;
+                y: root.mobile ? 0px : root.draft-height;
+                width: Theme.touch-height;
+                height: root.expand-height;
+                label: root.editor-expanded ? "收起编辑框" : "展开编辑框";
+                icon-path: root.editor-expanded ? Icons.editor-collapse : Icons.editor-expand;
+                icon-size: 16px;
+                touch-target: root.mobile;
+                focus-on-click: false;
+                enabled: !root.busy;
+                accessible-expandable: true;
+                accessible-expanded: root.editor-expanded;
+                accessible-action-expand => { if !root.busy { root.editor-expanded = true; } }
+                pressed => {
+                    root.editor-expanded = !root.editor-expanded;
+                    if root.editor-expanded && !editor.has-focus { editor.focus(); }
+                }
+                Tooltip { text: root.editor-expanded ? @markdown("收起编辑框") : @markdown("展开编辑框"); }
+            }
+            if root.mobile : HorizontalLayout {
+                x: 0px;
+                y: parent.height - self.height;
+                width: editor-frame.x;
+                height: root.controls-height;
+                if root.attachments-available : AttachmentSourceButton {
+                    label: "文件";
+                    icon-path: Icons.file;
+                    width: root.side-control-width;
+                    enabled: !root.busy;
+                    pressed => { root.action(Action.attach, "", 0); }
+                }
+                if root.photo-picker-available : AttachmentSourceButton {
+                    label: "图片";
+                    icon-path: Icons.photo;
+                    width: root.side-control-width;
+                    enabled: !root.busy;
+                    pressed => { root.action(Action.choose-photos, "", 0); }
+                }
+                if root.camera-available : AttachmentSourceButton {
+                    label: "拍照";
+                    icon-path: Icons.camera;
+                    width: root.side-control-width;
+                    enabled: !root.busy;
+                    pressed => { root.action(Action.take-photo, "", 0); }
                 }
             }
-            if root.stop-job != "" : ActionButton {
-                label: "停止回复";
-                icon-path: Icons.stop;
-                icon-disc: root.mobile ? 34px : 0px;
-                touch-target: root.mobile;
-                framed: true;
-                enabled: !root.busy;
-                focus-on-click: false;
-                pressed => { root.action(Action.stop-reply, root.stop-job, 0); }
-                Tooltip { text: @markdown("停止回复"); }
-            }
-            ActionButton {
-                label: "发送消息";
-                icon-path: Icons.send;
-                icon-disc: root.mobile ? 34px : 0px;
-                touch-target: root.mobile;
-                primary: true;
-                enabled: root.can-send || (root.mobile && !root.busy && !root.dictating && editor.has-preedit);
-                pressed => { if root.can-send { root.action(Action.submit, "", 0); } }
-                Tooltip {
-                    text: root.mobile ? @markdown("发送") : @markdown("Enter 发送 · Shift+Enter 换行");
+            footer := HorizontalLayout {
+                x: parent.width - self.width;
+                y: parent.height - self.height;
+                width: root.mobile ? root.side-control-width * root.footer-count : parent.width;
+                height: root.mobile ? root.controls-height : self.preferred-height;
+                padding-left: root.mobile ? 0px : Theme.tight-gap;
+                padding-right: root.mobile ? 0px : Theme.tight-gap;
+                spacing: root.mobile ? 0px : Theme.tight-gap;
+                if !root.mobile && root.attachments-available : ActionButton {
+                    label: "添加附件";
+                    icon-path: Icons.paperclip;
+                    enabled: !root.busy;
+                    focus-on-click: false;
+                    pressed => { root.action(Action.attach, "", 0); }
+                    Tooltip { text: @markdown("添加附件"); }
+                }
+                if !root.mobile : Rectangle { horizontal-stretch: 1; }
+                if root.dictation-available : ActionButton {
+                    label: root.dictation-stage == DictationStage.recording ? "停止录音并转文字" : "语音输入";
+                    icon-path: root.dictation-stage == DictationStage.recording ? Icons.stop : Icons.microphone;
+                    min-width: root.mobile ? root.side-control-width : Theme.target-height(1rem, self.touch-target);
+                    selected: root.dictation-stage != DictationStage.idle;
+                    enabled: !root.busy && (root.dictation-stage == DictationStage.idle ||
+                        root.dictation-stage == DictationStage.setup || root.dictation-stage == DictationStage.recording);
+                    pressed => { root.dictation-toggle(); }
+                    Tooltip {
+                        text: root.dictation-stage == DictationStage.recording ? @markdown("停止录音") : @markdown("语音输入");
+                    }
+                }
+                if root.stop-job != "" : ActionButton {
+                    label: "停止回复";
+                    icon-path: Icons.stop;
+                    icon-disc: root.mobile ? min(32px, root.side-control-width) : 0px;
+                    min-width: root.mobile ? root.side-control-width : Theme.target-height(1rem, self.touch-target);
+                    touch-target: root.mobile;
+                    framed: true;
+                    enabled: !root.busy;
+                    focus-on-click: false;
+                    pressed => { root.action(Action.stop-reply, root.stop-job, 0); }
+                    Tooltip { text: @markdown("停止回复"); }
+                }
+                ActionButton {
+                    label: "发送消息";
+                    icon-path: Icons.send;
+                    icon-disc: root.mobile ? min(32px, root.side-control-width) : 0px;
+                    min-width: root.mobile ? root.side-control-width : Theme.target-height(1rem, self.touch-target);
+                    touch-target: root.mobile;
+                    primary: true;
+                    enabled: root.can-send || (root.mobile && !root.busy && !root.dictating && editor.has-preedit);
+                    pressed => { if root.can-send { root.action(Action.submit, "", 0); } }
+                    Tooltip {
+                        text: root.mobile ? @markdown("发送") : @markdown("Enter 发送 · Shift+Enter 换行");
+                    }
                 }
             }
         }
@@ -2210,9 +2303,9 @@ export component MainWindow inherits Window {
     in property <[DeviceChoice]> target-devices: [{label: "自动选择", short: "自动", icon: "auto"}];
     in property <string> request-connection: "模型连接";
     in property <string> request-connection-icon: "link";
-    in property <string> request-connection-short: "连接";
-    in property <string> request-model-short: "模型";
-    in property <string> request-effort-short: "强度";
+    in property <string> request-connection-short: "自动";
+    in property <string> request-model-short: "自动";
+    in property <string> request-effort-short: "自动";
     in property <string> setting-provider-id;
     in property <string> setting-provider-name;
     in property <string> setting-provider-icon;
@@ -2222,15 +2315,20 @@ export component MainWindow inherits Window {
     in property <[IconChoice]> connection-icon-choices;
     in property <[ModelGroup]> request-model-groups;
     in property <ModelGroup> request-active-model-group;
-    in property <bool> request-default-available;
     in property <string> request-default-model;
     in property <string> request-model-status;
     in property <string> request-effort;
     in property <[string]> request-effort-labels;
     in property <string> request-effort-status;
-    in property <int> request-effort-choice;
+    in property <int> request-effort-choice: -1;
+    in property <string> request-effort-auto-label: "自动";
+    in property <[string]> automatic-device-labels: ["由中枢分配"];
+    in-out property <int> automatic-device-choice;
     in property <bool> file-messages;
     in property <[ProviderSection]> model-provider-sections;
+    in property <[string]> available-provider-labels;
+    in property <[int]> available-provider-indices;
+    in property <int> available-provider-choice: -1;
     in property <string> chat-default-summary;
     in property <[ModelPresetItem]> model-presets;
     in property <[ModelPresetItem]> request-model-presets;
@@ -2243,10 +2341,11 @@ export component MainWindow inherits Window {
     in property <string> default-effort;
     in property <bool> default-effort-edited;
     in property <[string]> default-effort-labels;
-    in property <int> default-effort-choice;
+    in property <int> default-effort-choice: -1;
     in property <string> default-effort-status;
     in property <bool> custom-model;
     in property <string> model-catalog-status;
+    in property <bool> setting-models-can-fetch;
     in property <bool> model-managed;
     in property <bool> model-configured;
     in property <bool> codex-local-login;
@@ -2311,13 +2410,12 @@ export component MainWindow inherits Window {
     in-out property <string> default-compatible-model;
     in-out property <int> default-provider;
     in-out property <bool> settings-open: true;
-    in-out property <SettingsTab> settings-tab: SettingsTab.center;
+    in-out property <SettingsTab> settings-tab: SettingsTab.home;
     in-out property <string> model-key;
     in-out property <string> model-base-url;
     in property <string> model-saved-base-url;
     in property <bool> model-custom-endpoint;
     in property <bool> model-can-save: true;
-    in property <bool> model-is-default;
     in-out property <bool> nav-open;
     in-out property <bool> sidebar-collapsed;
     in-out property <bool> trash-open;
@@ -2413,16 +2511,24 @@ export component MainWindow inherits Window {
         clamp(root.workspace-width * 0.46, 340px, 620px) : 0px;
     property <length> side-panel-width: max(root.reference-panel-width, root.activity-panel-width);
     property <length> chat-width: root.workspace-width - root.side-panel-width;
-    property <length> option-rail-width: root.phone-chat ? 86px : 98px;
-    property <length> timeline-gutter: root.showing-composer ? root.option-rail-width + Theme.gap : 0px;
+    property <length> option-rail-width: root.phone-chat ? 60px : 98px;
     property <length> chat-page-width: min(Theme.page-width, max(0px, root.chat-width - 2 * root.chat-inset));
     property <string> composer-stop-job: root.showing-composer && root.turns.length > 0 &&
         root.turns[root.turns.length - 1].stop-reply ? root.turns[root.turns.length - 1].id : "";
     property <bool> showing-project: root.connected && !root.settings-open &&
         !root.showing-navigation && !root.dot-open && root.selected-project != "" &&
         root.pane != Pane.search && root.pane != Pane.assign;
-    property <bool> show-all-models;
     property <bool> show-local-codex;
+    out property <bool> editing-model: root.settings-open && (root.settings-tab == SettingsTab.defaults ||
+        root.settings-tab == SettingsTab.model-connection || root.settings-tab == SettingsTab.preset-editor);
+    property <string> settings-title: root.settings-tab == SettingsTab.defaults ? "新对话自动选项" :
+        root.settings-tab == SettingsTab.models ? "模型连接" :
+        root.settings-tab == SettingsTab.model-connection ? root.setting-provider-name :
+        root.settings-tab == SettingsTab.presets ? "模型方案" :
+        root.settings-tab == SettingsTab.preset-editor ? (root.preset-edit-id == "" ? "新建方案" : "编辑方案") :
+        root.settings-tab == SettingsTab.center ? "中枢连接" :
+        root.settings-tab == SettingsTab.devices ? "执行设备" :
+        root.settings-tab == SettingsTab.notifications ? "助手通知" : "设置";
     out property <bool> showing-composer: root.connected && !root.settings-open && !root.showing-navigation &&
         root.pane == Pane.conversation && (!root.history-archived || root.selected-thread != "") &&
         (!root.preview-open || root.reference-panel-width > 0px) &&
@@ -2434,13 +2540,12 @@ export component MainWindow inherits Window {
     property <bool> phone-chat: root.use-window-insets && root.connected && !root.settings-open &&
         root.pane == Pane.conversation;
     property <bool> show-model-setup: root.turns.length == 0 && !root.history-archived &&
-        root.request-model-groups.length == 0 && !root.request-default-available;
+        root.request-model-groups.length == 0;
     property <bool> can-followup: root.followup-status != "" && !root.history-archived && root.focused-job == "";
     property <bool> can-jump-to-latest: !root.follow-latest && root.focused-job == "" && root.turns.length > 0;
     property <bool> chat-actions-open;
     property <bool> project-actions-open;
     in-out property <ChatOption> chat-option;
-    in-out property <bool> attachment-menu-open;
     property <bool> icon-dialog-open;
     property <bool> icon-for-provider;
     property <string> icon-dialog-id;
@@ -2454,7 +2559,7 @@ export component MainWindow inherits Window {
     out property <bool> mobile-back-available: root.use-window-insets &&
         (root.icon-dialog-open || root.about-open || root.name-dialog != NameDialog.closed ||
          root.preview-open || root.activity-open || root.chat-option != ChatOption.closed ||
-         root.attachment-menu-open || root.chat-actions-open || root.project-actions-open ||
+         root.chat-actions-open || root.project-actions-open ||
          (root.connected && (root.settings-open || root.pane != Pane.conversation ||
                              root.focused-job != "" || !root.nav-open || root.history-archived)));
     callback back-availability-changed(bool);
@@ -2471,12 +2576,11 @@ export component MainWindow inherits Window {
             root.preview-open = false;
         } else if root.activity-open {
             root.activity-open = false;
-        } else if root.chat-option != ChatOption.closed || root.attachment-menu-open ||
+        } else if root.chat-option != ChatOption.closed ||
                 root.chat-actions-open || root.project-actions-open {
             root.close-options();
         } else if root.settings-open && root.connected {
-            root.settings-open = false;
-            root.nav-open = false;
+            root.back-from-settings();
         } else if root.pane == Pane.versions {
             root.pane = Pane.materials;
         } else if root.pane != Pane.conversation {
@@ -2575,13 +2679,32 @@ export component MainWindow inherits Window {
     function close-options() {
         root.chat-actions-open = false;
         root.project-actions-open = false;
-        root.attachment-menu-open = false;
         root.chat-option = ChatOption.closed;
     }
 
     function close-reference() {
         if root.showing-reference { root.preview-open = false; }
         root.activity-open = false;
+    }
+
+    function open-settings-home() {
+        root.settings-tab = SettingsTab.home;
+        root.settings-open = true;
+    }
+
+    function back-from-settings() {
+        if root.settings-tab == SettingsTab.home {
+            root.settings-open = false;
+        } else if root.settings-tab == SettingsTab.model-connection {
+            root.settings-tab = SettingsTab.models;
+        } else if root.settings-tab == SettingsTab.preset-editor {
+            root.settings-tab = SettingsTab.presets;
+        } else if root.settings-tab == SettingsTab.presets {
+            root.settings-tab = SettingsTab.defaults;
+            root.action(Action.read-automatic-options, "", 0);
+        } else {
+            root.settings-tab = SettingsTab.home;
+        }
     }
 
     changed settings-open => {
@@ -2591,10 +2714,7 @@ export component MainWindow inherits Window {
             root.capability-device = "";
             root.model-key = "";
             root.model-base-url = "";
-            root.show-all-models = false;
             root.show-local-codex = false;
-        } else if root.connected && root.settings-tab == SettingsTab.models {
-            root.action(Action.refresh-models, "", 1);
         }
     }
 
@@ -2602,16 +2722,14 @@ export component MainWindow inherits Window {
         if root.settings-tab != SettingsTab.devices {
             root.capability-device = "";
         }
-        if root.settings-tab != SettingsTab.models {
+        if root.settings-tab != SettingsTab.model-connection {
             root.model-key = "";
             root.model-base-url = "";
-        } else if root.connected && root.settings-open {
-            root.action(Action.refresh-models, "", 1);
+            root.show-local-codex = false;
         }
     }
 
     changed default-provider => {
-        root.show-all-models = false;
         root.show-local-codex = false;
     }
 
@@ -2644,14 +2762,10 @@ export component MainWindow inherits Window {
     changed project-actions-open => {
         if root.project-actions-open { root.chat-actions-open = false; root.chat-option = ChatOption.closed; }
     }
-    changed attachment-menu-open => {
-        if root.attachment-menu-open { root.chat-option = ChatOption.closed; }
-    }
     changed chat-option => {
         if root.chat-option != ChatOption.closed {
             root.chat-actions-open = false;
             root.project-actions-open = false;
-            root.attachment-menu-open = false;
         }
         if !root.busy && root.chat-option != ChatOption.closed && root.chat-option != ChatOption.device {
             root.action(Action.load-request-models, "", 0);
@@ -2709,7 +2823,7 @@ export component MainWindow inherits Window {
             dot-selected: !root.settings-open && root.dot-open && root.pane == Pane.conversation;
             action(op, id, arg) => { root.settings-open = false; root.action(op, id, arg); }
             new-project => { root.request-new-project(); }
-            open-settings => { root.settings-open = true; }
+            open-settings => { root.open-settings-home(); }
             open-search => { root.open-search(); }
             toggle-history => { root.toggle-history(); }
         }
@@ -2726,8 +2840,14 @@ export component MainWindow inherits Window {
                     touch-target: true;
                     pressed => { root.nav-open = !root.nav-open; }
                 }
+                if root.settings-open && root.connected : ActionButton {
+                    label: root.settings-tab == SettingsTab.home ? "返回工作区" : "返回上一级";
+                    icon-path: Icons.back;
+                    touch-target: root.compact;
+                    pressed => { root.back-from-settings(); }
+                }
                 if !root.compact || root.connected : SectionTitle {
-                    text: root.settings-open ? "设置" : root.showing-navigation ? "项目和对话" :
+                    text: root.settings-open ? root.settings-title : root.showing-navigation ? "项目和对话" :
                         root.pane == Pane.search ? "搜索" : root.dot-open ? Theme.assistant-name :
                         root.phone-chat && root.conversation-name != "" ? root.conversation-name : root.project-name;
                     horizontal-stretch: 1;
@@ -2798,14 +2918,6 @@ export component MainWindow inherits Window {
                     project-delete-available: true;
                     delete-project => { root.request-delete-project(); }
                 }
-                if root.settings-open && root.connected : ActionButton {
-                    label: root.compact ? "返回" : "返回工作区";
-                    accessible-label: "返回工作区";
-                    icon-path: root.compact ? Icons.back : "";
-                    leading-icon: root.compact ? "" : Icons.back;
-                    framed: false;
-                    pressed => { root.settings-open = false; root.nav-open = false; }
-                }
             }
             if root.qa : Rectangle {
                 background: Theme.selected;
@@ -2840,8 +2952,10 @@ export component MainWindow inherits Window {
             }
             if root.settings-open || !root.connected : settings-scroll := ScrollView {
                 property <length> inset: root.compact ? Theme.inset : Theme.page-inset;
+                property <SettingsTab> section: root.settings-tab;
                 horizontal-scrollbar-policy: always-off;
                 vertical-stretch: 1;
+                changed section => { self.content-y = 0px; }
                 HorizontalLayout {
                     alignment: center;
                     padding: settings-scroll.inset;
@@ -2849,39 +2963,45 @@ export component MainWindow inherits Window {
                         alignment: start;
                         width: min(510px, max(0px, settings-scroll.visible-width - 2 * settings-scroll.inset));
                         spacing: Theme.dialog-inset;
-                        if root.connected : VerticalLayout {
+                        if root.connected && root.settings-tab == SettingsTab.home : VerticalLayout {
                             spacing: Theme.tight-gap;
-                            HorizontalLayout {
-                                alignment: start;
-                                ChoiceStrip {
-                                    for entry in [
-                                        {label: "中枢连接", tab: SettingsTab.center},
-                                        {label: "模型", tab: SettingsTab.models},
-                                        {label: "设备", tab: SettingsTab.devices}
-                                    ] : ActionButton {
-                                        label: entry.label;
-                                        framed: false;
-                                        enabled: entry.tab != SettingsTab.devices || root.device-overview-available;
-                                        selected: root.settings-tab == entry.tab;
-                                        primary: self.selected;
-                                        pressed => { root.settings-tab = entry.tab; }
-                                    }
+                            SettingsLink {
+                                label: "新对话自动选项";
+                                enabled: !root.busy;
+                                pressed => {
+                                    root.settings-tab = SettingsTab.defaults;
+                                    root.action(Action.read-automatic-options, "", 0);
                                 }
                             }
+                            Detail {
+                                text: root.chat-default-summary;
+                                wrap: word-wrap;
+                            }
+                            Rule {}
+                            SettingsLink {
+                                label: "模型连接";
+                                pressed => { root.settings-tab = SettingsTab.models; }
+                            }
+                            SettingsLink {
+                                label: "执行设备";
+                                enabled: root.device-overview-available;
+                                pressed => { root.settings-tab = SettingsTab.devices; }
+                            }
+                            SettingsLink {
+                                label: "中枢连接";
+                                pressed => { root.settings-tab = SettingsTab.center; }
+                            }
+                            SettingsLink {
+                                label: "助手通知";
+                                pressed => { root.settings-tab = SettingsTab.notifications; }
+                            }
+                            Rule {}
                             HorizontalLayout {
                                 alignment: start;
-                                ChoiceStrip {
-                                    for entry in [
-                                        {label: "同步", tab: SettingsTab.sync},
-                                        {label: "助手通知", tab: SettingsTab.notifications},
-                                        {label: "关于", tab: SettingsTab.about}
-                                    ] : ActionButton {
-                                        label: entry.label;
-                                        framed: false;
-                                        selected: root.settings-tab == entry.tab;
-                                        primary: self.selected;
-                                        pressed => { root.settings-tab = entry.tab; }
-                                    }
+                                ActionButton {
+                                    label: "关于 · " + root.app-version;
+                                    framed: false;
+                                    pressed => { root.about-open = true; }
                                 }
                             }
                         }
@@ -2939,18 +3059,17 @@ export component MainWindow inherits Window {
                                     pressed => { root.about-open = true; }
                                 }
                             }
-                        }
-                        if root.connected && root.settings-tab == SettingsTab.sync : VerticalLayout {
-                            alignment: start;
-                            spacing: Theme.gap;
-                            SectionTitle { text: root.connection-label; }
-                            Detail { text: "从中枢同步对话、项目和设备状态。"; wrap: word-wrap; }
-                            HorizontalLayout {
-                                alignment: start;
-                                ActionButton {
-                                    label: "手动同步";
-                                    enabled: !root.busy;
-                                    pressed => { root.action(Action.refresh, "", 0); }
+                            if root.connected : VerticalLayout {
+                                spacing: Theme.gap;
+                                Rule {}
+                                Detail { text: root.connection-label; }
+                                HorizontalLayout {
+                                    alignment: start;
+                                    ActionButton {
+                                        label: "手动同步";
+                                        enabled: !root.busy;
+                                        pressed => { root.action(Action.refresh, "", 0); }
+                                    }
                                 }
                             }
                         }
@@ -2967,13 +3086,6 @@ export component MainWindow inherits Window {
                                     pressed => { root.action(Action.enable-assistant-notifications, "", 0); }
                                 }
                             }
-                        }
-                        if root.connected && root.settings-tab == SettingsTab.about : VerticalLayout {
-                            alignment: start;
-                            spacing: Theme.gap;
-                            Brand {}
-                            Detail { text: Theme.english-name + " " + root.app-version; }
-                            Surface { height: 110px; AboutSlint {} }
                         }
                         if root.connected && root.settings-tab == SettingsTab.devices : VerticalLayout {
                             spacing: Theme.gap;
@@ -3044,15 +3156,36 @@ export component MainWindow inherits Window {
                                 rename => { root.edit-device(device, true); }
                             }
                         }
-                        if root.connected && root.settings-tab == SettingsTab.models : VerticalLayout {
+                        if root.connected && root.settings-tab == SettingsTab.defaults : VerticalLayout {
                             alignment: start;
                             spacing: Theme.inset;
-                            SectionTitle { text: "新对话默认"; }
-                            Detail { text: root.chat-default-summary; wrap: word-wrap; }
-                            if root.presets-available && root.model-presets.length > 0 : VerticalLayout {
-                                spacing: Theme.gap;
-                                SectionTitle { text: "已保存方案"; }
-                                for preset in root.model-presets : Surface {
+                            FieldLabel { text: "首选执行设备"; }
+                            ComboBox {
+                                model: root.automatic-device-labels;
+                                current-index <=> root.automatic-device-choice;
+                                accessible-label: "首选执行设备";
+                                enabled: !root.busy;
+                                selected => { root.action(Action.choose-automatic-device, "", self.current-index); }
+                            }
+                            Detail { text: "用于此客户端。首选设备离线或不支持所用模型时，由中枢分配。"; wrap: word-wrap; }
+                            Rule {}
+                            if root.available-provider-labels.length == 0 : SettingsLink {
+                                label: "连接模型服务";
+                                pressed => { root.settings-tab = SettingsTab.models; }
+                            }
+                        }
+                        if root.connected && root.settings-tab == SettingsTab.presets : VerticalLayout {
+                            alignment: start;
+                            spacing: Theme.gap;
+                            if root.available-provider-labels.length > 0 : SettingsLink {
+                                label: "新建方案";
+                                enabled: !root.busy;
+                                pressed => {
+                                    root.settings-tab = SettingsTab.preset-editor;
+                                    root.action(Action.read-automatic-options, "", 0);
+                                }
+                            }
+                            for preset in root.model-presets : Surface {
                                     VerticalLayout {
                                         padding: Theme.inset;
                                         spacing: Theme.tight-gap;
@@ -3070,7 +3203,10 @@ export component MainWindow inherits Window {
                                                 accessible-label: "编辑方案 " + preset.name;
                                                 framed: false;
                                                 enabled: !root.busy;
-                                                pressed => { root.action(Action.edit-model-preset, preset.id, 0); }
+                                                pressed => {
+                                                    root.settings-tab = SettingsTab.preset-editor;
+                                                    root.action(Action.edit-model-preset, preset.id, 0);
+                                                }
                                             }
                                             if !preset.is-default : ActionButton {
                                                 label: "设为默认";
@@ -3088,10 +3224,11 @@ export component MainWindow inherits Window {
                                             }
                                         }
                                     }
-                                }
                             }
-                            Rule {}
-                            SectionTitle { text: "服务商"; }
+                        }
+                        if root.connected && root.settings-tab == SettingsTab.models : VerticalLayout {
+                            alignment: start;
+                            spacing: Theme.inset;
                             for section in root.model-provider-sections : VerticalLayout {
                                 alignment: start;
                                 spacing: Theme.tight-gap;
@@ -3100,11 +3237,18 @@ export component MainWindow inherits Window {
                                     choices: section.choices;
                                     configured: section.configured;
                                     indices: section.indices;
-                                    selected-index: root.default-provider;
+                                    selected-index: -1;
                                     enabled: !root.busy;
-                                    selected(index) => { root.action(Action.choose-default-provider, "", index); }
+                                    selected(index) => {
+                                        root.settings-tab = SettingsTab.model-connection;
+                                        root.action(Action.choose-default-provider, "", index);
+                                    }
                                 }
                             }
+                        }
+                        if root.connected && root.settings-tab == SettingsTab.model-connection : VerticalLayout {
+                            alignment: start;
+                            spacing: Theme.inset;
                             if root.display-icons-available && root.setting-provider-id != "" : HorizontalLayout {
                                 alignment: start;
                                 ActionButton {
@@ -3225,29 +3369,41 @@ export component MainWindow inherits Window {
                                     }
                                 }
                             }
-                            SectionTitle { text: "型号"; }
-                            OptionChips {
-                                choices: root.default-model-labels;
-                                selected-index: root.default-model-choice;
-                                limit: root.show-all-models ? root.default-model-labels.length : max(6, root.custom-model ? 0 : root.default-model-choice + 1);
+                        }
+                        if root.connected && root.editing-model &&
+                            (root.settings-tab != SettingsTab.defaults || root.available-provider-labels.length > 0) : VerticalLayout {
+                            alignment: start;
+                            spacing: Theme.gap;
+                            if root.settings-tab == SettingsTab.preset-editor : LineEdit {
+                                text <=> root.preset-name;
+                                accessible-label: "方案名称";
+                                placeholder-text: "方案名称";
                                 enabled: !root.busy;
-                                selected(index) => { root.action(Action.choose-default-model, "", index); }
                             }
-                            if root.default-model-labels.length > 6 : HorizontalLayout {
-                                alignment: start;
-                                ActionButton {
-                                    label: root.show-all-models ? "收起列表" : "全部模型";
-                                    framed: false;
-                                    leading-icon: Icons.chevron-down;
-                                    accessible-expanded: root.show-all-models;
-                                    accessible-expandable: true;
-                                    pressed => { root.show-all-models = !root.show-all-models; }
+                            if root.settings-tab != SettingsTab.model-connection : FieldLabel { text: "服务商"; }
+                            if root.settings-tab != SettingsTab.model-connection : ComboBox {
+                                model: root.available-provider-labels;
+                                current-index: root.available-provider-choice;
+                                accessible-label: "服务商";
+                                enabled: !root.busy;
+                                selected => {
+                                    root.action(Action.choose-default-provider, "", root.available-provider-indices[self.current-index]);
                                 }
-                                if !root.show-all-models && !root.custom-model : ActionButton {
-                                    label: "手动填写";
-                                    framed: false;
+                            }
+                            FieldLabel { text: "模型"; }
+                            HorizontalLayout {
+                                spacing: Theme.tight-gap;
+                                ComboBox {
+                                    model: root.default-model-labels;
+                                    current-index: root.default-model-choice;
+                                    accessible-label: "模型";
                                     enabled: !root.busy;
-                                    pressed => { root.action(Action.choose-default-model, "", root.default-model-labels.length - 1); }
+                                    selected => { root.action(Action.choose-default-model, "", self.current-index); }
+                                }
+                                if root.setting-models-can-fetch : ActionButton {
+                                    label: "获取模型";
+                                    enabled: !root.busy;
+                                    pressed => { root.action(Action.refresh-models, root.setting-provider-id, 0); }
                                 }
                             }
                             if root.model-catalog-status != "" : Detail {
@@ -3278,60 +3434,55 @@ export component MainWindow inherits Window {
                                 accessible-label: "模型 ID";
                                 enabled: !root.busy;
                             }
-                            SectionTitle { text: "思考强度"; }
-                            if root.default-effort-labels.length == 0 : Detail {
+                            if root.settings-tab != SettingsTab.model-connection : FieldLabel { text: "思考强度"; }
+                            if root.settings-tab != SettingsTab.model-connection && root.default-effort-labels.length == 0 : Detail {
                                 text: root.default-effort-status;
                                 wrap: word-wrap;
                             }
-                            if root.default-effort-labels.length > 0 : OptionChips {
-                                choices: root.default-effort-labels;
-                                selected-index: root.default-effort-choice;
+                            if root.settings-tab != SettingsTab.model-connection && root.default-effort-labels.length > 0 : EffortSlider {
+                                levels: root.default-effort-labels;
+                                index: root.default-effort-choice;
                                 enabled: !root.busy;
                                 selected(index) => { root.action(Action.choose-default-effort, "", index); }
                             }
-                            if root.presets-available : VerticalLayout {
-                                spacing: Theme.tight-gap;
-                                FieldLabel { text: "方案名称"; }
-                                LineEdit {
-                                    text <=> root.preset-name;
-                                    accessible-label: "方案名称";
-                                    placeholder-text: "为这组模型和思考强度命名";
+                            if root.settings-tab != SettingsTab.model-connection && root.default-effort-labels.length > 0 : HorizontalLayout {
+                                alignment: start;
+                                if root.default-effort-choice >= 0 : ActionButton {
+                                    label: "清除已选档位";
+                                    framed: false;
                                     enabled: !root.busy;
+                                    pressed => { root.action(Action.choose-default-effort, "", -1); }
                                 }
-                                HorizontalLayout {
-                                    alignment: start;
-                                    spacing: Theme.gap;
-                                    ActionButton {
-                                        label: "保存方案";
-                                        primary: true;
-                                        enabled: !root.busy && root.preset-name != "" && root.model-can-save;
-                                        pressed => { root.action(Action.save-model-preset, "", 0); }
-                                    }
-                                    if root.preset-edit-id != "" || root.preset-name != "" : ActionButton {
-                                        label: "取消编辑";
-                                        framed: false;
-                                        enabled: !root.busy;
-                                        pressed => { root.action(Action.cancel-model-preset, "", 0); }
-                                    }
+                                if root.default-effort-choice < 0 : Detail {
+                                    text: "未指定档位";
                                 }
                             }
-                            if !root.presets-available : HorizontalLayout {
+                            HorizontalLayout {
                                 alignment: start;
                                 spacing: 7px;
                                 ActionButton {
-                                    label: "保存模型";
+                                    label: root.settings-tab == SettingsTab.preset-editor ? "保存方案" :
+                                        root.settings-tab == SettingsTab.defaults ? "保存自动选项" : "保存模型";
                                     primary: true;
-                                    enabled: !root.busy && root.model-can-save;
-                                    pressed => { root.action(Action.save-models, "", 0); }
-                                }
-                                if !root.model-is-default : ActionButton {
-                                    label: "设为新对话默认";
-                                    enabled: !root.busy && root.model-can-save;
-                                    pressed => { root.action(Action.save-models, "", 1); }
+                                    enabled: !root.busy && root.model-can-save &&
+                                        (root.settings-tab != SettingsTab.preset-editor || root.preset-name != "") &&
+                                        (root.settings-tab != SettingsTab.defaults || root.available-provider-choice >= 0);
+                                    pressed => {
+                                        if root.settings-tab == SettingsTab.preset-editor {
+                                            root.action(Action.save-model-preset, "", 0);
+                                        } else {
+                                            root.action(Action.save-models, "", root.settings-tab == SettingsTab.defaults ? 1 : 0);
+                                        }
+                                    }
                                 }
                             }
-                            Rule {}
-                            if root.default-provider == 2 && root.codex-local-login : VerticalLayout {
+                        }
+                        if root.connected && root.settings-tab == SettingsTab.defaults && root.presets-available : SettingsLink {
+                            label: "模型方案";
+                            pressed => { root.settings-tab = SettingsTab.presets; }
+                        }
+                        if root.connected && root.settings-tab == SettingsTab.model-connection &&
+                            root.default-provider == 2 && root.codex-local-login : VerticalLayout {
                                 alignment: start;
                                 spacing: 8px;
                                 HorizontalLayout {
@@ -3368,7 +3519,6 @@ export component MainWindow inherits Window {
                                         pressed => { root.action(Action.codex-status, "", 0); }
                                     }
                                 }
-                            }
                         }
                     }
                 }
@@ -3401,7 +3551,7 @@ export component MainWindow inherits Window {
                     dot-selected: root.dot-open && root.pane == Pane.conversation;
                     action(op, id, arg) => { root.action(op, id, arg); }
                     new-project => { root.request-new-project(); }
-                    open-settings => { root.settings-open = true; }
+                    open-settings => { root.open-settings-home(); }
                     open-search => { root.open-search(); }
                     toggle-history => { root.toggle-history(); }
                 }
@@ -3473,7 +3623,7 @@ export component MainWindow inherits Window {
                                     x: 0px;
                                     width: parent.width;
                                     height: parent.height;
-                                    reading-width: max(0px, self.width - root.timeline-gutter);
+                                    reading-width: self.width;
                                     enabled: root.phone-chat;
                                     can-open-navigation: root.navigation-swipes-enabled && !root.nav-open;
                                     navigation-dragged(distance) => { root.opening-navigation = distance; }
@@ -3570,7 +3720,8 @@ export component MainWindow inherits Window {
                                 }
                                 if root.can-jump-to-latest && timeline.content-y > timeline.bottom + 2px &&
                                     parent.height >= Theme.touch-height : ActionButton {
-                                    x: root.phone-chat ? chat-swipe.reading-width - self.width - root.chat-inset :
+                                    x: root.phone-chat ? chat-swipe.reading-width - self.width -
+                                        (root.showing-composer ? root.option-rail-width : 0px) - root.chat-inset :
                                         (chat-swipe.reading-width - self.width) / 2;
                                     y: parent.height - self.height - Theme.tight-gap;
                                     width: root.phone-chat ? Theme.touch-height : self.preferred-width;
@@ -3586,6 +3737,7 @@ export component MainWindow inherits Window {
                                     width: parent.width;
                                     height: parent.height;
                                     rail-width: root.option-rail-width;
+                                    edge: root.phone-chat;
                                     option <=> root.chat-option;
                                     target <=> root.target-choice;
                                     workspace <=> root.workspace-choice;
@@ -3598,7 +3750,6 @@ export component MainWindow inherits Window {
                                     model-groups: root.request-model-groups;
                                     active-model-group: root.request-active-model-group;
                                     presets: root.request-model-presets;
-                                    default-available: root.request-default-available;
                                     connection: root.request-connection;
                                     connection-icon: root.request-connection-icon;
                                     connection-short: root.request-connection-short;
@@ -3609,6 +3760,8 @@ export component MainWindow inherits Window {
                                     effort-short: root.request-effort-short;
                                     effort-choice: root.request-effort-choice;
                                     effort-status: root.request-effort-status;
+                                    effort-auto-label: root.request-effort-auto-label;
+                                    effort-overridden: root.request-effort != "" && root.request-effort != "auto";
                                     busy: root.busy;
                                     action(op, id, arg) => { root.action(op, id, arg); }
                                 }
@@ -3697,11 +3850,9 @@ export component MainWindow inherits Window {
                                     }
                                     Composer {
                                         mobile: root.use-window-insets;
-                                        page-width: root.chat-page-width;
                                         available-height: root.content-height;
                                         keyboard-open: root.keyboard-open;
                                         chat-option <=> root.chat-option;
-                                        attachment-menu-open <=> root.attachment-menu-open;
                                         ime-composing: root.ime-composing;
                                         draft-status: root.draft-status;
                                         draft-edited(text) => { root.draft-edited(text); }

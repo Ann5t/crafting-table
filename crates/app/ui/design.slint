@@ -113,6 +113,7 @@ export global Icons {
     out property <string> paperclip: "M 8.5 14.8 L 14.7 8.6 Q 16.3 7 17.7 8.4 Q 19 9.8 17.5 11.3 L 10 18.8 Q 7.4 21.4 4.9 18.9 Q 2.5 16.5 5 14 L 13.7 5.3 Q 16.8 2.2 20 5.4 Q 23.1 8.5 20 11.7 L 12.9 18.8";
     out property <string> sliders: "M 4 6 H 20 M 9 3.5 V 8.5 M 4 12 H 20 M 15 9.5 V 14.5 M 4 18 H 20 M 8 15.5 V 20.5";
     out property <string> chevron-down: "M 6 9 L 12 15 L 18 9";
+    out property <string> chevron-right: "M 9 6 L 15 12 L 9 18";
     out property <string> editor-expand: "M 14 5 H 19 V 10 M 19 5 L 13 11 M 5 14 V 19 H 10 M 5 19 L 11 13";
     out property <string> editor-collapse: "M 14 5 V 10 H 19 M 19 5 L 14 10 M 5 14 H 10 V 19 M 5 19 L 10 14";
     out property <string> check: "M 5 12 L 10 17 L 19 7";
@@ -192,6 +193,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> primary;
     in property <bool> danger;
     in property <bool> tonal;
+    in property <bool> flush-right;
     in property <bool> framed: !root.primary && root.icon-path == "" && !root.align-left;
     in property <bool> align-left;
     in property <bool> touch-target: Theme.mobile;
@@ -263,6 +265,8 @@ export component ActionButton inherits Rectangle {
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         border-radius: root.icon-disc > 0px ? self.width / 2 : root.border-radius;
+        border-top-right-radius: root.flush-right ? 0px : self.border-radius;
+        border-bottom-right-radius: root.flush-right ? 0px : self.border-radius;
         border-width: focus.has-focus || root.framed ? 1px : 0px;
         border-color: root.border-color;
         background: root.button-fill;

@@ -3,7 +3,7 @@ use crate::api::{
     CapabilityChange, CloudCodex, Connection, Error, MaterialHistory, ModelCatalog, ModelPreset,
     Models, ProjectEvent, ReferenceInput, SearchHit, Source, State, StateUpdate, connection_code,
 };
-use crate::drafts::{Attempt, ComposerDraft, DraftReference, Drafts, Location};
+use crate::drafts::{Attempt, ChatChoices, ComposerDraft, DraftReference, Drafts, Location};
 use crate::media::{self, Gallery, ThumbnailTarget};
 use crate::model_providers::{self, PROVIDERS, Route};
 use crate::replies::Replies;
@@ -957,6 +957,19 @@ impl Session {
         }
     }
 
+    fn save_chat_choices(&mut self, ui: &MainWindow) {
+        if let Some(location) = self.draft_location() {
+            let choices = ChatChoices {
+                target: self.target_id(ui).map(str::to_owned),
+                provider: composer_provider(ui.get_provider_choice()).to_owned(),
+                model: ui.get_override_model().to_string(),
+                automatic_model: ui.get_request_automatic_model(),
+                effort: ui.get_request_effort().to_string(),
+            };
+            self.drafts.set_chat_choices(location, choices);
+        }
+    }
+
     fn render_draft_attachments(&self, ui: &MainWindow) {
         ui.set_draft_attachments(rows(
             self.attachments
@@ -974,7 +987,7 @@ impl Session {
         let Some(location) = self.draft_location() else {
             return;
         };
-        let target = self.target_id(ui).map(str::to_owned);
+        let target = self.effective_target(ui).map(str::to_owned);
         let workspace_id = self.workspace_id(ui).map(str::to_owned);
         let manage_files = ui.get_manage_files();
         // These controls bind directly to the UI, so compare their current choices before
@@ -997,12 +1010,7 @@ impl Session {
             ComposerDraft {
                 attachments: std::mem::take(&mut self.attachments),
                 references: std::mem::take(&mut self.draft_references),
-                target,
                 workspace_id,
-                provider: ui.get_provider_choice(),
-                model: ui.get_override_model().to_string(),
-                automatic_model: ui.get_request_automatic_model(),
-                effort: ui.get_request_effort().to_string(),
                 manage_files,
                 pending,
             },
@@ -1012,23 +1020,38 @@ impl Session {
     fn reveal_draft(&mut self, ui: &MainWindow) {
         let location = self.draft_location();
         let text = location.as_ref().map_or("", |key| self.drafts.text(key));
+        let has_text = !text.is_empty();
         ui.set_draft(text.into());
         let draft = location
             .as_ref()
             .and_then(|key| self.drafts.take_composer(key))
             .unwrap_or_default();
+        let choices = location
+            .as_ref()
+            .filter(|key| {
+                !key.conversation.is_empty()
+                    || has_text
+                    || !draft.attachments.is_empty()
+                    || !draft.references.is_empty()
+                    || draft.pending.is_some()
+            })
+            .map_or_else(ChatChoices::default, |key| self.drafts.chat_choices(key));
         self.pending_submission = draft.pending;
         self.draft_references = draft.references;
         self.render_draft_references(ui);
         self.attachments = draft.attachments;
         self.render_draft_attachments(ui);
-        ui.set_provider_choice(draft.provider);
-        ui.set_override_model(draft.model.into());
-        ui.set_request_automatic_model(draft.automatic_model);
-        ui.set_request_effort(draft.effort.into());
+        ui.set_provider_choice(combo_index(
+            PROVIDERS
+                .iter()
+                .position(|provider| provider.id == choices.provider),
+        ));
+        ui.set_override_model(choices.model.into());
+        ui.set_request_automatic_model(choices.automatic_model);
+        ui.set_request_effort(choices.effort.into());
         ui.set_manage_files(draft.manage_files);
         ui.set_workspace_choice(0);
-        self.update_dispatch_options(ui, draft.target.as_deref());
+        self.update_dispatch_options(ui, choices.target.as_deref());
         self.update_workspaces(ui, draft.workspace_id.as_deref());
         self.render_draft_status(ui);
     }
@@ -1205,6 +1228,19 @@ impl Session {
                 if !id.is_empty() && !self.state.projects.iter().any(|project| project.id == id) {
                     return;
                 }
+                if self.project == id
+                    && self.conversation.is_empty()
+                    && ui.get_draft().is_empty()
+                    && self.attachments.is_empty()
+                    && self.draft_references.is_empty()
+                    && self.pending_submission.is_none()
+                {
+                    if let Some(location) = self.draft_location() {
+                        self.drafts
+                            .set_chat_choices(location, ChatChoices::default());
+                    }
+                    self.reveal_draft(ui);
+                }
                 ui.set_history_archived(false);
                 self.open_chat(ui, Some(id.to_owned()), "");
                 return;
@@ -1259,31 +1295,37 @@ impl Session {
                 ui.set_request_automatic_model(false);
                 ui.set_request_effort("".into());
                 self.invalidate_submission();
+                self.save_chat_choices(ui);
                 self.update_dispatch_options(ui, target.as_deref());
                 self.request_model_catalogs = true;
                 self.load_model_catalog(ui);
                 return;
             }
             Action::ChooseRequestModel => {
+                let (provider, _) = self.request_connection(ui);
+                if id != provider {
+                    return;
+                }
                 let Some(index) = PROVIDERS.iter().position(|provider| provider.id == id) else {
                     return;
                 };
                 if !self.provider_ready(id) {
                     return;
                 }
-                let prior = composer_provider(ui.get_provider_choice());
                 let current = ui.get_override_model();
-                let options =
-                    self.request_models(id, if prior == id { current.as_str() } else { "" });
+                let options = self.request_models(id, current.as_str());
                 let Some(model) = selected(&options, arg) else {
                     return;
                 };
                 let target = self.target_id(ui).map(str::to_owned);
-                ui.set_provider_choice(index as i32 + 1);
+                if !model.is_empty() {
+                    ui.set_provider_choice(index as i32 + 1);
+                }
                 ui.set_override_model(model.as_str().into());
                 ui.set_request_automatic_model(false);
                 ui.set_request_effort("".into());
                 self.invalidate_submission();
+                self.save_chat_choices(ui);
                 self.update_dispatch_options(ui, target.as_deref());
                 return;
             }
@@ -1318,11 +1360,13 @@ impl Session {
                     .into(),
                 );
                 self.invalidate_submission();
+                self.save_chat_choices(ui);
                 self.update_dispatch_options(ui, target.as_deref());
                 return;
             }
             Action::ChooseRequestTarget => {
                 self.invalidate_submission();
+                self.save_chat_choices(ui);
                 self.update_workspaces(ui, Some(crate::workspaces::CONVERSATION_DIRECTORY));
                 return;
             }
@@ -1332,20 +1376,32 @@ impl Session {
                 return;
             }
             Action::ChooseRequestEffort => {
-                let effort = match arg {
-                    0 => "",
-                    1 => "auto",
-                    _ => {
-                        let (provider, model) = self.request_connection(ui);
-                        let Some(value) = selected(self.efforts(provider, &model), arg - 2) else {
-                            return;
-                        };
-                        value.as_str()
-                    }
+                let effort = if arg < 0 {
+                    ""
+                } else {
+                    let (provider, model) = self.request_connection(ui);
+                    let Some(value) = selected(self.efforts(provider, &model), arg) else {
+                        return;
+                    };
+                    value.as_str()
                 };
                 ui.set_request_effort(effort.into());
                 self.invalidate_submission();
+                self.save_chat_choices(ui);
                 self.render_request_models(ui);
+                return;
+            }
+            Action::ChooseAutomaticDevice => {
+                let Some(scope) = self.draft_scope.as_deref() else {
+                    return;
+                };
+                let device = arg
+                    .checked_sub(1)
+                    .and_then(|index| selected(&self.state.devices, index))
+                    .map(|device| device.id.as_str());
+                self.drafts.set_preferred_device(scope, device);
+                let target = self.target_id(ui).map(str::to_owned);
+                self.update_dispatch_options(ui, target.as_deref());
                 return;
             }
             Action::LoadRequestModels => {
@@ -1602,11 +1658,6 @@ impl Session {
                 self.load_model_catalog(ui);
                 return;
             }
-            Action::CancelModelPreset => {
-                self.clear_preset_editor(ui);
-                self.render_connection(ui);
-                return;
-            }
             Action::DefaultModelPreset => {
                 let ready = self
                     .state
@@ -1627,7 +1678,7 @@ impl Session {
             }
             Action::SaveModels => {
                 let provider = setting_provider(ui.get_default_provider());
-                if !ui.get_model_can_save() {
+                if !ui.get_model_can_save() || arg == 1 && !self.provider_ready(provider) {
                     return;
                 }
                 let model = selected_model(ui, provider).trim().to_owned();
@@ -1652,14 +1703,25 @@ impl Session {
                         .then(|| self.state.models.clone()),
                 }
             }
+            Action::ReadAutomaticOptions => {
+                let provider = if self.provider_ready(&self.state.default) {
+                    self.state.default.as_str()
+                } else {
+                    model_providers_in_order(&self.state)
+                        .find(|provider| self.provider_ready(provider))
+                        .unwrap_or(self.state.default.as_str())
+                };
+                self.set_models(ui, provider, &self.state.models, true);
+                self.render_connection(ui);
+                self.load_model_catalog(ui);
+                return;
+            }
             Action::ChooseDefaultProvider => {
                 ui.set_default_provider(arg);
                 ui.set_model_key("".into());
                 ui.set_model_base_url("".into());
                 let provider = setting_provider(arg);
-                if uses_api_model_field(provider) {
-                    set_selected_model(ui, provider, self.state.models.get(provider));
-                }
+                set_selected_model(ui, provider, self.state.models.get(provider));
                 ui.set_custom_model(false);
                 ui.set_default_effort_edited(false);
                 self.next_cloud_poll = Instant::now();
@@ -1682,10 +1744,10 @@ impl Session {
             Action::ChooseDefaultEffort => {
                 let provider = setting_provider(ui.get_default_provider());
                 let model = selected_model(ui, provider);
-                let effort = if arg == 0 {
+                let effort = if arg < 0 {
                     ""
                 } else {
-                    let Some(value) = selected(self.efforts(provider, &model), arg - 1) else {
+                    let Some(value) = selected(self.efforts(provider, &model), arg) else {
                         return;
                     };
                     value.as_str()
@@ -2146,7 +2208,7 @@ impl Session {
             notice(ui, "升级中枢后可以只发送附件。", true);
             return None;
         }
-        let target = self.target_id(ui).unwrap_or("auto").to_owned();
+        let target = self.effective_target(ui).unwrap_or("auto").to_owned();
         let workspace_id = self
             .workspace_id(ui)
             .filter(|_| !prompt.trim().is_empty())
@@ -2200,6 +2262,36 @@ impl Session {
 
     fn target_id(&self, ui: &MainWindow) -> Option<&str> {
         selected(&self.targets, ui.get_target_choice().checked_sub(1)?).map(String::as_str)
+    }
+
+    fn automatic_device(&self) -> Option<&str> {
+        self.drafts.preferred_device(self.draft_scope.as_deref()?)
+    }
+
+    fn request_capability(&self, ui: &MainWindow) -> &str {
+        let provider = composer_provider(ui.get_provider_choice());
+        if provider.is_empty() {
+            &self.state.default
+        } else {
+            provider
+        }
+    }
+
+    fn effective_target(&self, ui: &MainWindow) -> Option<&str> {
+        self.target_id(ui).or_else(|| {
+            let preferred = self.automatic_device()?;
+            let capability = self.request_capability(ui);
+            self.state
+                .devices
+                .iter()
+                .any(|device| {
+                    device.id == preferred
+                        && device.online
+                        && (device.supports(capability)
+                            || self.state.connections.is_none() && capability != "codex")
+                })
+                .then_some(preferred)
+        })
     }
 
     fn workspace_id(&self, ui: &MainWindow) -> Option<&str> {
@@ -2264,12 +2356,7 @@ impl Session {
 
     fn update_dispatch_options(&mut self, ui: &MainWindow, preserve: Option<&str>) {
         let workspace = self.workspace_id(ui).map(str::to_owned);
-        let selected_provider = composer_provider(ui.get_provider_choice());
-        let capability = if selected_provider.is_empty() {
-            &self.state.default
-        } else {
-            selected_provider
-        };
+        let capability = self.request_capability(ui);
         let has_attachment = !self.attachments.is_empty();
         self.targets = self
             .state
@@ -2279,10 +2366,34 @@ impl Session {
                 has_attachment
                     || self.state.connections.is_none() && capability != "codex"
                     || device.supports(capability)
+                    || preserve == Some(device.id.as_str())
             })
             .map(|device| device.id.clone())
             .collect();
-        ui.set_target_devices(chat_devices(&self.state, &self.targets));
+        if let Some(id) = preserve
+            && !self.targets.iter().any(|target| target == id)
+        {
+            self.targets.push(id.to_owned());
+        }
+        let preferred = self.automatic_device();
+        let preferred_index =
+            preferred.and_then(|id| self.state.devices.iter().position(|device| device.id == id));
+        ui.set_target_devices(chat_devices(
+            &self.state,
+            &self.targets,
+            preferred.filter(|_| preferred_index.is_some()),
+        ));
+        ui.set_automatic_device_choice(combo_index(preferred_index));
+        ui.set_automatic_device_labels(rows(
+            std::iter::once("由中枢分配".into())
+                .chain(
+                    self.state
+                        .devices
+                        .iter()
+                        .map(|device| crate::view::device_label(&self.state, device).into()),
+                )
+                .collect(),
+        ));
         self.render_request_models(ui);
         let keep = preserve.and_then(|target| self.targets.iter().position(|id| id == target));
         ui.set_target_choice(
@@ -2397,7 +2508,7 @@ impl Session {
                 .models
                 .iter()
                 .find(|model| model.default)
-                .map_or("使用套餐默认模型", |model| model.name.as_str())
+                .map_or("套餐自动选模型", |model| model.name.as_str())
         } else {
             "未选择模型"
         }
@@ -2425,9 +2536,9 @@ impl Session {
             choices.extend(
                 self.provider_models(provider)
                     .into_iter()
-                    .filter(|id| !id.is_empty() && id != saved),
+                    .filter(|id| !id.is_empty()),
             );
-            if !current.is_empty() && current != saved && !choices.iter().any(|id| id == current) {
+            if !current.is_empty() && !choices.iter().any(|id| id == current) {
                 choices.push(current.to_owned());
             }
         }
@@ -2478,14 +2589,14 @@ impl Session {
             "云端 ChatGPT 登录后可读取可选档位"
         } else if !matches!(provider, "" | "codex") {
             match self.model_catalogs.get(provider) {
-                Some(Some(_)) => "由所选模型决定",
+                Some(Some(_)) => "这个模型没有可调档位",
                 _ if matches!(self.active, Some(Flight::ModelCatalog(active)) if active == provider) => {
                     "正在读取可选档位…"
                 }
                 _ => "暂未读取到可选档位",
             }
         } else {
-            "由所选模型决定"
+            "这个模型没有可调档位"
         }
     }
 
@@ -2504,19 +2615,21 @@ impl Session {
         let model_label = self.configured_model_label(connection, &model);
         ui.set_request_connection(if connection.is_empty() {
             "尚未选择".into()
+        } else if chosen.is_empty() {
+            format!("自动 · {}", provider_name(connection)).into()
         } else {
             provider_name(connection).into()
         });
         ui.set_request_connection_icon(provider_icon(&self.state, connection).into());
         ui.set_request_connection_short(
             match connection {
-                "" => "连接",
+                _ if chosen.is_empty() => "自动",
                 "deepseek" => "DeepSeek",
                 "minimax" => "MiniMax",
                 "qwen" => "千问",
                 "glm" => "智谱",
                 "codex" => "Codex",
-                "anthropic" => "Anthropic",
+                "anthropic" => "Claude",
                 "custom" => "API",
                 other => provider_name(other),
             }
@@ -2524,7 +2637,6 @@ impl Session {
         );
         let short_model = match model_label {
             "V4.1 Flash" => "Flash",
-            "使用套餐默认模型" if model.is_empty() => "自动",
             label => ["gpt-", "claude-", "minimax-", "gemini-", "deepseek-"]
                 .iter()
                 .find_map(|prefix| {
@@ -2533,22 +2645,17 @@ impl Session {
                 })
                 .unwrap_or(label),
         };
-        ui.set_request_model_short(if connection.is_empty() {
-            "模型".into()
+        ui.set_request_model_short(if override_model.is_empty() {
+            "自动".into()
         } else {
             short_model.into()
         });
         let usable =
             self.provider_ready(connection) && (!model.is_empty() || connection == "codex");
-        ui.set_request_default_available(
-            self.provider_ready(&self.state.default)
-                && (!self.state.models.get(&self.state.default).is_empty()
-                    || self.state.default == "codex"),
-        );
         ui.set_request_default_model(if connection.is_empty() {
             "选择可用模型".into()
         } else if chosen.is_empty() {
-            format!("新对话默认 · {} · {model_label}", provider_name(connection)).into()
+            format!("自动 · {model_label}").into()
         } else {
             format!("{} · {model_label}", provider_name(connection)).into()
         });
@@ -2596,10 +2703,9 @@ impl Session {
                         choices
                             .iter()
                             .map(|id| match (id.is_empty(), saved.is_empty()) {
-                                (true, true) => "使用连接设置".into(),
+                                (true, true) => "自动".into(),
                                 (true, false) => {
-                                    format!("连接设置 · {}", self.model_label(provider, saved))
-                                        .into()
+                                    format!("自动 · {}", self.model_label(provider, saved)).into()
                                 }
                                 (false, _) => self.model_label(provider, id).into(),
                             })
@@ -2616,41 +2722,39 @@ impl Session {
             .get(connection)
             .filter(|saved| efforts.contains(saved));
         let current = ui.get_request_effort();
-        let first = stored.map_or_else(
-            || "跟随所选方案".to_owned(),
-            |value| format!("当前设置 · {}", effort_name(value)),
-        );
-        ui.set_request_effort_labels(if efforts.is_empty() && stored.is_none() {
-            rows(Vec::new())
-        } else {
-            rows(
-                std::iter::once(first.into())
-                    .chain(["由模型决定".into()])
-                    .chain(efforts.iter().map(|value| effort_name(value).into()))
-                    .collect(),
-            )
-        });
-        ui.set_request_effort_short(
-            match current.as_str() {
-                "" => stored.map_or("随设置", |value| effort_name(value)),
-                "auto" => "自动",
-                value => effort_name(value),
-            }
-            .into(),
-        );
-        ui.set_request_effort_choice(match current.as_str() {
-            "auto" => 1,
-            value => efforts
+        let is_automatic = matches!(current.as_str(), "" | "auto");
+        ui.set_request_effort_labels(rows(
+            efforts
                 .iter()
-                .position(|effort| effort == value)
-                .map_or(0, |index| 2 + index as i32),
+                .map(|value| effort_name(value).into())
+                .collect(),
+        ));
+        ui.set_request_effort_short(if is_automatic {
+            "自动".into()
+        } else {
+            effort_name(&current).into()
+        });
+        let shown_effort = if current.is_empty() {
+            stored.map_or("", String::as_str)
+        } else {
+            current.as_str()
+        };
+        ui.set_request_effort_choice(
+            efforts
+                .iter()
+                .position(|level| level == shown_effort)
+                .map_or(-1, |index| index as i32),
+        );
+        ui.set_request_effort_auto_label(match (current.as_str(), stored) {
+            ("auto", _) | (_, None) => "自动".into(),
+            (_, Some(value)) => format!("自动 · {}", effort_name(value)).into(),
         });
         let status = if matches!(self.active, Some(Flight::ModelCatalog(_))) {
             "正在获取可选模型…"
         } else if !usable && chosen.is_empty() && !connection.is_empty() {
-            "默认模型暂不可用。可检查连接或选择其他可用模型。"
+            "自动选用的模型暂不可用，可检查连接或选择其他模型。"
         } else if groups.is_empty() {
-            "请在「设置 → 模型」接入服务并选择型号。"
+            "请在「设置 → 模型连接」接入服务。"
         } else if !usable {
             "请选择一个可用模型。"
         } else {
@@ -2687,7 +2791,33 @@ impl Session {
             set_selected_model(ui, provider, self.state.models.get(provider));
         }
         let default = self.state.default.as_str();
-        ui.set_model_is_default(provider == default);
+        let available: Vec<_> = model_providers_in_order(&self.state)
+            .filter(|id| {
+                self.provider_ready(id)
+                    || *id == provider && ui.get_settings_tab() == SettingsTab::PresetEditor
+            })
+            .collect();
+        ui.set_available_provider_choice(
+            available
+                .iter()
+                .position(|id| *id == provider)
+                .map_or(-1, |index| index as i32),
+        );
+        ui.set_available_provider_labels(rows(
+            available
+                .iter()
+                .map(|id| provider_name(id).into())
+                .collect(),
+        ));
+        ui.set_available_provider_indices(rows(
+            available
+                .iter()
+                .map(|id| setting_provider_index(id))
+                .collect(),
+        ));
+        ui.set_setting_models_can_fetch(
+            self.can_fetch_models(provider) && self.provider_ready(provider),
+        );
         ui.set_presets_available(self.state.supports("model_presets"));
         ui.set_model_presets(rows(
             self.state
@@ -2740,16 +2870,13 @@ impl Session {
                 "".into()
             },
         );
-        ui.set_default_effort_choice(combo_index(selected_effort));
-        ui.set_default_effort_labels(if efforts.is_empty() {
-            rows(Vec::new())
-        } else {
-            rows(
-                std::iter::once("由模型决定".into())
-                    .chain(efforts.iter().map(|value| effort_name(value).into()))
-                    .collect(),
-            )
-        });
+        ui.set_default_effort_choice(selected_effort.map_or(-1, |index| index as i32));
+        ui.set_default_effort_labels(rows(
+            efforts
+                .iter()
+                .map(|value| effort_name(value).into())
+                .collect(),
+        ));
         let choice = ids.iter().position(|id| id == value.as_str());
         let custom = ui.get_custom_model() || choice.is_none();
         ui.set_default_model_labels(rows(
@@ -2804,15 +2931,15 @@ impl Session {
 
     fn preset_row(&self, preset: &ModelPreset) -> ModelPresetItem {
         let model = self.configured_model_label(&preset.provider, &preset.model);
+        let mut summary = format!("{} · {model}", provider_name(&preset.provider));
+        if !preset.effort.is_empty() {
+            summary.push_str(" · ");
+            summary.push_str(effort_name(&preset.effort));
+        }
         ModelPresetItem {
             id: preset.id.as_str().into(),
             name: preset.name.as_str().into(),
-            summary: format!(
-                "{} · {model} · {}",
-                provider_name(&preset.provider),
-                effort_name(&preset.effort)
-            )
-            .into(),
+            summary: summary.into(),
             is_default: preset.id == self.state.model_presets.default,
             available: self.provider_ready(&preset.provider),
         }
@@ -2882,8 +3009,7 @@ impl Session {
     fn cloud_codex_visible(&self, ui: &MainWindow) -> bool {
         self.state.supports("cloud_codex")
             && ui.get_connected()
-            && ui.get_settings_open()
-            && ui.get_settings_tab() == SettingsTab::Models
+            && ui.get_editing_model()
             && ui.get_default_provider() == 2
     }
 
@@ -2902,7 +3028,7 @@ impl Session {
         if !ui.get_connected() || !self.state.supports("model_catalog") {
             return;
         }
-        let in_settings = ui.get_settings_open() && ui.get_settings_tab() == SettingsTab::Models;
+        let in_settings = ui.get_editing_model();
         let choosing_codex = self.request_model_catalogs
             && !ui.get_settings_open()
             && self.state.supports("cloud_codex")
@@ -3639,8 +3765,13 @@ impl Session {
                         .connect(connection.filter(|_| state.supports("live_replies")));
                     self.replies_refresh = false;
                     self.stash_composer(ui);
-                    self.drafts
-                        .acknowledge(&scope, |id| state.jobs.iter().any(|job| job.id == id));
+                    self.drafts.acknowledge(&scope, |id| {
+                        state
+                            .jobs
+                            .iter()
+                            .find(|job| job.id == id)
+                            .map(|job| job.conversation.as_str())
+                    });
                     if self.draft_scope.as_deref() != Some(scope.as_str()) || !ui.get_connected() {
                         self.model_catalogs.clear();
                         self.cloud_codex = CloudCodex::default();
@@ -3783,6 +3914,7 @@ impl Session {
                     .as_ref()
                     .is_some_and(|item| item.draft.research.is_none());
                 if composer && let Some(location) = self.draft_location() {
+                    self.drafts.bind_new_conversation(&location, &conversation);
                     self.drafts.edit(location, "");
                     self.drafts.flush();
                 }
@@ -3792,20 +3924,7 @@ impl Session {
                     }
                     self.conversation = conversation;
                     self.reveal_draft(ui);
-                    if composer
-                        && let Some(draft) = submitted.as_ref().map(|item| &item.draft)
-                        && (draft.workspace_id.is_some()
-                            || (draft.target != "auto"
-                                && self.state.supports("automatic_workspaces")))
-                    {
-                        let provider = PROVIDERS
-                            .iter()
-                            .position(|provider| provider.id == draft.provider);
-                        ui.set_provider_choice(combo_index(provider));
-                        ui.set_override_model(draft.model.as_str().into());
-                        ui.set_request_automatic_model(draft.automatic_model);
-                        ui.set_request_effort(draft.effort.as_str().into());
-                        self.update_dispatch_options(ui, Some(&draft.target));
+                    if composer && let Some(draft) = submitted.as_ref().map(|item| &item.draft) {
                         self.update_workspaces(ui, draft.workspace_id.as_deref());
                     }
                 }
@@ -4111,6 +4230,9 @@ impl Session {
             }
             Ok(Event::ModelPresetChanged(message)) => {
                 self.clear_preset_editor(ui);
+                if ui.get_settings_tab() == SettingsTab::PresetEditor {
+                    ui.set_settings_tab(SettingsTab::Presets);
+                }
                 notice(ui, message, false);
                 self.next_poll = Instant::now();
             }
@@ -4275,18 +4397,11 @@ impl Session {
         if force {
             ui.set_preset_edit_id("".into());
             ui.set_preset_name("".into());
-        } else if ui.get_settings_open()
-            && ui.get_settings_tab() == SettingsTab::Models
-            && (!ui.get_preset_edit_id().is_empty() || !ui.get_preset_name().is_empty())
-        {
+        } else if ui.get_editing_model() && ui.get_settings_tab() == SettingsTab::PresetEditor {
             return;
         }
-        let preserve_edits =
-            !force && ui.get_settings_open() && ui.get_settings_tab() == SettingsTab::Models;
-        let active_before = setting_provider(ui.get_default_provider());
-        if !preserve_edits
-            || ui.get_default_provider() == setting_provider_index(&self.state.default)
-        {
+        let preserve_edits = !force && ui.get_editing_model();
+        if !preserve_edits {
             let index = setting_provider_index(provider);
             if ui.get_default_provider() != index || force {
                 ui.set_model_key("".into());
@@ -4308,7 +4423,6 @@ impl Session {
         let active = setting_provider(ui.get_default_provider());
         if uses_api_model_field(active)
             && (!preserve_edits
-                || active != active_before
                 || ui.get_default_compatible_model() == self.state.models.get(active))
         {
             ui.set_default_compatible_model(models.get(active).into());
@@ -4349,7 +4463,7 @@ impl Session {
         ui.set_capability_rows(rows(Vec::new()));
         ui.set_local_executor_id("".into());
         ui.set_settings_open(true);
-        ui.set_settings_tab(SettingsTab::Center);
+        ui.set_settings_tab(SettingsTab::Home);
         ui.set_nav_open(false);
         ui.set_center_token("".into());
         ui.set_model_key("".into());
